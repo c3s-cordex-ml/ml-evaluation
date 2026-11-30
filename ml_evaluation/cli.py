@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 c3s-cordex-ml
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
 import os
@@ -18,6 +21,10 @@ from ml_evaluation.evaluation.diagnostics import (
     mean_spread_skill_ratio,
     compute_sal_xr,
     compute_sfss2D_xr,
+    temporal_psd,
+    temporal_lsd,
+    temporal_coherence,
+    calc_bivariate_pdf_metric_xr,
 )
 import ml_evaluation.evaluation.indices as indices
 from ml_evaluation.evaluation.signal import (
@@ -32,6 +39,7 @@ from ml_evaluation.transformations import (
     spatial_dims,
     spatial_dims_present,
     standardize_precip_units,
+    ensure_member_coords,
 )
 
 BENCHMARK_MEMBER_SEED = 42
@@ -234,8 +242,24 @@ def fast(
     # Check for different pr units in target vs prediction
     if var == "pr":
         if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo("WARNING: pr converted from mm/day to kg/m2/s")
+            click.echo(
+                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
+            )
             x1_ds["pr"] = x1_ds["pr"] / 86400.0
+        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+            click.echo(
+                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
+            )
+            x1_ds["pr"] = x1_ds["pr"] * 86400.0
+
+    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
+        if x1_ds[var].min() < 0:
+            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
+            x1_ds[var] = x1_ds[var].clip(min=0.0)
+    if var == "hurs":
+        if x1_ds[var].max() > 100:
+            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
     # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
@@ -355,13 +379,46 @@ def fast(
     # RAPSD
     # -------------------
 
-    # Compute PSD and RALSD
+    # Compute PSD and RALSD including normalised version
     click.echo("Computing Power Spectral Density (PSD) (over lat, lon)...")
-    psd_x0, psd_x1 = psd(x0_ds, x1_ds, var=var, season=season)
+    psd_x0, psd_x1 = psd(
+        x0_ds, x1_ds, var=var, season=season, norm_psd=False, cutoff=True
+    )
+    psdnorm_x0, psdnorm_x1 = psd(
+        x0_ds, x1_ds, var=var, season=season, norm_psd=True, cutoff=True
+    )
 
     click.echo("Computing Radially Averaged Log Spectral Distance (RALSD)...")
     ralsd_val = ralsd(psd_x0, psd_x1, var)
-    click.echo(f"RALSD: {ralsd_val}")
+    ralsdnorm_val = ralsd(psdnorm_x0, psdnorm_x1, var)
+
+    # -------------------
+    # Temporal PSD
+    # -------------------
+
+    # Compute temporal PSD and LSD including normalised version
+    click.echo("Computing Temporal Power Spectral Density (PSD) (over time)...")
+    tpsd_x0, tpsd_x1 = temporal_psd(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        norm_psd=False,
+        nperseg=365,
+        weights=xr.DataArray(1.0),
+    )
+    tpsdnorm_x0, tpsdnorm_x1 = temporal_psd(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        norm_psd=True,
+        nperseg=365,
+        weights=xr.DataArray(1.0),
+    )
+    click.echo("Computing Temporal Log Spectral Distance (TLSD) (over time)...")
+    tlsd_val = temporal_lsd(tpsd_x0, tpsd_x1, var)
+    tlsdnorm_val = temporal_lsd(tpsdnorm_x0, tpsdnorm_x1, var)
 
     # -------------------
     # pr specific (Bias)
@@ -514,11 +571,23 @@ def fast(
     metrics_float = {
         "rmse_float": rmse_ds,
         "ralsd_float": ralsd_val,
+        "ralsdnorm_float": ralsdnorm_val,
+        "tlsd_float": tlsd_val,
+        "tlsdnorm_float": tlsdnorm_val,
     }
 
     metrics_psd = {
         "psd_x0": psd_x0,
         "psd_x1": psd_x1,
+        "psdnorm_x0": psdnorm_x0,
+        "psdnorm_x1": psdnorm_x1,
+    }
+
+    metrics_tpsd = {
+        "tpsd_x0": tpsd_x0,
+        "tpsd_x1": tpsd_x1,
+        "tpsdnorm_x0": tpsdnorm_x0,
+        "tpsdnorm_x1": tpsdnorm_x1,
     }
 
     # Store metrics to Zarr
@@ -535,6 +604,9 @@ def fast(
 
     metrics_psd_path = _get_output_path(output, "metrics_fast_psd.zarr")
     write_zarr(metrics_psd, metrics_psd_path, mode="w", var=var)
+
+    metrics_tpsd_path = _get_output_path(output, "metrics_fast_tpsd.zarr")
+    write_zarr(metrics_tpsd, metrics_tpsd_path, mode="w", var=var)
 
     click.echo(f"Saved all fast-track metrics to {metrics_path_field} etc...")
 
@@ -1162,8 +1234,24 @@ def slow(
     # Check for different pr units in target vs prediction
     if var == "pr":
         if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo("WARNING: pr converted from mm/day to kg/m2/s")
+            click.echo(
+                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
+            )
             x1_ds["pr"] = x1_ds["pr"] / 86400.0
+        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+            click.echo(
+                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
+            )
+            x1_ds["pr"] = x1_ds["pr"] * 86400.0
+
+    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
+        if x1_ds[var].min() < 0:
+            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
+            x1_ds[var] = x1_ds[var].clip(min=0.0)
+    if var == "hurs":
+        if x1_ds[var].max() > 100:
+            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
     # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
@@ -1395,6 +1483,22 @@ def slow(
     )
 
     # -------------------
+    # Temporal Coherence
+    # -------------------
+
+    # Compute temporal coherence
+    click.echo("Computing Temporal Coherence (over time)...")
+    temp_coh = temporal_coherence(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        nperseg=365,
+        aggregate=True,
+        weights=xr.DataArray(1.0),
+    )
+
+    # -------------------
     # Spatial pattern metrics per timestep
     # -------------------
 
@@ -1449,6 +1553,80 @@ def slow(
             output_index=True,
         )
 
+        # Compute Bias of 95th wet day percentile (over time): field
+        click.echo("Computing Bias of 95th wet day percentile (over time): field...")
+        biasf_p95wet_ds, targf_p95wet_ds, predf_p95wet_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.season_quantile,
+            q=0.95,
+            wet_threshold=1.0 * scale + shift,
+            output_index=True,
+        )
+
+        # Compute Bias of 99th wet day percentile (over time): field
+        click.echo("Computing Bias of 99th wet day percentile (over time): field...")
+        biasf_p99wet_ds, targf_p99wet_ds, predf_p99wet_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.season_quantile,
+            q=0.99,
+            wet_threshold=1.0 * scale + shift,
+            output_index=True,
+        )
+
+        # Compute Bias of R95P (over time): field
+        click.echo("Computing Bias of R95P (over time): field...")
+        click.echo(
+            "Assumes already computed target and prediction percentiles above..."
+        )
+        biasf_r95p_ds, targf_r95p_ds, predf_r95p_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.ann_sum_wrt_array,
+            cmean=True,
+            output_index=True,
+            x0_index_kwargs={"threshold": targf_p95wet_ds},
+            x1_index_kwargs={"threshold": targf_p95wet_ds},
+        )
+
+        # Compute Bias of R99P (over time): field
+        click.echo("Computing Bias of R99P (over time): field...")
+        click.echo(
+            "Assumes already computed target and prediction percentiles above..."
+        )
+        biasf_r99p_ds, targf_r99p_ds, predf_r99p_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.ann_sum_wrt_array,
+            cmean=True,
+            output_index=True,
+            x0_index_kwargs={"threshold": targf_p99wet_ds},
+            x1_index_kwargs={"threshold": targf_p99wet_ds},
+        )
+
+        # Compute Bias of annual 5 day max (over time): field
+        click.echo("Computing Bias of annual 5 day max (over time): field...")
+        biasf_max5day_ds, targf_max5day_ds, predf_max5day_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.ann_max_nday,
+            ndays=5,
+            stat="sum",
+            cmean=True,
+            output_index=True,
+        )
+
         # Compute Bias of freq ge 10mm/day (over time): field
         # **Precipitation only metric
         click.echo("Computing Bias of freq ge 10mm/day (over time): field...")
@@ -1459,6 +1637,21 @@ def slow(
             season=season,
             index_fn=indices.ann_freq_wrt_array,
             threshold=10.0 * scale + shift,
+            relation="ge",
+            cmean=True,
+            output_index=True,
+        )
+
+        # Compute Bias of freq ge 20mm/day (over time): field
+        # **Precipitation only metric
+        click.echo("Computing Bias of freq ge 20mm/day (over time): field...")
+        biasf_r20_ds, targf_r20_ds, predf_r20_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.ann_freq_wrt_array,
+            threshold=20.0 * scale + shift,
             relation="ge",
             cmean=True,
             output_index=True,
@@ -1507,16 +1700,79 @@ def slow(
             wet_threshold=1.0 * scale + shift,
         )
 
+        # Compute Relative Bias of R95P (over time): field
+        click.echo("Computing Relative Bias of R95P (over time): field...")
+        relbiasf_r95p_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.ann_sum_wrt_array,
+            cmean=True,
+            output_index=False,
+            x0_index_kwargs={"threshold": targf_p95wet_ds},
+            x1_index_kwargs={"threshold": targf_p95wet_ds},
+        )
+
+        # Compute Relative Bias of R99P (over time): field
+        click.echo("Computing Relative Bias of R99P (over time): field...")
+        relbiasf_r99p_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.ann_sum_wrt_array,
+            cmean=True,
+            output_index=False,
+            x0_index_kwargs={"threshold": targf_p99wet_ds},
+            x1_index_kwargs={"threshold": targf_p99wet_ds},
+        )
+
+        # Compute Relative Bias of annual 5 day max (over time): field
+        click.echo("Computing Relative Bias of annual 5 day max (over time): field...")
+        relbiasf_max5day_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.ann_max_nday,
+            ndays=5,
+            stat="sum",
+            cmean=True,
+            output_index=False,
+        )
+
         metrics_pr_field = {
             "bias_p90wet_field": biasf_p90wet_ds,
+            "bias_p95wet_field": biasf_p95wet_ds,
+            "bias_p99wet_field": biasf_p99wet_ds,
+            "bias_r95p_field": biasf_r95p_ds,
+            "bias_r99p_field": biasf_r99p_ds,
+            "bias_max5day_field": biasf_max5day_ds,
             "bias_r10_field": biasf_r10_ds,
+            "bias_r20_field": biasf_r20_ds,
             "bias_cdd_field": biasf_cdd_ds,
             "bias_cwd_field": biasf_cwd_ds,
             "relbias_p90wet_field": relbiasf_p90wet_ds,
+            "relbias_r95p_field": relbiasf_r95p_ds,
+            "relbias_r99p_field": relbiasf_r99p_ds,
+            "relbias_max5day_field": relbiasf_max5day_ds,
             "targ_p90wet_field": targf_p90wet_ds,
             "pred_p90wet_field": predf_p90wet_ds,
+            "targ_p95wet_field": targf_p95wet_ds,
+            "pred_p95wet_field": predf_p95wet_ds,
+            "targ_p99wet_field": targf_p99wet_ds,
+            "pred_p99wet_field": predf_p99wet_ds,
+            "targ_r95p_field": targf_r95p_ds,
+            "pred_r95p_field": predf_r95p_ds,
+            "targ_r99p_field": targf_r99p_ds,
+            "pred_r99p_field": predf_r99p_ds,
+            "targ_max5day_field": targf_max5day_ds,
+            "pred_max5day_field": predf_max5day_ds,
             "targ_r10_field": targf_r10_ds,
             "pred_r10_field": predf_r10_ds,
+            "targ_r20_field": targf_r20_ds,
+            "pred_r20_field": predf_r20_ds,
             "targ_cdd_field": targf_cdd_ds,
             "pred_cdd_field": predf_cdd_ds,
             "targ_cwd_field": targf_cwd_ds,
@@ -1663,11 +1919,18 @@ def slow(
         "scorr_series": scorrs_ds,
     }
 
+    metrics_tcoh = {
+        "tcoh_series": temp_coh,
+    }
+
     metrics_path = _get_output_path(output, "metrics_slow_field.zarr")
     write_zarr(metrics, metrics_path, mode="w", var=var)
 
     metrics_path_series = _get_output_path(output, "metrics_slow_series.zarr")
     write_zarr(metrics_series, metrics_path_series, mode="w", var=var)
+
+    metrics_tcoh_path = _get_output_path(output, "metrics_slow_tcoh.zarr")
+    write_zarr(metrics_tcoh, metrics_tcoh_path, mode="w", var=var)
 
     if var == "pr":
         metrics_pr_path = _get_output_path(output, "metrics_slow_pr_field.zarr")
@@ -1810,9 +2073,28 @@ def multivar(
             click.echo("WARNING: pr converted from mm/day to kg/m2/s")
             x1_ds["pr"] = x1_ds["pr"] / 86400.0
 
+    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
+        if x1_ds[var].min() < 0:
+            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
+            x1_ds[var] = x1_ds[var].clip(min=0.0)
+    if var == "hurs":
+        if x1_ds[var].max() > 100:
+            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            x1_ds[var] = x1_ds[var].clip(max=100.0)
+
+    if var2 == "pr" or var2 == "hurs" or var2 == "rlds" or var2 == "rsds":
+        if x1_ds[var2].min() < 0:
+            click.echo(f"WARNING: pred {var2} has neg values: clip to min 0.0")
+            x1_ds[var2] = x1_ds[var2].clip(min=0.0)
+    if var2 == "hurs":
+        if x1_ds[var2].max() > 100:
+            click.echo("WARNING: pred {var2} has values > 100: clip to max 100.0")
+            x1_ds[var2] = x1_ds[var2].clip(max=100.0)
+
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
     # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
     # (y, x) on a curvilinear one where lat/lon are 2-D coordinates.
+    sdims = spatial_dims(x1_ds, var)
 
     # Force loading when testing on smaller datasets so quick to run
     # Works well on 6 years 3 members
@@ -1821,6 +2103,64 @@ def multivar(
         x1_ds.load()
 
     scale, shift = convert_threshold_units(x0_ds, var)
+
+    # Compute bivariate distribution scores
+
+    pss_ds = calc_bivariate_pdf_metric_xr(
+        x0_ds,
+        x1_ds,
+        var_x=var,
+        var_y=var2,
+        index_fn=None,
+        dim=("time", *sdims),
+        season=season,
+        nbins=50,
+        bin_target_only=True,
+        typedistance="pss",
+        member_name=member_dim,
+    )
+
+    lhd_ds = calc_bivariate_pdf_metric_xr(
+        x0_ds,
+        x1_ds,
+        var_x=var,
+        var_y=var2,
+        index_fn=None,
+        dim=("time", *sdims),
+        season=season,
+        nbins=50,
+        bin_target_only=True,
+        typedistance="lhd",
+        member_name=member_dim,
+    )
+
+    pssf_ds = calc_bivariate_pdf_metric_xr(
+        x0_ds,
+        x1_ds,
+        var_x=var,
+        var_y=var2,
+        index_fn=None,
+        dim=("time",),
+        season=season,
+        nbins=50,
+        bin_target_only=True,
+        typedistance="pss",
+        member_name=member_dim,
+    )
+
+    lhdf_ds = calc_bivariate_pdf_metric_xr(
+        x0_ds,
+        x1_ds,
+        var_x=var,
+        var_y=var2,
+        index_fn=None,
+        dim=("time",),
+        season=season,
+        nbins=50,
+        bin_target_only=True,
+        typedistance="lhd",
+        member_name=member_dim,
+    )
 
     # Compute Pearson Correlation of daily data between variables (over time): field
     click.echo(
@@ -1851,6 +2191,28 @@ def multivar(
         )
     )
 
+    if {var, var2} == {"tasmax", "tasmin"}:
+        # Difference between the two reference variables (var - var2)
+        diff_name = "tasmax_tasmin"
+        x0_diff = (x0_ds["tasmax"] - x0_ds["tasmin"]).to_dataset(name=diff_name)
+        x0_diff[diff_name].attrs["long_name"] = "tasmax minus tasmin"
+        x1_diff = (x1_ds["tasmax"] - x1_ds["tasmin"]).to_dataset(name=diff_name)
+        x1_diff[diff_name].attrs["long_name"] = "tasmax minus tasmin"
+        # Compute bias of annual max diurnal temperature range
+        # Compute Bias of annual max (over time): field
+        # **precip Rx1day fast track; temperature TXx, TNx slow track?
+        click.echo("Computing Bias of annual max (over time): field...")
+        biasf_maxdtr_ds, targf_maxdtr_ds, predf_maxdtr_ds = bias_index(
+            x0_diff,
+            x1_diff,
+            var=diff_name,
+            season=season,
+            index_fn=indices.ann_extrema,
+            maxmin="max",
+            cmean=True,
+            output_index=True,
+        )
+
     # Consolidate and save all slow metrics
     click.echo("Combining and saving metrics...")
     metrics = {
@@ -1860,9 +2222,29 @@ def multivar(
         "targ_mv_scorr_field": targ_mv_scorrf_ds,
         "pred_mv_scorr_field": pred_mv_scorrf_ds,
         "bias_mv_scorr_field": bias_mv_scorrf_ds,
+        "pss_field": pssf_ds,
+        "lhd_field": lhdf_ds,
     }
+
+    metrics_float = {
+        "pss_float": pss_ds,
+        "lhd_float": lhd_ds,
+    }
+
     metrics_path = _get_output_path(output, "metrics_mv_field.zarr")
-    write_zarr(metrics, metrics_path, mode="w", var=var + var2)
+    write_zarr(metrics, metrics_path, mode="w", var=f"{var}_{var2}")
+
+    metrics_path_float = _get_output_path(output, "metrics_mv_float.zarr")
+    write_zarr(metrics_float, metrics_path_float, mode="w", var=f"{var}_{var2}")
+
+    if {var, var2} == {"tasmax", "tasmin"}:
+        metrics_dtr = {
+            "targ_maxdtr_field": targf_maxdtr_ds,
+            "pred_maxdtr_field": predf_maxdtr_ds,
+            "bias_maxdtr_field": biasf_maxdtr_ds,
+        }
+        metrics_dtr_path = _get_output_path(output, "metrics_dtr_field.zarr")
+        write_zarr(metrics_dtr, metrics_dtr_path, mode="w", var=f"{var}_{var2}")
 
     click.echo(f"Saved all multi-variate metrics to {metrics_path} etc...")
 
@@ -2180,8 +2562,24 @@ def prob(
     # Check for different pr units in target vs prediction
     if var == "pr":
         if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo("WARNING: pr converted from mm/day to kg/m2/s")
+            click.echo(
+                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
+            )
             x1_ds["pr"] = x1_ds["pr"] / 86400.0
+        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+            click.echo(
+                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
+            )
+            x1_ds["pr"] = x1_ds["pr"] * 86400.0
+
+    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
+        if x1_ds[var].min() < 0:
+            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
+            x1_ds[var] = x1_ds[var].clip(min=0.0)
+    if var == "hurs":
+        if x1_ds[var].max() > 100:
+            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=None)
     sdims = spatial_dims(x1_ds, var)
@@ -2253,7 +2651,7 @@ def prob(
     "--x0",
     required=True,
     type=click.Path(exists=True),
-    help="Path to ground-truth NetCDF file.",
+    help="Path to NetCDF file.",
 )
 @click.option("--var", required=True, type=str, help="Variable name to evaluate.")
 @click.option(
@@ -2261,6 +2659,19 @@ def prob(
     required=True,
     type=str,
     help="Directory or file path for the output Zarr results.",
+)
+@click.option(
+    "--member-dim",
+    type=str,
+    default=None,
+    help="Name of member dimension if input ensemble prediction.",
+)
+@click.option(
+    "--pool-members",
+    type=bool,
+    default=True,
+    help="If True (default), pool all ensemble members into one threshold; "
+    "if False, compute a separate threshold per member.",
 )
 @click.option(
     "--align-leap-days",
@@ -2284,6 +2695,8 @@ def cdquantiles(
     x0: str,
     var: str,
     output: str,
+    member_dim: str | None,
+    pool_members: bool,
     align_leap_days: str | None,
     force_load: bool,
     use_dask: bool,
@@ -2291,7 +2704,7 @@ def cdquantiles(
     """
     Run the calendar day extreme threshold computation workflow.
 
-    Computes target 90th and 10th calendar percentiles for use
+    Computes 90th and 10th calendar percentiles for use
     in fn cdextremes().
 
     Parameters
@@ -2302,6 +2715,13 @@ def cdquantiles(
         Variable name to evaluate.
     output : str
         Directory for netcdf threshold fields.
+    member_dim : str | None
+        Name of the member dimension if the input is an ensemble; it is
+        renamed to "member".
+    pool_members : bool
+        If True, pool all members into one threshold field; if False, compute
+        one threshold field per member. Ignored when there is no "member"
+        dimension.
     align_leap_days : str | None
         Options to align datasets to standard calendar by filling missing leap days.
     force_load : bool
@@ -2334,21 +2754,37 @@ def cdquantiles(
     if force_load:
         x0_ds.load()
 
+    if isinstance(member_dim, str):
+        # Over-ride member dimension to be called "member"
+        x0_ds = ensure_member_coords(x0_ds, dim=member_dim, new_name="member")
+
+    pool_dim = None
+    if "member" in x0_ds.dims:
+        if pool_members:
+            click.echo("Pooling all members into a single threshold field")
+            pool_dim = "member"
+        else:
+            click.echo("Computing a separate threshold field per member")
+
     # Compute Bias of freq gt 90th cal_day percentile: field
     click.echo("Computing Target 90th cal_day percentile: field... SLOW...")
 
-    targ_var90p_quantile = indices.calday_quantile(x0_ds, var=var, q=0.9, padding=2)
-    targ_var90p_quantile_path = _get_output_path(output, "targ_quantile_var90p.nc")
-    targ_var90p_quantile.to_netcdf(targ_var90p_quantile_path)
-    click.echo(f"Saved Target 90th cal_day percentile to {targ_var90p_quantile_path}")
+    var_quantile = indices.calday_quantile(
+        x0_ds, var=var, q=0.9, padding=2, pool_dim=pool_dim
+    )
+    var90p_quantile_path = _get_output_path(output, "quantile_var90p.nc")
+    var_quantile.to_netcdf(var90p_quantile_path)
+    click.echo(f"Saved Target 90th cal_day percentile to {var90p_quantile_path}")
 
     # Compute time Bias of freq timesteps lt 10th cal_day percentile: field
     click.echo("Computing Target 10th cal_day percentile: field... SLOW...")
 
-    targ_var10p_quantile = indices.calday_quantile(x0_ds, var=var, q=0.1, padding=2)
-    targ_var10p_quantile_path = _get_output_path(output, "targ_quantile_var10p.nc")
-    targ_var10p_quantile.to_netcdf(targ_var10p_quantile_path)
-    click.echo(f"Saved Target 10th cal_day percentile to {targ_var10p_quantile_path}")
+    var_quantile = indices.calday_quantile(
+        x0_ds, var=var, q=0.1, padding=2, pool_dim=pool_dim
+    )
+    var10p_quantile_path = _get_output_path(output, "quantile_var10p.nc")
+    var_quantile.to_netcdf(var10p_quantile_path)
+    click.echo(f"Saved Target 10th cal_day percentile to {var10p_quantile_path}")
 
 
 @main.command()
@@ -2372,10 +2808,28 @@ def cdquantiles(
     help="Directory or file path for the output Zarr results.",
 )
 @click.option(
-    "--thresh-dir",
+    "--thresh-path-90p",
     required=True,
     type=str,
-    help="Directory for the netcdf threshold files.",
+    help="Path for netcdf target threshold 90P.",
+)
+@click.option(
+    "--thresh-path-10p",
+    required=True,
+    type=str,
+    help="Path for netcdf target threshold 10P.",
+)
+@click.option(
+    "--thresh-path-pred-90p",
+    type=str,
+    default=None,
+    help="Path for netcdf prediction threshold 90P (default None: use target).",
+)
+@click.option(
+    "--thresh-path-pred-10p",
+    type=str,
+    default=None,
+    help="Path for netcdf prediction threshold 10P (default None: use target).",
 )
 @click.option(
     "--season",
@@ -2412,7 +2866,10 @@ def cdextremes(
     x1: str,
     var: str,
     output: str,
-    thresh_dir: str,
+    thresh_path_90p: str,
+    thresh_path_10p: str,
+    thresh_path_pred_90p: str | None,
+    thresh_path_pred_10p: str | None,
     season: str | None,
     align_leap_days: str | None,
     member_num: int | None,
@@ -2435,9 +2892,18 @@ def cdextremes(
         Variable name to evaluate.
     output : str
         Directory, file prefix, or final Zarr store path.
-    thresh_dir : str
-        Directory for netcdf threshold files (from fn )
-        targ_quantile_var90p.nc, targ_quantile_var10p.nc
+    thresh_path_90p : str
+        Path for netcdf 90% threshold file (from fn cdquantiles)
+        e.g. quantile_var90p.nc
+    thresh_path_10p : str
+        Path for netcdf 10% threshold file (from fn cdquantiles)
+        e.g. quantile_var10p.nc
+    thresh_path_pred_90p : str | None
+        Separate file if use prediction based 90% threshold for prediction.
+        This can be 1 threshold for all members or a separate threshold for
+        each member, but the choice may effect the order of output dims.
+    thresh_path_pred_10p : str | None
+        Separate file if use prediction based 10% threshold for prediction.
     season : str | None
         Optional season or month standard name.
     align_leap_days : str | None
@@ -2480,8 +2946,24 @@ def cdextremes(
     # Check for different pr units in target vs prediction
     if var == "pr":
         if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo("WARNING: pr converted from mm/day to kg/m2/s")
+            click.echo(
+                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
+            )
             x1_ds["pr"] = x1_ds["pr"] / 86400.0
+        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+            click.echo(
+                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
+            )
+            x1_ds["pr"] = x1_ds["pr"] * 86400.0
+
+    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
+        if x1_ds[var].min() < 0:
+            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
+            x1_ds[var] = x1_ds[var].clip(min=0.0)
+    if var == "hurs":
+        if x1_ds[var].max() > 100:
+            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
     # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
@@ -2493,10 +2975,10 @@ def cdextremes(
         x0_ds.load()
         x1_ds.load()
 
-    calday_90p_path = _get_output_path(thresh_dir, "targ_quantile_var90p.nc")
-    calday_10p_path = _get_output_path(thresh_dir, "targ_quantile_var10p.nc")
+    calday_90p_path = thresh_path_90p
+    calday_10p_path = thresh_path_10p
 
-    if not os.path.isfile(calday_90p_path) and not os.path.isfile(calday_10p_path):
+    if not os.path.isfile(calday_90p_path) or not os.path.isfile(calday_10p_path):
         click.echo(
             f"Target threshold files do not exist: {calday_90p_path}; {calday_10p_path}. "
             f"Use track cdquantiles to compute these for variable {var}."
@@ -2506,102 +2988,205 @@ def cdextremes(
             f"Use track cdquantiles to compute these for variable {var}."
         )
 
-    if os.path.isfile(calday_90p_path):
-        targ_var90p_quantile = load_dataset(
-            calday_90p_path, chunks="auto" if use_dask else None
-        )
-
-        click.echo(f"Loaded threshold file: {calday_90p_path}")
-
-        if len(targ_var90p_quantile[var].dims) < 3:
+    if isinstance(thresh_path_pred_90p, str):
+        calday_90p_pred_path = thresh_path_pred_90p
+        if not os.path.isfile(calday_90p_pred_path):
             click.echo(
-                f"WARNING: expected at least 3 dimensions but got: {targ_var90p_quantile[var].dims}"
+                f"Pred threshold file doesn't exist: {calday_90p_pred_path}. "
+                f"Use track cdquantiles to compute this for variable {var}."
             )
-
-        # Compute Bias of freq gt 90th cal_day percentile: field
-        click.echo("Computing Bias of freq gt 90th cal_day percentile: field...")
-        biasf_freq90p_ds = bias_index(
-            x0_ds,
-            x1_ds,
-            var=var,
-            season=season,
-            index_fn=indices.ann_freq_wrt_array,
-            threshold=targ_var90p_quantile,
-            relation="gt",
-            cmean=True,
-        )
-
-        # Compute Bias of max spell duration index (over time): field
-        click.echo("Computing Bias of max spell duration index (over time): field...")
-        biasf_spell90p_ds = bias_index(
-            x0_ds,
-            x1_ds,
-            var=var,
-            season=season,
-            index_fn=indices.ann_maxspell_wrt_array,
-            threshold=targ_var90p_quantile,
-            relation="gt",
-            cmean=True,
-        )
-
-        metrics_90p = {
-            "bias_freq90p_field": biasf_freq90p_ds,
-            "bias_spell90p_field": biasf_spell90p_ds,
-        }
-
+            raise ValueError(
+                f"Pred threshold file doesn't exist: {calday_90p_pred_path}. "
+                f"Use track cdquantiles to compute this for variable {var}."
+            )
     else:
-        click.echo(
-            f"Target threshold file does not exist: {calday_90p_path}. Use track cdquantiles to compute this for variable {var}."
-        )
+        calday_90p_pred_path = calday_90p_path
 
-    if os.path.isfile(calday_10p_path):
-        targ_var10p_quantile = load_dataset(
-            calday_10p_path, chunks="auto" if use_dask else None
-        )
-
-        click.echo(f"Loaded threshold file: {calday_10p_path}")
-
-        if len(targ_var10p_quantile[var].dims) < 3:
+    if isinstance(thresh_path_pred_10p, str):
+        calday_10p_pred_path = thresh_path_pred_10p
+        if not os.path.isfile(calday_10p_pred_path):
             click.echo(
-                f"WARNING: expected at least 3 dimensions but got: {targ_var10p_quantile[var].dims}"
+                f"Pred threshold file doesn't exist: {calday_10p_pred_path}. "
+                f"Use track cdquantiles to compute this for variable {var}."
             )
-
-        # Compute time Bias of freq timesteps lt 10th cal_day percentile: field
-        click.echo("Computing Bias of freq lt 10th cal_day percentile: field...")
-        biasf_freq10p_ds = bias_index(
-            x0_ds,
-            x1_ds,
-            var=var,
-            season=season,
-            index_fn=indices.ann_freq_wrt_array,
-            threshold=targ_var10p_quantile,
-            relation="lt",
-            cmean=True,
-        )
-
-        # Compute Bias of max spell duration index (over time): field
-        click.echo("Computing Bias of max spell duration index (over time): field...")
-        biasf_spell10p_ds = bias_index(
-            x0_ds,
-            x1_ds,
-            var=var,
-            season=season,
-            index_fn=indices.ann_maxspell_wrt_array,
-            threshold=targ_var10p_quantile,
-            relation="lt",
-            cmean=True,
-        )
-
-        metrics_10p = {
-            "bias_freq10p_field": biasf_freq10p_ds,
-            "bias_spell10p_field": biasf_spell10p_ds,
-        }
-
+            raise ValueError(
+                f"Pred threshold file doesn't exist: {calday_10p_pred_path}. "
+                f"Use track cdquantiles to compute this for variable {var}."
+            )
     else:
+        calday_10p_pred_path = calday_10p_path
+
+    # ------ 90th Percentile Threshold ------
+
+    targ_var90p_quantile = load_dataset(
+        calday_90p_path,
+        chunks=None,  # "auto" if use_dask else None
+    )
+    click.echo(f"Loaded target threshold file: {calday_90p_path}")
+
+    if len(targ_var90p_quantile[var].dims) < 3:
         click.echo(
-            f"Target threshold file does not exist: {calday_10p_path}. "
-            f"Use track cdquantiles to compute this for variable {var}."
+            f"WARNING: expected at least 3 dimensions but got: {targ_var90p_quantile[var].dims}"
         )
+
+    pred_var90p_quantile = load_dataset(
+        calday_90p_pred_path,
+        chunks=None,  # "auto" if use_dask else None
+    )
+    click.echo(f"Loaded pred threshold file: {calday_90p_pred_path}")
+
+    if len(pred_var90p_quantile[var].dims) < 3:
+        click.echo(
+            f"WARNING: expected at least 3 dimensions but got: {pred_var90p_quantile[var].dims}"
+        )
+
+    targ_var90p_quantile, pred_var90p_quantile, member_dim = align_dims(
+        targ_var90p_quantile, pred_var90p_quantile, member=member_num
+    )
+
+    # Compute Bias of freq gt 90th cal_day percentile: field
+    click.echo("Computing Bias of freq gt 90th cal_day percentile: field...")
+    biasf_freq90p_ds, targf_freq90p_ds, predf_freq90p_ds = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_freq_wrt_array,
+        x0_index_kwargs={"threshold": targ_var90p_quantile},
+        x1_index_kwargs={"threshold": pred_var90p_quantile},
+        relation="gt",
+        cmean=True,
+        output_index=True,
+    )
+
+    # Compute Bias of WSDI (freq of days in spell of length > 6): field
+    click.echo("Computing Bias of WSDI (freq of days in spell of length > 6): field...")
+    biasf_wsdi90p_ds, targf_wsdi90p_ds, predf_wsdi90p_ds = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_spellfreq_wrt_array,
+        x0_index_kwargs={"threshold": targ_var90p_quantile},
+        x1_index_kwargs={"threshold": pred_var90p_quantile},
+        min_length=6,
+        relation="gt",
+        cmean=True,
+        output_index=True,
+    )
+
+    # Compute Bias of max spell duration index (over time): field
+    click.echo("Computing Bias of max spell duration index (over time): field...")
+    biasf_spell90p_ds, targf_spell90p_ds, predf_spell90p_ds = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_maxspell_wrt_array,
+        x0_index_kwargs={"threshold": targ_var90p_quantile},
+        x1_index_kwargs={"threshold": pred_var90p_quantile},
+        relation="gt",
+        cmean=True,
+        output_index=True,
+    )
+
+    metrics_90p = {
+        "bias_freq90p_field": biasf_freq90p_ds,
+        "bias_WSDI90p_field": biasf_wsdi90p_ds,
+        "bias_spell90p_field": biasf_spell90p_ds,
+        "targ_freq90p_field": targf_freq90p_ds,
+        "pred_freq90p_field": predf_freq90p_ds,
+        "targ_WSDI90p_field": targf_wsdi90p_ds,
+        "pred_WSDI90p_field": predf_wsdi90p_ds,
+        "targ_spell90p_field": targf_spell90p_ds,
+        "pred_spell90p_field": predf_spell90p_ds,
+    }
+
+    # ------ 10th Percentile Threshold ------
+
+    targ_var10p_quantile = load_dataset(
+        calday_10p_path,
+        chunks=None,  # "auto" if use_dask else None
+    )
+    click.echo(f"Loaded target threshold file: {calday_10p_path}")
+
+    if len(targ_var10p_quantile[var].dims) < 3:
+        click.echo(
+            f"WARNING: expected at least 3 dimensions but got: {targ_var10p_quantile[var].dims}"
+        )
+
+    pred_var10p_quantile = load_dataset(
+        calday_10p_pred_path,
+        chunks=None,  # "auto" if use_dask else None
+    )
+    click.echo(f"Loaded pred threshold file: {calday_10p_pred_path}")
+
+    if len(pred_var10p_quantile[var].dims) < 3:
+        click.echo(
+            f"WARNING: expected at least 3 dimensions but got: {pred_var10p_quantile[var].dims}"
+        )
+
+    targ_var10p_quantile, pred_var10p_quantile, member_dim = align_dims(
+        targ_var10p_quantile, pred_var10p_quantile, member=member_num
+    )
+
+    # Compute time Bias of freq timesteps lt 10th cal_day percentile: field
+    click.echo("Computing Bias of freq lt 10th cal_day percentile: field...")
+    biasf_freq10p_ds, targf_freq10p_ds, predf_freq10p_ds = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_freq_wrt_array,
+        x0_index_kwargs={"threshold": targ_var10p_quantile},
+        x1_index_kwargs={"threshold": pred_var10p_quantile},
+        relation="lt",
+        cmean=True,
+        output_index=True,
+    )
+
+    # Compute Bias of CSDI (freq of days in spell of length > 6): field
+    click.echo("Computing Bias of CSDI (freq of days in spell of length > 6): field...")
+    biasf_csdi10p_ds, targf_csdi10p_ds, predf_csdi10p_ds = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_spellfreq_wrt_array,
+        x0_index_kwargs={"threshold": targ_var10p_quantile},
+        x1_index_kwargs={"threshold": pred_var10p_quantile},
+        min_length=6,
+        relation="lt",
+        cmean=True,
+        output_index=True,
+    )
+
+    # Compute Bias of max spell duration index (over time): field
+    click.echo("Computing Bias of max spell duration index (over time): field...")
+    biasf_spell10p_ds, targf_spell10p_ds, predf_spell10p_ds = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_maxspell_wrt_array,
+        x0_index_kwargs={"threshold": targ_var10p_quantile},
+        x1_index_kwargs={"threshold": pred_var10p_quantile},
+        relation="lt",
+        cmean=True,
+        output_index=True,
+    )
+
+    metrics_10p = {
+        "bias_freq10p_field": biasf_freq10p_ds,
+        "bias_CSDI10p_field": biasf_csdi10p_ds,
+        "bias_spell10p_field": biasf_spell10p_ds,
+        "targ_freq10p_field": targf_freq10p_ds,
+        "pred_freq10p_field": predf_freq10p_ds,
+        "targ_CSDI10p_field": targf_csdi10p_ds,
+        "pred_CSDI10p_field": predf_csdi10p_ds,
+        "targ_spell10p_field": targf_spell10p_ds,
+        "pred_spell10p_field": predf_spell10p_ds,
+    }
 
     click.echo("Combining and saving metrics...")
     metrics = metrics_90p | metrics_10p
@@ -2678,7 +3263,7 @@ def binaryevents(
     """
     Run the binary-event evaluation workflow.
 
-    Computes SAL scores for x1 wrt x0
+    Computes SAL scores and Spatial FSS for x1 wrt x0
     for the specified variable and optionally filters by season.
 
     Parameters
@@ -2731,8 +3316,24 @@ def binaryevents(
     # Check for different pr units in target vs prediction
     if var == "pr":
         if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo("WARNING: pr converted from mm/day to kg/m2/s")
+            click.echo(
+                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
+            )
             x1_ds["pr"] = x1_ds["pr"] / 86400.0
+        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+            click.echo(
+                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
+            )
+            x1_ds["pr"] = x1_ds["pr"] * 86400.0
+
+    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
+        if x1_ds[var].min() < 0:
+            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
+            x1_ds[var] = x1_ds[var].clip(min=0.0)
+    if var == "hurs":
+        if x1_ds[var].max() > 100:
+            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
 
