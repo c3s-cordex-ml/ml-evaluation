@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import click
+import numpy as np
 import xarray as xr
 from ml_evaluation.evaluation.diagnostics import (
     bias_index,
@@ -31,14 +32,17 @@ from ml_evaluation.evaluation.signal import (
     compute_signal,
     snap_grid,
 )
-from ml_evaluation.io import load_dataset, write_zarr, dask_default_params
+from ml_evaluation.io import load_dataset, write_json, write_zarr, dask_default_params
 from ml_evaluation.transformations import (
     align_dims,
     convert_threshold_units,
     spatial_dims,
     spatial_dims_present,
+    standardize_precip_units,
     ensure_member_coords,
 )
+
+BENCHMARK_MEMBER_SEED = 42
 
 
 def _get_output_path(base: str, default_name: str) -> str:
@@ -64,7 +68,7 @@ def _get_output_path(base: str, default_name: str) -> str:
     """
     if os.path.isdir(base):
         return os.path.join(base, default_name)
-    if base.endswith(".zarr"):
+    if base.endswith((".zarr", ".json")):
         return base
     return f"{base}_{default_name}"
 
@@ -607,6 +611,352 @@ def fast(
     click.echo(f"Saved all fast-track metrics to {metrics_path_field} etc...")
 
     click.echo("Fast-track evaluation complete.")
+
+
+@main.command()
+@click.option(
+    "--x0",
+    required=True,
+    type=str,
+    help=(
+        "Path to ground-truth NetCDF file, or a quoted glob pattern "
+        "(e.g. 'test/*_century/target/*.nc') to combine several files along time."
+    ),
+)
+@click.option(
+    "--x1",
+    required=True,
+    type=str,
+    help=(
+        "Path to predictions NetCDF file, or a quoted glob pattern "
+        "to combine several files along time."
+    ),
+)
+@click.option(
+    "--var",
+    required=True,
+    type=click.Choice(["pr", "tasmax"]),
+    help="Variable to evaluate: precipitation (pr) or maximum daily temperature (tasmax).",
+)
+@click.option(
+    "--output",
+    required=True,
+    type=str,
+    help="Directory, file prefix, or final JSON file path.",
+)
+@click.option(
+    "--season",
+    type=str,
+    default=None,
+    help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
+)
+@click.option(
+    "--align-leap-days",
+    type=str,
+    default=None,
+    help="Options to align datasets to standard calendar by filling missing leap days.",
+)
+@click.option(
+    "--max-members",
+    type=click.IntRange(min=1),
+    default=5,
+    show_default=True,
+    help=(
+        "Maximum number of ensemble members (randomly selected) used when the "
+        "predictions are an ensemble. Use 1 to evaluate a single random member."
+    ),
+)
+@click.option(
+    "--force-load",
+    type=bool,
+    default=False,
+    help="Option to load data into memory for quick testing of small datasets.",
+)
+@click.option(
+    "--use-dask",
+    type=bool,
+    default=False,
+    help="Option to use Dask for parallel processing.",
+)
+def benchmark(
+    x0: str,
+    x1: str,
+    var: str,
+    output: str,
+    season: str | None,
+    align_leap_days: str | None,
+    max_members: int,
+    force_load: bool,
+    use_dask: bool,
+) -> None:
+    """Compute scalar CORDEX-ML-Bench comparison metrics for 'pr' or 'tasmax'.
+
+        Parameters
+    ----------
+    x0 : str
+        Path to ground-truth NetCDF file, or a glob pattern matching several
+        files, which are combined along time (quote it in the shell).
+    x1 : str
+        Path to predictions NetCDF file, or a glob pattern matching several
+        files, which are combined along time (quote it in the shell).
+    var : str
+        Variable name to evaluate.
+    output : str
+        Directory, file prefix, or final Zarr store path.
+    season : str | None
+        Optional season or month standard name.
+    align_leap_days : str | None
+        Options to align datasets to standard calendar by filling missing leap days.
+    max_members : int
+        Maximum number of ensemble members (randomly selected) used when x1 is
+        an ensemble. Use 1 to evaluate a single random member.
+    force_load : bool
+        Option to load data into memory for quick testing of small datasets.
+    use_dask : bool
+        Option to use Dask for parallel processing.
+
+    Returns
+    -------
+    None
+
+    Notes
+    -----
+    When x1 is an ensemble, members are handled as in the CORDEX-ML-Bench paper
+    and ``cordex-bench-eval``. A random subset of up to ``max_members`` members
+    is drawn once (fixed seed ``BENCHMARK_MEMBER_SEED`` for reproducibility) and
+    shared by all metrics; one member of that subset is the "single" member.
+
+    - Mean aspects (rmse, bias_mean): ensemble mean of the subset.
+    - Extremes (bias_max1day, bias_sdii): index per member, bias averaged over
+      members, then absolute value and spatial mean.
+    - Distributions (lhd, pss): score per member, averaged over members.
+    - ralsd, bias_annstd: single random member.
+    """
+    if use_dask:
+        from dask.distributed import Client
+
+        _client = Client(**dask_default_params)
+        click.echo("Using dask")
+
+    click.echo(f"Running benchmark evaluation for variable '{var}'...")
+    click.echo(f"Loading reference: {x0}")
+    x0_ds = load_dataset(
+        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
+    )[[var]]
+    click.echo(f"Loading prediction: {x1}")
+    x1_ds = load_dataset(
+        x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
+    )[[var]]
+
+    # Ensemble size
+    extra_dims = set(x1_ds.dims) - set(x0_ds.dims)
+    member_dim = extra_dims.pop() if len(extra_dims) == 1 else None
+    n_members = x1_ds.sizes[member_dim] if member_dim is not None else 1
+
+    # Draw a random subset of up to `max_members`
+    members = None
+    if member_dim is not None and n_members > 1:
+        rng = np.random.default_rng(BENCHMARK_MEMBER_SEED)
+        order = rng.permutation(n_members)
+        subset = np.sort(order[:max_members])
+        # The single member metrics (ralsd, bias_annstd) is drawn from the same subset
+        single_pos = int(np.searchsorted(subset, order[0]))
+        x1_ds = x1_ds.isel({member_dim: subset})
+        members = subset.tolist()
+        click.echo(f"Members used: {members} (single member: {int(order[0])})")
+
+    # Drop the member dimension if the file has a single member
+    if member_dim is not None and n_members == 1:
+        members = [0]
+        x1_ds = x1_ds.squeeze(member_dim, drop=True)
+        member_dim = None
+
+    # Ensure dimensions are aligned
+    x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds)
+
+    # Spatial dimensions.
+    sdims = spatial_dims(x1_ds, var)
+
+    # Ensure precipitation is in mm/day
+    if var == "pr":
+        x0_ds = standardize_precip_units(x0_ds, var)
+        x1_ds = standardize_precip_units(x1_ds, var)
+
+    # Force loading when testing on smaller datasets so quick to run
+    if force_load:
+        x0_ds.load()
+        x1_ds.load()
+
+    # Ensembel mean and single member. The same in deterministic models
+    if member_dim is not None:
+        x1_ensmean = x1_ds.mean(member_dim, keep_attrs=True)
+        x1_single = x1_ds.isel({member_dim: single_pos}, drop=True)
+    else:
+        x1_ensmean = x1_ds
+        x1_single = x1_ds
+
+    def _mean_members(obj):
+        """Average over the member dimension, if present."""
+        if member_dim is not None and member_dim in obj.dims:
+            return obj.mean(member_dim)
+        return obj
+
+    scale, shift = convert_threshold_units(x0_ds, var)
+
+    # -------------------
+    # RMSE (ensemble mean)
+    # -------------------
+
+    click.echo("Computing RMSE of daily data...")
+    rmse_ds = rmse_index(
+        x0_ds,
+        x1_ensmean,
+        var=var,
+        season=season,
+        dim=("time", *sdims),
+    )
+
+    # -------------------
+    # Bias (ensemble mean)
+    # -------------------
+
+    click.echo("Computing bias of the climatology...")
+    biasf_ds = bias_index(
+        x0_ds,
+        x1_ensmean,
+        var=var,
+        season=season,
+        index_fn=indices.mean,
+        output_index=False,
+    )
+    bias_ds = abs(biasf_ds).mean()
+
+    # -------------------
+    # RAPSD (single random member)
+    # -------------------
+
+    click.echo("Computing Power Spectral Density (PSD)...")
+    psd_x0, psd_x1 = psd(x0_ds, x1_single, var=var, season=season)
+    click.echo("Computing Radially Averaged Log Spectral Distance (RALSD)...")
+    ralsd_val = ralsd(psd_x0, psd_x1, var)
+    # Alternative (paper): score per member, then mean over members
+    #   psd_x0, psd_x1 = psd(x0_ds, x1_ds, var=var, season=season)
+    #   ralsd_val = _mean_members(ralsd(psd_x0, psd_x1, var))
+
+    # -------------------
+    # Mean annual maxima (index per member, bias averaged over members)
+    # -------------------
+    click.echo("Computing bias of the mean annual daily maxima...")
+    biasf_max1day_ds = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_extrema,
+        maxmin="max",
+        cmean=True,
+    )
+    # Aggregate to a scalar
+    bias_max1day = abs(_mean_members(biasf_max1day_ds[var])).mean()
+
+    metrics = {
+        "rmse": rmse_ds,
+        "bias_mean": bias_ds,
+        "ralsd": ralsd_val,
+        "bias_max1day": bias_max1day,
+    }
+
+    # -------------------
+    # pr specific
+    # -------------------
+
+    if var == "pr":
+        click.echo("Computing bias of the Simple Daily Intensity Index (SDII)...")
+        biasf_sdii_ds = bias_index(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=indices.ann_sdii,
+            wet_threshold=1.0 * scale + shift,
+            cmean=True,
+            output_index=False,
+        )
+        # Aggregate to a scalar
+        metrics["bias_sdii"] = abs(_mean_members(biasf_sdii_ds[var])).mean()
+
+        click.echo("Computing Logarithmic Histogram Distance (LHD)...")
+        lhd_ds = calc_pdf_metric_xr(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=None,
+            dim=("time", *sdims),
+            bins_arr=np.linspace(0.0, 600.0, 61),
+            typedistance="lhd",
+            member_name=member_dim,
+        )
+        # aggregate to a scalar
+        metrics["lhd"] = _mean_members(lhd_ds)
+
+    # -------------------
+    # tasmax specific
+    # -------------------
+
+    elif var == "tasmax":
+        click.echo("Computing the Perkins Skill Score (PSS)...")
+        pss_ds = calc_pdf_metric_xr(
+            x0_ds,
+            x1_ds,
+            var=var,
+            season=season,
+            index_fn=None,
+            dim=("time", *sdims),
+            bins_arr=None,
+            nbins=100,
+            bin_target_only=True,
+            typedistance="pss",
+            member_name=member_dim,
+        )
+        # aggregate to a scalar
+        metrics["pss"] = _mean_members(pss_ds)
+
+        click.echo("Computing bias of the Interannual Variability (IAV)...")
+        biasf_annstd_ds = bias_index(
+            x0_ds,
+            x1_single,
+            var=var,
+            season=season,
+            index_fn=indices.interannual_var,
+        )
+        # Aggregate to a scalar
+        metrics["bias_annstd"] = abs(biasf_annstd_ds).mean()
+        # Alternative (paper):
+        #   biasf_annstd_ds = bias_index(
+        #       x0_ds,
+        #       x1_ds,
+        #       var=var,
+        #       season=season,
+        #       index_fn=indices.interannual_var,
+        #   )
+        #   metrics["bias_annstd"] = abs(_mean_members(biasf_annstd_ds)).mean()
+
+    # Save all benchmark-track metrics
+    click.echo("Combining and saving metrics...")
+
+    metrics = dict(sorted(metrics.items()))
+    metrics_path = _get_output_path(output, "metrics_benchmark.json")
+    write_json(
+        metrics,
+        metrics_path,
+        var=var,
+        attrs={"n_members": n_members, "members": members},
+    )
+
+    click.echo(f"Saved benchmark metrics to {metrics_path}")
+
+    click.echo("Benchmark evaluation complete.")
 
 
 @main.command()
