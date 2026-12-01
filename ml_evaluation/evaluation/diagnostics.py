@@ -971,7 +971,7 @@ def calc_pdf_metric_nparray(
         Explicitly define bins for histogram (default method, else use nbins).
     nbins : int, default 100
         Define bins using default hist method with nbins based on target arr0.
-    bin_target_only : bool, default False
+    bin_target_only : bool, default True
         True: for nbins option, base on target truth range only.
         False: for nbins option, base on truth and prediction range.
     typedistance : str, default 'pss'
@@ -1007,7 +1007,6 @@ def calc_pdf_metric_nparray(
         arr_max = np.array([arr0.max(), arr1.max()]).max()
         if bin_target_only:
             # Fit bins to target truth only so same for all prediction model comparisons
-            # extend a little so see if extended tails in prediction
             arr_min = arr0.min()
             arr_max = arr0.max()
             bins_arr = np.linspace(arr_min, arr_max, nbins + 1)
@@ -1360,7 +1359,7 @@ def calc_pdf_metric_xr(
         Explicitly defined bins for histogram.
     nbins : int, default 100
         Number of bins for histogram.
-    bin_target_only : bool, default False
+    bin_target_only : bool, default True
         True: base nbins range on target truth range only.
         False: base range on truth and prediction range combined.
     printBins : bool, default False
@@ -1542,7 +1541,7 @@ def calc_histdata_xr(
         Explicitly defined bins for histogram.
     nbins : int, default 100
         Number of bins for histogram.
-    bin_target_only : bool, default False
+    bin_target_only : bool, default True
         True: base nbins range on target truth range only.
         False: base range on truth and prediction range combined.
     **index_kwargs : Any
@@ -2871,7 +2870,7 @@ def calc_bivariate_pdf_metric_nparray(
     bins_x: np.ndarray | None = None,
     bins_y: np.ndarray | None = None,
     nbins: int | tuple[int, int] = 50,
-    bin_target_only: bool = False,
+    bin_target_only: bool = True,
     typedistance: str = "pss",
     printBins: bool = False,
     min_freq: int = 10,
@@ -2900,7 +2899,7 @@ def calc_bivariate_pdf_metric_nparray(
         Number of bins per variable when bins_x/bins_y not given. A tuple
         gives (nbins_x, nbins_y). Note the joint histogram has nbins_x*nbins_y
         bins, so fewer bins per axis are needed than in the univariate case.
-    bin_target_only : bool, default False
+    bin_target_only : bool, default True
         True: for nbins option, base on target truth range only.
         False: for nbins option, base on truth and prediction range.
     typedistance : str, default 'pss'
@@ -3010,7 +3009,7 @@ def calc_bivariate_pdf_metric_xr(
     bins_x: np.ndarray | None = None,
     bins_y: np.ndarray | None = None,
     nbins: int | tuple[int, int] = 50,
-    bin_target_only: bool = False,
+    bin_target_only: bool = True,
     printBins: bool = False,
     typedistance: str = "pss",
     min_freq: int = 10,
@@ -3057,7 +3056,7 @@ def calc_bivariate_pdf_metric_xr(
         Explicitly defined bin edges for var_x and var_y.
     nbins : int or (int, int), default 50
         Number of bins per variable (or (nbins_x, nbins_y)) when bins not given.
-    bin_target_only : bool, default False
+    bin_target_only : bool, default True
         True: base nbins range on target truth range only.
         False: base range on truth and prediction range combined.
     printBins : bool, default False

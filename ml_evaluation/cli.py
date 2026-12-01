@@ -782,12 +782,21 @@ def benchmark(
         x0_ds = standardize_precip_units(x0_ds, var)
         x1_ds = standardize_precip_units(x1_ds, var)
 
+    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
+        if x1_ds[var].min() < 0:
+            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
+            x1_ds[var] = x1_ds[var].clip(min=0.0)
+    if var == "hurs":
+        if x1_ds[var].max() > 100:
+            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            x1_ds[var] = x1_ds[var].clip(max=100.0)
+
     # Force loading when testing on smaller datasets so quick to run
     if force_load:
         x0_ds.load()
         x1_ds.load()
 
-    # Ensembel mean and single member. The same in deterministic models
+    # Ensemble mean and single member. The same in deterministic models
     if member_dim is not None:
         x1_ensmean = x1_ds.mean(member_dim, keep_attrs=True)
         x1_single = x1_ds.isel({member_dim: single_pos}, drop=True)
@@ -1090,6 +1099,21 @@ def signal(
         hist_ds.load()
         fut_ds.load()
 
+    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
+        if hist_ds[var].min() < 0:
+            click.echo(f"WARNING: hist {var} has neg values: clip to min 0.0")
+            hist_ds[var] = hist_ds[var].clip(min=0.0)
+        if fut_ds[var].min() < 0:
+            click.echo(f"WARNING: fut {var} has neg values: clip to min 0.0")
+            fut_ds[var] = fut_ds[var].clip(min=0.0)
+    if var == "hurs":
+        if hist_ds[var].max() > 100:
+            click.echo("WARNING: hist {var} has values > 100: clip to max 100.0")
+            hist_ds[var] = hist_ds[var].clip(max=100.0)
+        if fut_ds[var].max() > 100:
+            click.echo("WARNING: fut {var} has values > 100: clip to max 100.0")
+            fut_ds[var] = fut_ds[var].clip(max=100.0)
+
     # Thresholds follow the (now canonical) data units.
     scale, shift = convert_threshold_units(hist_ds, var)
 
@@ -1218,6 +1242,7 @@ def slow(
 
         _client = Client(**dask_default_params)
         click.echo("Using dask")
+
     click.echo(f"Running slow-track evaluation for variable '{var}'...")
     click.echo(f"Loading reference: {x0}")
     x0_ds = load_dataset(
