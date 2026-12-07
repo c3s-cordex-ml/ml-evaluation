@@ -68,6 +68,8 @@ Example
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -298,7 +300,7 @@ def _select_years(years, values, window):
     return years[sel], values[sel]
 
 
-def _break_gaps(years, values):
+def _break_gaps(years: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Insert NaNs where the year axis jumps, so the line breaks at the gap.
 
     A signal run holds two disjoint periods on one axis (e.g. 1981-2000 and
@@ -516,24 +518,24 @@ def render_series(
 
 
 def plot_var_series(
-    paths,
-    out,
-    var,
-    index=None,
+    paths: Mapping[str, Any] | Sequence[str],
+    out: str,
+    var: str,
+    index: str | None = None,
     *,
-    reference=None,
-    reference_path=None,
-    driver=None,
-    driver_path=None,
-    baseline=None,
-    baseline_paths=None,
-    years=None,
-    scale=1.0,
-    units=None,
-    spread=None,
-    season="annual",
-    **kwargs,
-):
+    reference: str | None = None,
+    reference_path: str | None = None,
+    driver: str | None = None,
+    driver_path: str | None = None,
+    baseline: tuple[int, int] | None = None,
+    baseline_paths: Mapping[str, str] | Sequence[str] | None = None,
+    years: tuple[int, int] | Iterable[int] | None = None,
+    scale: float = 1.0,
+    units: str | None = None,
+    spread: str | None = None,
+    season: str = "annual",
+    **kwargs: Any,
+) -> str | None:
     """Plot one interannual panel for one variable and one index.
 
     Convenience wrapper over :func:`read_series` + :func:`render_series`.
@@ -652,8 +654,8 @@ def plot_var_series(
     for label, base in by_label.items():
         if isinstance(base, (list, tuple, set)):
             # several member runs: the line is their mean, the band their spread
-            members = [_one(b) for b in base]
-            years_v, values, lo, hi = member_spread(members, spread or "minmax")
+            member_series = [_one(b) for b in base]
+            years_v, values, lo, hi = member_spread(member_series, spread or "minmax")
             if spread is not None and years_v.size:
                 bands[label] = (years_v, lo, hi)
             d = ", ".join(str(b) for b in base)

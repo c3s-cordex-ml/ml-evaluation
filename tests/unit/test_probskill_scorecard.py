@@ -288,7 +288,10 @@ def test_unscored_size_is_an_error_not_a_blank_wedge(swept_cell: str) -> None:
 
 
 def test_row_sel_makes_one_store_several_rows(
-    swept_cell: str, tmp_path: pathlib.Path, captured: list[dict]
+    swept_cell: str,
+    tmp_path: pathlib.Path,
+    captured: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The ensemble-size figure: rows share a path and differ only by `sel`."""
     base = str(tmp_path)
@@ -303,13 +306,10 @@ def test_row_sel_makes_one_store_several_rows(
         seen.update(per_model)
         return render(per_model, out, **kwargs)
 
-    pp.render_multivar_probskill_scorecard = spy
-    try:
-        pp.plot_multivar_probskill_scorecard(
-            paths, str(tmp_path / "fig"), ["pr"], row_sel=row_sel
-        )
-    finally:
-        pp.render_multivar_probskill_scorecard = render
+    monkeypatch.setattr(pp, "render_multivar_probskill_scorecard", spy)
+    pp.plot_multivar_probskill_scorecard(
+        paths, str(tmp_path / "fig"), ["pr"], row_sel=row_sel
+    )
 
     assert list(seen) == [f"RESDIFF (n={n})" for n in sizes]
     serats = [seen[f"RESDIFF (n={n})"]["pr"]["serat"] for n in sizes]

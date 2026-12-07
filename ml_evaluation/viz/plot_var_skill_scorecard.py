@@ -195,14 +195,16 @@ def var_skill_columns(var: str, metrics=None) -> list[tuple[str, str]]:
     """
     if metrics is None:
         metrics = DEFAULT_METRICS_PR if var == "pr" else DEFAULT_METRICS_TEMP
-    columns = []
+    columns: list[tuple[str, str]] = []
     for m in metrics:
         key, label = m if isinstance(m, (tuple, list)) else (m, None)
-        if key not in VALUE_SRC:
+        key_str = str(key)
+        if key_str not in VALUE_SRC:
             raise KeyError(
                 f"unknown metric {key!r}; available: {', '.join(sorted(VALUE_SRC))}"
             )
-        columns.append((key, label or METRIC_LABELS.get(key, key)))
+        label_str = str(label) if label else METRIC_LABELS.get(key_str, key_str)
+        columns.append((key_str, label_str))
     if not columns:
         raise ValueError("metrics must select at least one column.")
     return columns
