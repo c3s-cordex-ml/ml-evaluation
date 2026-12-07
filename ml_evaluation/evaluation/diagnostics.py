@@ -24,7 +24,6 @@ from scipy.spatial.distance import jensenshannon
 
 from ml_evaluation.evaluation.utils import (
     filter_by_monthseason,
-    radial_average,
     xr_spearman_corr,
 )
 from ml_evaluation.transformations import spatial_dims
@@ -39,12 +38,18 @@ def bias_index(
     index_fn: Callable[..., xr.Dataset | xr.DataArray],
     season: str | None = None,
     relative: bool = False,
-    output_index=False,
+    output_index: bool = False,
     *,
     x0_index_kwargs: dict[str, Any] | None = None,
     x1_index_kwargs: dict[str, Any] | None = None,
     **index_kwargs: Any,
-) -> xr.Dataset | xr.DataArray:
+) -> (
+    xr.Dataset
+    | xr.DataArray
+    | tuple[
+        xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray
+    ]
+):
     """
     Compute the bias between x0 and x1 for a supplied index function.
 
@@ -77,8 +82,16 @@ def bias_index(
 
     Returns
     -------
-    xr.Dataset or xr.DataArray
-        Absolute or relative bias of the selected index.
+    xr.Dataset or xr.DataArray or tuple
+        The return type depends on ``output_index``:
+
+        - ``output_index=False`` (default): the absolute (x1 - x0) or relative
+          ((x1 - x0) / x0) bias of the selected index, as an xr.Dataset or
+          xr.DataArray (the same type ``index_fn`` returns).
+        - ``output_index=True``: a 3-tuple ``(bias, x0_index, x1_index)``,
+          where ``bias`` is as above and ``x0_index`` / ``x1_index`` are the
+          index values computed for x0 and x1, each an xr.Dataset or
+          xr.DataArray.
     """
 
     shared_kwargs = dict(index_kwargs)
@@ -111,12 +124,18 @@ def ratio_index(
     x1: xr.Dataset,
     index_fn: Callable[..., xr.Dataset | xr.DataArray],
     season: str | None = None,
-    output_index=False,
+    output_index: bool = False,
     *,
     x0_index_kwargs: dict[str, Any] | None = None,
     x1_index_kwargs: dict[str, Any] | None = None,
     **index_kwargs: Any,
-) -> xr.Dataset | xr.DataArray:
+) -> (
+    xr.Dataset
+    | xr.DataArray
+    | tuple[
+        xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray
+    ]
+):
     """
     Compute the ratio between x1 and x0 for a supplied index function.
 
@@ -133,7 +152,7 @@ def ratio_index(
     season : str | None, optional
         Season to filter before computing the index.
     output_index : bool, default False
-        If True, output indices too: bias, x0_index, x1_index
+        If True, output indices too: ratio, x0_index, x1_index
     x0_index_kwargs : Any
         Additional keyword arguments specific to x0,
         passed to the index function.
@@ -145,8 +164,16 @@ def ratio_index(
 
     Returns
     -------
-    xr.Dataset or xr.DataArray
-        Ratio of the selected index (x1 / x0).
+    xr.Dataset or xr.DataArray or tuple
+        The return type depends on ``output_index``:
+
+        - ``output_index=False`` (default): the ratio x1 / x0 of the selected
+          index, as an xr.Dataset or xr.DataArray (the same type ``index_fn``
+          returns).
+        - ``output_index=True``: a 3-tuple ``(ratio, x0_index, x1_index)``,
+          where ``ratio`` is as above and ``x0_index`` / ``x1_index`` are the
+          index values computed for x0 and x1, each an xr.Dataset or
+          xr.DataArray.
     """
 
     shared_kwargs = dict(index_kwargs)
@@ -419,6 +446,66 @@ def bias_multivariable_correlation(
     return output_ds
 
 
+def _psd_fields(
+    arr: np.ndarray, r: np.ndarray, nr: np.ndarray, nbins: int
+) -> np.ndarray:
+    """Radially averaged PSD of every 2D field in ``arr`` (shape ``(..., ny, nx)``)."""
+    ny, nx = arr.shape[-2:]
+    flat = arr.reshape(-1, ny, nx)
+    out = np.empty((flat.shape[0], nbins), dtype=np.float64)
+    for i, field in enumerate(flat):
+        field = np.nan_to_num(field, nan=0.0)  # 0 only sensible for precip
+        spec = fft.fftshift(fft.fft2(field))
+        power = np.abs(spec) ** 2 / (ny * nx)  # standardise by grid size
+        out[i] = (np.bincount(r, power.ravel(), minlength=len(nr)) / nr)[:nbins]
+    return out.reshape(*arr.shape[:-2], nbins)
+
+
+def _psd_time_mean(da: xr.DataArray, norm_psd: bool, cutoff: bool) -> Any:
+    """
+    Time-mean radially averaged PSD of ``da``, lazily if ``da`` is Dask-backed.
+
+    Assumes the last two dims are spatial and the third from last is time.
+    Returns the underlying (NumPy or Dask) array with dims
+    ``da.dims[:-3] + ("wavenumber",)``.
+    """
+    ydim, xdim = da.dims[-2:]
+    tdim = da.dims[-3]
+    ny, nx = da.sizes[ydim], da.sizes[xdim]
+
+    # Same radial binning as utils.radial_average, computed once
+    y, x = np.indices((ny, nx))
+    center = np.array([(x.max() - x.min()) / 2.0, (y.max() - y.min()) / 2.0])
+    r = np.hypot(x - center[0], y - center[1]).astype(np.int32).ravel()
+    nr = np.maximum(np.bincount(r), 1)
+    nbins = len(nr)
+    if cutoff:
+        # Option to ignore wavelengths that aren't fully resolved
+        max_ll = max(ny, nx)
+        nmax = max_ll // 2 + 1 if max_ll % 2 == 1 else max_ll // 2
+        nbins = min(nbins, nmax)
+
+    if da.chunks is not None:
+        # FFT needs whole spatial fields in each chunk
+        da = da.chunk({ydim: -1, xdim: -1, tdim: "auto"})
+
+    per_field = xr.apply_ufunc(
+        _psd_fields,
+        da,
+        kwargs={"r": r, "nr": nr, "nbins": nbins},
+        input_core_dims=[[ydim, xdim]],
+        output_core_dims=[["wavenumber"]],
+        dask="parallelized",
+        output_dtypes=[np.float64],
+        dask_gufunc_kwargs={"output_sizes": {"wavenumber": nbins}},
+    )
+    if norm_psd:
+        # Normalise over wavenumbers so each field's spectrum sums to one
+        per_field = per_field / per_field.sum("wavenumber")
+
+    return per_field.mean(tdim).transpose(..., "wavenumber").data
+
+
 # SPDX-FileCopyrightText: 2026 CORDEX
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 1.
@@ -464,7 +551,7 @@ def psd(
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
     if len(extra_dim) == 1:
-        member_dim = list(extra_dim)[0]
+        member_dim = str(next(iter(extra_dim)))
 
     x0_filtered = filter_by_monthseason(x0, season)
     x1_filtered = filter_by_monthseason(x1, season)
@@ -473,52 +560,14 @@ def psd(
     x1_da = x1_filtered[var]
 
     # Construct dims for psd output
-    x0_da_dims = list(x0_da.dims)
-    x1_da_dims = list(x1_da.dims)
-    x0_new_dims = x0_da_dims[:-3] + ["wavenumber"]
-    x1_new_dims = x1_da_dims[:-3] + ["wavenumber"]
+    x0_new_dims = list(x0_da.dims)[:-3] + ["wavenumber"]
+    x1_new_dims = list(x1_da.dims)[:-3] + ["wavenumber"]
 
-    x0_np = np.nan_to_num(x0_da.values, nan=0.0)  # 0 only sensible for precip
-    x1_np = np.nan_to_num(x1_da.values, nan=0.0)
-
-    fft_x0 = fft.fftshift(fft.fft2(x0_np, axes=(-2, -1)), axes=(-2, -1))
-    fft_x1 = fft.fftshift(fft.fft2(x1_np, axes=(-2, -1)), axes=(-2, -1))
-
-    # Standardise by size of region grid
-    power_x0 = np.abs(fft_x0) ** 2 / (fft_x0.shape[-2] * fft_x0.shape[-1])
-    power_x1 = np.abs(fft_x1) ** 2 / (fft_x1.shape[-2] * fft_x1.shape[-1])
-
-    psd_x0_list = [radial_average(p) for p in power_x0]
-    psd_x0_np = np.array(psd_x0_list)
-
-    # psd_x1_list = [radial_average(p) for p in power_x1]
-    # ensemble -> too many values to unpack as expects p shape [lat, lon]
-    # flatten power_x1 then put back together
-    flat_power_x1 = power_x1.reshape(
-        (np.prod(power_x1.shape[:-2]), *power_x1.shape[-2:])
-    )
-    psd_x1_list = [radial_average(p) for p in flat_power_x1]
-    psd_x1_np = np.array(psd_x1_list)
-    psd_x1_np = psd_x1_np.reshape(*power_x1.shape[:-2], psd_x1_np.shape[-1])
-
-    if cutoff:
-        # Option to ignore wavelengths that aren't fully resolved
-        max_ll = int(np.max([x0_np.shape[-2], x0_np.shape[-1]]))
-        if max_ll % 2 == 1:
-            Nmax = int(max_ll / 2) + 1  # e.g. 129 -> [0, 1, ..., 64]
-        else:
-            Nmax = int(max_ll / 2)  # e.g. 128 -> [0, 1, ..., 63]
-        psd_x0_np = psd_x0_np[..., :Nmax].copy()
-        psd_x1_np = psd_x1_np[..., :Nmax].copy()
-
-    if norm_psd:
-        # Normalise over wavenumbers, assumes last dimension
-        psd_x0_np = psd_x0_np / np.sum(psd_x0_np, axis=-1, keepdims=True)
-        psd_x1_np = psd_x1_np / np.sum(psd_x1_np, axis=-1, keepdims=True)
-
-    # Mean over time, assumes 2nd last dimension
-    avg_psd_x0 = np.mean(psd_x0_np, axis=-2)
-    avg_psd_x1 = np.mean(psd_x1_np, axis=-2)
+    # Lazy, chunk-wise computation: each task FFTs one 2D field at a time and
+    # the time mean is a Dask reduction, so the full (time, lat, lon) cube is
+    # never gathered on one worker nor held as complex FFT output in memory.
+    avg_psd_x0 = _psd_time_mean(x0_da, norm_psd=norm_psd, cutoff=cutoff)
+    avg_psd_x1 = _psd_time_mean(x1_da, norm_psd=norm_psd, cutoff=cutoff)
 
     psd_x0_da = xr.DataArray(avg_psd_x0, dims=x0_new_dims, name="PSD_x0")
     if member_dim is None:
@@ -706,6 +755,10 @@ def temporal_psd(
         return pxx
 
     def _apply(da: xr.DataArray) -> xr.DataArray:
+        if da.chunks is not None:
+            # Welch needs the whole time axis per chunk: shrink the other dims
+            # so a chunk stays small instead of holding the full array.
+            da = da.chunk({d: (-1 if d == time_dim else "auto") for d in da.dims})
         out = xr.apply_ufunc(
             _psd_1d,
             da,
@@ -938,6 +991,76 @@ def temporal_coherence(
 # SPDX-FileCopyrightText: 2026 Klima consulting
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 2.
+def _pdf_metric_from_counts(
+    pfreq: np.ndarray,
+    qfreq: np.ndarray,
+    bins_arr: np.ndarray,
+    typedistance: str,
+    min_freq: int = 10,
+) -> float:
+    """
+    Histogram-based distribution metric from 1D bin counts.
+
+    Reproduces np.histogram(..., density=True) from raw counts, so the counts
+    can come from np.histogram or from a chunked dask.array.histogram.
+    Supports 'pss', 'jsd', 'fcss', 'lhd', 'alhd', 'wdh' (not 'wd').
+    """
+    pfreq = np.asarray(pfreq)
+    qfreq = np.asarray(qfreq)
+    db = np.array(np.diff(bins_arr), float)
+    # Same as np.histogram density=True
+    phist = pfreq / db / pfreq.sum()
+    qhist = qfreq / db / qfreq.sum()
+
+    # Normalise so sums to 1
+    phist = phist / phist.sum()
+    qhist = qhist / qhist.sum()
+
+    bin_centres = (bins_arr[:-1] + bins_arr[1:]) / 2
+
+    if typedistance == "pss":
+        return float(np.sum(np.minimum(phist, qhist)))
+
+    if typedistance == "jsd":
+        return float(jensenshannon(phist, qhist))
+
+    if typedistance == "fcss":
+        # Contribution to mean
+        p_contrib = phist * bin_centres
+        q_contrib = qhist * bin_centres
+        # Fractional contribution to mean
+        p_fcontrib = p_contrib / np.sum(p_contrib)
+        q_fcontrib = q_contrib / np.sum(q_contrib)
+        return float(np.sum(np.abs(q_fcontrib - p_fcontrib)))
+
+    if typedistance in ("lhd", "alhd"):
+        # Add small epsilon to avoid log(0)
+        # and filter out bins that contain too few values
+        eps = 1e-10
+        valid_bins = (pfreq > min_freq) & (qfreq > min_freq)
+        phist[~valid_bins] = np.nan
+        qhist[~valid_bins] = np.nan
+        phist = np.clip(phist, eps, None)
+        qhist = np.clip(qhist, eps, None)
+        # Logarithmic histogram distance, ignoring sparse bins
+        if typedistance == "lhd":
+            log_diff = (10.0 * (np.log10(phist) - np.log10(qhist))) ** 2
+            return float(np.sqrt(np.nanmean(log_diff)))
+        log_diff = 10.0 * np.abs(np.log10(phist) - np.log10(qhist))
+        return float(np.nanmean(log_diff))
+
+    if typedistance == "wdh":
+        # scipy's wasserstein_distance accepts weighted samples:
+        # pass bin centers as "samples" and normalized counts as weights
+        return float(
+            scipy_wasserstein_distance(
+                bin_centres, bin_centres, u_weights=phist, v_weights=qhist
+            )
+        )
+
+    raise ValueError(f"Error: typedistance not supported from counts: {typedistance}")
+
+
 def calc_pdf_metric_nparray(
     arr0: np.ndarray,
     arr1: np.ndarray,
@@ -1022,122 +1145,16 @@ def calc_pdf_metric_nparray(
         axis = None
 
     if axis is None:
-        if typedistance == "pss":
-            phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
-            qhist, qedge = np.histogram(arr1, bins=bins_arr, density=True)
-
-            # Normalise so sums to 1
-            phist = phist / phist.sum()
-            qhist = qhist / qhist.sum()
-
-            dist_out = float(np.sum(np.minimum(phist, qhist)))
-
-        elif typedistance == "jsd":
-            phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
-            qhist, qedge = np.histogram(arr1, bins=bins_arr, density=True)
-
-            # Normalise so sums to 1
-            phist = phist / phist.sum()
-            qhist = qhist / qhist.sum()
-
-            dist_out = float(jensenshannon(phist, qhist))
-
-        elif typedistance == "fcss":
-            phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
-            qhist, qedge = np.histogram(arr1, bins=bins_arr, density=True)
-
-            # Normalise so sums to 1
-            phist = phist / phist.sum(axis=0)
-            qhist = qhist / qhist.sum(axis=0)
-
-            # Use bin midpoints as representative values
-            bin_centres = (bins_arr[:-1] + bins_arr[1:]) / 2
-
-            # Contribution to mean
-            p_contrib = phist * bin_centres
-            q_contrib = qhist * bin_centres
-
-            # Fractional contribution to mean
-            p_fcontrib = p_contrib / np.sum(p_contrib)
-            q_fcontrib = q_contrib / np.sum(q_contrib)
-
-            dist_out = float(np.sum(np.abs(q_fcontrib - p_fcontrib)))
-
-        elif typedistance == "lhd":
-            phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
-            qhist, qedge = np.histogram(arr1, bins=bins_arr, density=True)
-
-            # Normalise so sums to 1
-            phist = phist / phist.sum()
-            qhist = qhist / qhist.sum()
-
-            phist_freq, pedge = np.histogram(arr0, bins=bins_arr, density=False)
-            qhist_freq, qedge = np.histogram(arr1, bins=bins_arr, density=False)
-
-            # Add small epsilon to avoid log(0)
-            # and filter out bins that contain too few values
-            eps = 1e-10
-            valid_bins = (phist_freq > min_freq) & (qhist_freq > min_freq)
-            phist[~valid_bins] = np.nan
-            qhist[~valid_bins] = np.nan
-            phist = np.clip(phist, eps, None)
-            qhist = np.clip(qhist, eps, None)
-
-            # Logarithmic histogram distance, ignoring sparse bins
-            log_diff = (10.0 * (np.log10(phist) - np.log10(qhist))) ** 2
-
-            dist_out = float(np.sqrt(np.nanmean(log_diff)))
-
-        elif typedistance == "alhd":
-            # LHD using abs(diff) method instead of rmse method
-            phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
-            qhist, qedge = np.histogram(arr1, bins=bins_arr, density=True)
-
-            # Normalise so sums to 1
-            phist = phist / phist.sum()
-            qhist = qhist / qhist.sum()
-
-            phist_freq, pedge = np.histogram(arr0, bins=bins_arr, density=False)
-            qhist_freq, qedge = np.histogram(arr1, bins=bins_arr, density=False)
-
-            # Add small epsilon to avoid log(0)
-            # and filter out bins that contain too few values
-            eps = 1e-10
-            valid_bins = (phist_freq > min_freq) & (qhist_freq > min_freq)
-            phist[~valid_bins] = np.nan
-            qhist[~valid_bins] = np.nan
-            phist = np.clip(phist, eps, None)
-            qhist = np.clip(qhist, eps, None)
-
-            # Logarithmic histogram distance, ignoring sparse bins
-            log_diff = 10.0 * np.abs(np.log10(phist) - np.log10(qhist))
-
-            dist_out = float(np.nanmean(log_diff))
-
-        elif typedistance == "wdh":
-            phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
-            qhist, qedge = np.histogram(arr1, bins=bins_arr, density=True)
-
-            # Normalise so sums to 1
-            phist = phist / phist.sum(axis=0)
-            qhist = qhist / qhist.sum(axis=0)
-
-            # Use bin midpoints as representative values
-            bin_centres = (bins_arr[:-1] + bins_arr[1:]) / 2
-
-            # scipy's wasserstein_distance accepts weighted samples:
-            # pass bin centers as "samples" and normalized counts as weights
-            dist_out = float(
-                scipy_wasserstein_distance(
-                    bin_centres, bin_centres, u_weights=phist, v_weights=qhist
-                )
-            )
-
-        elif typedistance == "wd":
+        if typedistance == "wd":
             arr0_flat = arr0.reshape(np.prod(arr0.shape))
             arr1_flat = arr1.reshape(np.prod(arr1.shape))
             dist_out = float(scipy_wasserstein_distance(arr0_flat, arr1_flat))
-
+        else:
+            pfreq, _ = np.histogram(arr0, bins=bins_arr)
+            qfreq, _ = np.histogram(arr1, bins=bins_arr)
+            dist_out = _pdf_metric_from_counts(
+                pfreq, qfreq, bins_arr, typedistance, min_freq
+            )
     elif axis == 0:
         if typedistance == "pss":
             phist = np.apply_along_axis(
@@ -1444,15 +1461,33 @@ def calc_pdf_metric_xr(
         )
         target_xr = target_xr.broadcast_like(prediction_xr)
 
-    if target_xr.values.shape != prediction_xr.values.shape:
+    # Use .shape (not .values.shape): .values forces a full compute of
+    # dask-backed arrays, gathered onto a single worker.
+    if target_xr.shape != prediction_xr.shape:
         raise ValueError(
-            f"Error: Shape mismatch: Target ({target_xr.values.shape}), "
-            f"Prediction ({prediction_xr.values.shape}). "
+            f"Error: Shape mismatch: Target ({target_xr.shape}), "
+            f"Prediction ({prediction_xr.shape}). "
             f"Specify member_name if ensemble prediction."
         )
 
     # Identify output dimensions i.e. those not in dim dimensions
     output_dims = [d for d in pred_dims if d not in dim_tuple]
+
+    # --- Dask-backed inputs: compute chunk-wise, never gather whole arrays ---
+    if target_xr.chunks is not None or prediction_xr.chunks is not None:
+        return _calc_pdf_metric_xr_dask(
+            target_xr,
+            prediction_xr,
+            var=var,
+            dim_tuple=dim_tuple,
+            output_dims=output_dims,
+            bins_arr=bins_arr,
+            nbins=nbins,
+            bin_target_only=bin_target_only,
+            printBins=printBins,
+            typedistance=typedistance,
+            min_freq=min_freq,
+        )
 
     # --- Special case: output_dims empty, ---
     #  e.g. if prediction dims just [member, time]
@@ -1479,8 +1514,8 @@ def calc_pdf_metric_xr(
     prediction_xr = prediction_xr.transpose(*ordered_dims)
 
     # Flatten all dim dims into a single axis so can compute over 0th dim
-    dimover_shape = target_xr.values.shape[0 : len(dim_tuple)]  # e.g. [member, time]
-    output_shape = target_xr.values.shape[len(dim_tuple) :]  # e.g. [lat, lon]
+    dimover_shape = target_xr.shape[0 : len(dim_tuple)]  # e.g. [member, time]
+    output_shape = target_xr.shape[len(dim_tuple) :]  # e.g. [lat, lon]
     n_total = int(np.prod(dimover_shape))
 
     target_flat = target_xr.values.reshape(n_total, *output_shape)
@@ -1499,6 +1534,129 @@ def calc_pdf_metric_xr(
     )
 
     dist_out_xr = xr.Dataset({var: (output_dims, dist_out)})
+
+    # Restore coordinates for all output dimensions
+    for d in output_dims:
+        if d in prediction_xr.coords:
+            dist_out_xr[d] = prediction_xr[d]
+
+    return dist_out_xr
+
+
+def _calc_pdf_metric_xr_dask(
+    target_xr: xr.DataArray,
+    prediction_xr: xr.DataArray,
+    var: str,
+    dim_tuple: tuple[str, ...],
+    output_dims: list[str],
+    bins_arr: np.ndarray | None,
+    nbins: int,
+    bin_target_only: bool,
+    printBins: bool,
+    typedistance: str,
+    min_freq: int,
+) -> xr.Dataset:
+    """
+    Dask-aware path of calc_pdf_metric_xr: never gathers the full arrays.
+
+    - Bins (if not given) are computed once from global min/max, exactly as
+      calc_pdf_metric_nparray would, so results match the in-memory path.
+    - output_dims non-empty: metric computed block-wise over output_dims chunks
+      with the dim_tuple dims held in a single chunk (lazy result).
+    - output_dims empty: histogram counts accumulated chunk-wise with
+      dask.array.histogram. Only 'wd' (exact Wasserstein over all values)
+      needs the full data in memory and falls back to loading it.
+    """
+    import dask
+    import dask.array as dsa
+
+    t_data = dsa.asarray(target_xr.data)
+    p_data = dsa.asarray(prediction_xr.data)
+
+    if not isinstance(bins_arr, np.ndarray):
+        bins_arr = None
+
+    # Global bins: same rule as calc_pdf_metric_nparray, computed once
+    if bins_arr is None and typedistance != "wd":
+        if nbins < 1:
+            raise ValueError(f"Error: nbins not a positive integer: {nbins}")
+        if bin_target_only:
+            arr_min, arr_max = dask.compute(t_data.min(), t_data.max())
+        else:
+            t_min, t_max, p_min, p_max = dask.compute(
+                t_data.min(), t_data.max(), p_data.min(), p_data.max()
+            )
+            arr_min, arr_max = min(t_min, p_min), max(t_max, p_max)
+        bins_arr = np.linspace(arr_min, arr_max, int(nbins) + 1)
+
+    if printBins and bins_arr is not None:
+        print(f"edges: {bins_arr[0]}, {bins_arr[1]},... {bins_arr[-1]}")
+        print(f"nbins: {len(bins_arr)-1}")
+
+    # --- Metric over all data flattened ---
+    if not output_dims:
+        if typedistance == "wd":
+            warnings.warn(
+                "typedistance='wd' over all dims needs all data in memory; "
+                "use 'wdh' for large dask-backed datasets.",
+                stacklevel=3,
+            )
+            dist_out = float(
+                scipy_wasserstein_distance(
+                    np.asarray(t_data.compute()).ravel(),
+                    np.asarray(p_data.compute()).ravel(),
+                )
+            )
+        else:
+            pfreq, _ = dsa.histogram(t_data, bins=bins_arr)
+            qfreq, _ = dsa.histogram(p_data, bins=bins_arr)
+            pfreq, qfreq = dask.compute(pfreq, qfreq)
+            dist_out = _pdf_metric_from_counts(
+                pfreq, qfreq, bins_arr, typedistance, min_freq
+            )
+        return xr.Dataset({var: dist_out})
+
+    # --- Metric per point of output_dims, block-wise ---
+    # dim_tuple dims in one chunk; output dims re-chunked to sensible sizes
+    chunk_spec: dict[str, Any] = {d: -1 for d in dim_tuple}
+    chunk_spec.update({d: "auto" for d in output_dims})
+    target_xr = target_xr.chunk(chunk_spec)
+    prediction_xr = prediction_xr.chunk(chunk_spec)
+
+    n_core = len(dim_tuple)
+
+    def _block(a0: np.ndarray, a1: np.ndarray) -> np.ndarray:
+        # apply_ufunc puts core dims last: move them first and flatten
+        src = list(range(a0.ndim - n_core, a0.ndim))
+        dst = list(range(n_core))
+        a0 = np.moveaxis(a0, src, dst)
+        a1 = np.moveaxis(a1, src, dst)
+        out_shape = a0.shape[n_core:]
+        n_total = int(np.prod(a0.shape[:n_core]))
+        res = calc_pdf_metric_nparray(
+            a0.reshape(n_total, *out_shape),
+            a1.reshape(n_total, *out_shape),
+            axis=0,
+            bins_arr=bins_arr,
+            nbins=nbins,
+            bin_target_only=bin_target_only,
+            typedistance=typedistance,
+            printBins=False,
+            min_freq=min_freq,
+        )
+        return np.asarray(res, dtype=float).reshape(out_shape)
+
+    result = xr.apply_ufunc(
+        _block,
+        target_xr,
+        prediction_xr,
+        input_core_dims=[list(dim_tuple), list(dim_tuple)],
+        output_core_dims=[[]],
+        dask="parallelized",
+        output_dtypes=[float],
+    ).transpose(*output_dims)
+
+    dist_out_xr = xr.Dataset({var: (output_dims, result.data)})
 
     # Restore coordinates for all output dimensions
     for d in output_dims:
@@ -1576,29 +1734,60 @@ def calc_histdata_xr(
         else:
             prediction_xr = x1_idx
 
-    arr0 = target_xr.values.flatten()
-    arr1 = prediction_xr.values.flatten()
-
     if not isinstance(bins_arr, np.ndarray):
         bins_arr = None
+    if bins_arr is None and nbins < 1:
+        raise ValueError(f"Error: nbins not a positive integer: {nbins}")
 
-    if bins_arr is None:
-        if nbins < 1:
-            raise ValueError(f"Error: nbins not a positive integer: {nbins}")
-        nbins = int(nbins)
-        arr_min = np.array([arr0.min(), arr1.min()]).min()
-        arr_max = np.array([arr0.max(), arr1.max()]).max()
-        if bin_target_only:
-            # Fit bins to target truth only so same for all prediction model comparisons
-            arr_min = arr0.min()
-            arr_max = arr0.max()
-            bins_arr = np.linspace(arr_min, arr_max, nbins + 1)
-        else:
-            # Fit bins to target truth and prediction so entire distributions are captured
+    if target_xr.chunks is not None or prediction_xr.chunks is not None:
+        # Dask-backed: never gather the full arrays (.values would collect
+        # everything onto one worker). Min/max and histogram counts are
+        # reduced chunk-wise instead.
+        import dask
+        import dask.array as dsa
+
+        t_data = dsa.asarray(target_xr.data)
+        p_data = dsa.asarray(prediction_xr.data)
+
+        if bins_arr is None:
+            if bin_target_only:
+                # Fit bins to target truth only so same for all prediction model comparisons
+                arr_min, arr_max = dask.compute(t_data.min(), t_data.max())
+            else:
+                # Fit bins to target truth and prediction so entire distributions are captured
+                t_min, t_max, p_min, p_max = dask.compute(
+                    t_data.min(), t_data.max(), p_data.min(), p_data.max()
+                )
+                arr_min, arr_max = min(t_min, p_min), max(t_max, p_max)
+            bins_arr = np.linspace(arr_min, arr_max, int(nbins) + 1)
+
+        pfreq, _ = dsa.histogram(t_data, bins=bins_arr)
+        qfreq, _ = dsa.histogram(p_data, bins=bins_arr)
+        pfreq, qfreq = dask.compute(pfreq, qfreq)
+
+        # Same as np.histogram(..., density=True)
+        db = np.array(np.diff(bins_arr), float)
+        phist = pfreq / db / pfreq.sum()
+        qhist = qfreq / db / qfreq.sum()
+        pedge = bins_arr
+    else:
+        arr0 = target_xr.values.flatten()
+        arr1 = prediction_xr.values.flatten()
+
+        if bins_arr is None:
+            nbins = int(nbins)
+            if bin_target_only:
+                # Fit bins to target truth only so same for all prediction model comparisons
+                arr_min = arr0.min()
+                arr_max = arr0.max()
+            else:
+                # Fit bins to target truth and prediction so entire distributions are captured
+                arr_min = np.array([arr0.min(), arr1.min()]).min()
+                arr_max = np.array([arr0.max(), arr1.max()]).max()
             bins_arr = np.linspace(arr_min, arr_max, nbins + 1)
 
-    phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
-    qhist, qedge = np.histogram(arr1, bins=bins_arr, density=True)
+        phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
+        qhist, _ = np.histogram(arr1, bins=bins_arr, density=True)
 
     phist_ds = xr.Dataset({var: ("bins", np.append(phist, np.nan))})
     qhist_ds = xr.Dataset({var: ("bins", np.append(qhist, np.nan))})
@@ -1658,7 +1847,7 @@ def crps_xr(
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
     if len(extra_dim) == 1:
-        member_dim = list(extra_dim)[0]
+        member_dim = str(next(iter(extra_dim)))
 
     x0_filtered = filter_by_monthseason(x0, season)
     x1_filtered = filter_by_monthseason(x1, season)
@@ -1666,16 +1855,19 @@ def crps_xr(
     x0_da = x0_filtered[var]
     x1_da = x1_filtered[var]
 
+    if member_dim is None:
+        raise ValueError("Error: can't compute CRPS if no member dimension")
+
     nmembers = x1_da[member_dim].size
     if nmembers < 2:
         fair_est = False
 
     # Accuracy
-    accuracy = np.abs(x1_da - x0_da).mean(member_dim)
+    accuracy = abs(x1_da - x0_da).mean(member_dim)
     # Spread
     pred_i = x1_da
     pred_j = x1_da.rename({member_dim: member_dim + "_2"})
-    spread = np.abs(pred_i - pred_j).mean([member_dim, member_dim + "_2"])
+    spread = abs(pred_i - pred_j).mean([member_dim, member_dim + "_2"])
     if fair_est:
         spread = spread * (nmembers / (nmembers - 1))
 
@@ -1811,7 +2003,7 @@ def mean_spread_skill_ratio(
     var: str,
     dim: str | tuple[str, ...] | None = None,
     season: str | None = None,
-) -> xr.Dataset | xr.DataArray:
+) -> xr.Dataset:
     """
     Compute the spread skill ratio for an ensemble prediction.
     For ensembles with at least 2 members.
@@ -1851,7 +2043,7 @@ def mean_spread_skill_ratio(
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
     if len(extra_dim) == 1:
-        member_dim = list(extra_dim)[0]
+        member_dim = str(next(iter(extra_dim)))
 
     if member_dim is None:
         raise ValueError("Error: can't compute ensemble spread if no member dimension")
@@ -1882,6 +2074,57 @@ def mean_spread_skill_ratio(
     spread_skill_ratio_ds = xr.Dataset({var: spread_skill_ratio})
 
     return spread_skill_ratio_ds
+
+
+def _whole_field_chunks(da, leading_dims, lat_name, lon_name, block_mib=32):
+    """
+    Dask chunks holding whole (lat, lon) fields, about ``block_mib`` MiB of
+    float64 each: the longest leading dim is split into blocks of whole fields,
+    the other leading dims into single fields.
+
+    Small blocks keep per-task memory low for per-field scores (FSS, SAL),
+    whose working copies are several times the size of the input block.
+    """
+    field_bytes = da.sizes[lat_name] * da.sizes[lon_name] * 8
+    n_fields = max(1, int(block_mib * 2**20 // field_bytes))
+    chunks = {lat_name: -1, lon_name: -1}
+    if leading_dims:
+        longest = max(leading_dims, key=lambda d: da.sizes[d])
+        chunks |= {d: 1 for d in leading_dims} | {longest: n_fields}
+    return chunks
+
+
+# Outputs of compute_sal, in the order compute_sal_xr returns them
+_SAL_FIELDS = (
+    ("sal_s", np.float64),
+    ("sal_a", np.float64),
+    ("sal_l", np.float64),
+    ("sal_l1", np.float64),
+    ("sal_l2", np.float64),
+    ("sal_targ_num", np.int64),
+    ("sal_pred_num", np.int64),
+)
+
+
+def _sal_fields(prediction, target, **sal_kwargs):
+    """
+    SAL of each 2-D field in numpy arrays shaped [..., lat, lon].
+
+    Core of :func:`compute_sal_xr`, applied blockwise. Returns one array of
+    the leading shape [...] per entry of ``_SAL_FIELDS``.
+    """
+    leading_shape = prediction.shape[:-2]
+    n_total = int(np.prod(leading_shape))
+    prediction_flat = prediction.reshape(n_total, *prediction.shape[-2:])
+    target_flat = target.reshape(n_total, *target.shape[-2:])
+
+    out = {name: np.empty(n_total, dtype=dtype) for name, dtype in _SAL_FIELDS}
+    for i in range(n_total):
+        sal_tmp, _, _ = compute_sal(prediction_flat[i], target_flat[i], **sal_kwargs)
+        for name, _ in _SAL_FIELDS:
+            out[name][i] = sal_tmp[name].item()
+
+    return tuple(out[name].reshape(leading_shape) for name, _ in _SAL_FIELDS)
 
 
 # SPDX-FileCopyrightText: 2026 Klima consulting
@@ -2033,74 +2276,34 @@ def compute_sal_xr(
     all_dims = list(prediction_xr.dims)
     leading_dims = [d for d in all_dims if d not in spatial_dims]
 
-    # --- Special case: no leading dimensions, single [lat, lon] field ---
-    if not leading_dims:
-        sal_tmp, _, _ = compute_sal(
-            prediction_xr.values,
-            target_xr.values,
-            eThreshFix=eThreshFix,
-            eThreshPrFix=eThreshPrFix,
-            thr_factor=thr_factor,
-            thr_quantile=thr_quantile,
-            minFac=minFac,
-            minsize=minsize,
-            structure=structure,
-        )
-        sal_s_xr = xr.Dataset({var: sal_tmp.sal_s})
-        sal_a_xr = xr.Dataset({var: sal_tmp.sal_a})
-        sal_l_xr = xr.Dataset({var: sal_tmp.sal_l})
-        sal_l1_xr = xr.Dataset({var: sal_tmp.sal_l1})
-        sal_l2_xr = xr.Dataset({var: sal_tmp.sal_l2})
-        sal_targ_num_xr = xr.Dataset({var: sal_tmp.sal_targ_num})
-        sal_pred_num_xr = xr.Dataset({var: sal_tmp.sal_pred_num})
-
-        sal_all = (
-            sal_s_xr,
-            sal_a_xr,
-            sal_l_xr,
-            sal_l1_xr,
-            sal_l2_xr,
-            sal_targ_num_xr,
-            sal_pred_num_xr,
-        )
-
-        return sal_all
-
     # Transpose to ensure leading dims come first, spatial dims last:
     # [...leading, lat_name, lon_name]
     ordered_dims = leading_dims + [lat_name, lon_name]
     target_xr = target_xr.transpose(*ordered_dims)
     prediction_xr = prediction_xr.transpose(*ordered_dims)
 
-    # Flatten all leading dims into a single axis for iteration
-    leading_shape = target_xr.values.shape[
-        :-2
-    ]  # e.g. (ntime,) or (ntime, nrealization)
-    spatial_shape = target_xr.values.shape[-2:]  # (nlat, nlon)
-    n_total = int(np.prod(leading_shape))
-
-    target_flat = target_xr.values.reshape(n_total, *spatial_shape)
-    prediction_flat = prediction_xr.values.reshape(n_total, *spatial_shape)
-
     # Check for negative values
-    targ_min = target_flat.min()
-    pred_min = prediction_flat.min()
-    if targ_min < 0 or pred_min < 0:
+    if bool(target_xr.min() < 0) or bool(prediction_xr.min() < 0):
         print("WARNING: input fields contain negative values. SAL score function ")
         print("assumes non-negative values, so may behave unexpectedly.")
 
-    sal_s = []
-    sal_a = []
-    sal_l = []
-    sal_l1 = []
-    sal_l2 = []
-    sal_targ_n = []
-    sal_pred_n = []
+    # SAL is computed per 2-D field, so each dask chunk must hold whole
+    # (lat, lon) fields, with the leading dims split into small blocks.
+    # This lets dask stream through the leading dims instead of loading
+    # everything into memory at once.
+    if prediction_xr.chunks is not None or target_xr.chunks is not None:
+        chunks = _whole_field_chunks(prediction_xr, leading_dims, lat_name, lon_name)
+        prediction_xr = prediction_xr.chunk(chunks)
+        target_xr = target_xr.chunk(chunks)
 
-    for tcount in range(n_total):
-        sal_tmp, targ_obj, pred_obj = compute_sal(
-            prediction_flat[tcount],
-            target_flat[tcount],
+    spatial_core = [lat_name, lon_name]
+    sal_das = xr.apply_ufunc(
+        _sal_fields,
+        prediction_xr,
+        target_xr,
+        input_core_dims=[spatial_core, spatial_core],
+        output_core_dims=[[]] * len(_SAL_FIELDS),
+        kwargs=dict(
             eThreshFix=eThreshFix,
             eThreshPrFix=eThreshPrFix,
             thr_factor=thr_factor,
@@ -2108,50 +2311,63 @@ def compute_sal_xr(
             minFac=minFac,
             minsize=minsize,
             structure=structure,
-        )
-
-        sal_s.append(sal_tmp.sal_s)
-        sal_a.append(sal_tmp.sal_a)
-        sal_l.append(sal_tmp.sal_l)
-        sal_l1.append(sal_tmp.sal_l1)
-        sal_l2.append(sal_tmp.sal_l2)
-        sal_targ_n.append(sal_tmp.sal_targ_num)
-        sal_pred_n.append(sal_tmp.sal_pred_num)
-
-    # Reshape results back to the leading dimensions shape
-    def to_array(lst):
-        return np.array(lst).reshape(leading_shape)
-
-    sal_s_xr = xr.Dataset({var: (leading_dims, to_array(sal_s))})
-    sal_a_xr = xr.Dataset({var: (leading_dims, to_array(sal_a))})
-    sal_l_xr = xr.Dataset({var: (leading_dims, to_array(sal_l))})
-    sal_l1_xr = xr.Dataset({var: (leading_dims, to_array(sal_l1))})
-    sal_l2_xr = xr.Dataset({var: (leading_dims, to_array(sal_l2))})
-    sal_targ_num_xr = xr.Dataset({var: (leading_dims, to_array(sal_targ_n))})
-    sal_pred_num_xr = xr.Dataset({var: (leading_dims, to_array(sal_pred_n))})
-
-    # Restore coordinates for all leading dimensions
-    for dim in leading_dims:
-        if dim in prediction_xr.coords:
-            sal_s_xr[dim] = prediction_xr[dim]
-            sal_a_xr[dim] = prediction_xr[dim]
-            sal_l_xr[dim] = prediction_xr[dim]
-            sal_l1_xr[dim] = prediction_xr[dim]
-            sal_l2_xr[dim] = prediction_xr[dim]
-            sal_targ_num_xr[dim] = prediction_xr[dim]
-            sal_pred_num_xr[dim] = prediction_xr[dim]
-
-    sal_all = (
-        sal_s_xr,
-        sal_a_xr,
-        sal_l_xr,
-        sal_l1_xr,
-        sal_l2_xr,
-        sal_targ_num_xr,
-        sal_pred_num_xr,
+        ),
+        dask="parallelized",
+        output_dtypes=[dtype for _, dtype in _SAL_FIELDS],
     )
 
+    # (structure, amplitude, location, location_1, location_2,
+    #  targ_num, pred_num), each with the leading dims and their coords
+    sal_all = tuple(xr.Dataset({var: da}) for da in sal_das)
+
     return sal_all
+
+
+def _object_sizes(labeled_array, num_features):
+    """Number of grid points in each object 1..num_features, as floats."""
+    counts = np.bincount(labeled_array.ravel(), minlength=num_features + 1)
+    return counts[1 : num_features + 1].astype(float)
+
+
+def _drop_small_objects(labeled_array, sizes, minsize):
+    """
+    Remove objects smaller than minsize and renumber the rest 1..n, keeping
+    their order. Returns the new labelled array and number of objects.
+    """
+    keep = sizes >= minsize
+    new_labels = np.zeros(len(sizes) + 1, dtype=labeled_array.dtype)
+    new_labels[1:][keep] = np.arange(1, keep.sum() + 1)
+    return new_labels[labeled_array], int(keep.sum())
+
+
+def _object_maxima(field, labeled_array, num_features):
+    """Max value in each object 1..num_features (no sort, unlike ndimage)."""
+    in_object = labeled_array > 0
+    maxima = np.full(num_features + 1, -np.inf)
+    np.maximum.at(maxima, labeled_array[in_object], field[in_object])
+    return maxima[1:]
+
+
+def _object_centres_of_mass(weights, labeled_array, index):
+    """Centre of mass (row, col) of each labelled object, shape [n, 2]."""
+    com = sp.ndimage.center_of_mass(weights, labeled_array, index)
+    return np.asarray(com, dtype=float).reshape(len(index), 2)
+
+
+def _nanquantile_or_nan(values, q):
+    """``np.nanquantile`` that returns NaN, without warning, if no finite values."""
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return np.nan
+    return np.quantile(finite, q)
+
+
+def _nanmin_or_nan(values):
+    """``np.nanmin`` that returns NaN, without warning, if no finite values."""
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return np.nan
+    return finite.min()
 
 
 # SPDX-FileCopyrightText: 2026 Klima consulting
@@ -2299,24 +2515,27 @@ def compute_sal(
 
         # Compute quantile-based thresholds from input data,
         # with option to first mask out very small values
+        # (a NaN threshold, e.g. from an all-zero field, yields no objects)
         if isinstance(minFac, (int, float)):
-            eThresh = thr_factor * np.nanquantile(target[target > minFac], thr_quantile)
-            eThreshPr = thr_factor * np.nanquantile(
+            eThresh = thr_factor * _nanquantile_or_nan(
+                target[target > minFac], thr_quantile
+            )
+            eThreshPr = thr_factor * _nanquantile_or_nan(
                 prediction[prediction > minFac], thr_quantile
             )
         if isinstance(minFac, str):
             if minFac == "min":
-                eThresh = thr_factor * np.nanquantile(
-                    target[target > np.nanmin(target)], thr_quantile
+                eThresh = thr_factor * _nanquantile_or_nan(
+                    target[target > _nanmin_or_nan(target)], thr_quantile
                 )
-                eThreshPr = thr_factor * np.nanquantile(
-                    prediction[prediction > np.nanmin(prediction)], thr_quantile
+                eThreshPr = thr_factor * _nanquantile_or_nan(
+                    prediction[prediction > _nanmin_or_nan(prediction)], thr_quantile
                 )
             else:
                 minFac = None
         if minFac is None:
-            eThresh = thr_factor * np.nanquantile(target, thr_quantile)
-            eThreshPr = thr_factor * np.nanquantile(prediction, thr_quantile)
+            eThresh = thr_factor * _nanquantile_or_nan(target, thr_quantile)
+            eThreshPr = thr_factor * _nanquantile_or_nan(prediction, thr_quantile)
 
     if printThresh is True:
         print(f"eThresh={eThresh:.3f}")
@@ -2352,60 +2571,33 @@ def compute_sal(
         pred_masked, structure=structure
     )
 
-    # Compute size of objects
-    targSize = np.zeros(targ_num_features)
-    for icount in range(targ_num_features):
-        targSize[icount] = targ_labeled_array[targ_labeled_array == icount + 1].size
-    predSize = np.zeros(pred_num_features)
-    for icount in range(pred_num_features):
-        predSize[icount] = pred_labeled_array[pred_labeled_array == icount + 1].size
+    # No objects in a field (e.g. all-zero or all-NaN field, or a NaN
+    # threshold derived from one): SAL is undefined
+    if targ_num_features == 0 or pred_num_features == 0:
+        print("No Objects Found: no values above event thresholds")
+        return no_object_xr, None, None
 
-    # Option to discard objects if too small and then renumber
-    # - assumes minsize is an integer
-    ReCompSize = False
-    targSizemin = targSize.min()
-    targSizemax = targSize.max()
-    predSizemin = predSize.min()
-    predSizemax = predSize.max()
+    # Compute size of objects (no. grid points)
+    targSize = _object_sizes(targ_labeled_array, targ_num_features)
+    predSize = _object_sizes(pred_labeled_array, pred_num_features)
+
     # If all objects below size thresholds, then no objects can be found
-    if targSizemax < minsize or predSizemax < minsize:
+    if targSize.max() < minsize or predSize.max() < minsize:
         print("No Objects Found: Objects too small")
         return no_object_xr, None, None
 
-    if minsize > 1 and targSizemin < minsize:
-        targ_labeled_tmp = targ_labeled_array.copy()
-        for ocount in range(targ_num_features):
-            if targSize[ocount] < minsize:
-                targ_labeled_tmp[targ_labeled_tmp == (ocount + 1)] = 0
-        unq_lab_tmp = np.unique(targ_labeled_tmp)
-        targ_num_features_tmp = len(unq_lab_tmp) - 1
-        for ocount in range(targ_num_features_tmp):
-            targ_labeled_tmp[targ_labeled_tmp == unq_lab_tmp[ocount + 1]] = ocount + 1
-        targ_labeled_array = targ_labeled_tmp.copy()
-        targ_num_features = targ_num_features_tmp
-        ReCompSize = True
-
-    if minsize > 1 and predSizemin < minsize:
-        pred_labeled_tmp = pred_labeled_array.copy()
-        for ocount in range(pred_num_features):
-            if predSize[ocount] < minsize:
-                pred_labeled_tmp[pred_labeled_tmp == (ocount + 1)] = 0
-        unq_lab_tmp = np.unique(pred_labeled_tmp)
-        pred_num_features_tmp = len(unq_lab_tmp) - 1
-        for ocount in range(pred_num_features_tmp):
-            pred_labeled_tmp[pred_labeled_tmp == unq_lab_tmp[ocount + 1]] = ocount + 1
-        pred_labeled_array = pred_labeled_tmp.copy()
-        pred_num_features = pred_num_features_tmp
-        ReCompSize = True
-
-    # Re-Compute size of objects
-    if ReCompSize:
-        targSize = np.zeros(targ_num_features)
-        for icount in range(targ_num_features):
-            targSize[icount] = targ_labeled_array[targ_labeled_array == icount + 1].size
-        predSize = np.zeros(pred_num_features)
-        for icount in range(pred_num_features):
-            predSize[icount] = pred_labeled_array[pred_labeled_array == icount + 1].size
+    # Option to discard objects if too small and then renumber
+    # - assumes minsize is an integer
+    if minsize > 1 and targSize.min() < minsize:
+        targ_labeled_array, targ_num_features = _drop_small_objects(
+            targ_labeled_array, targSize, minsize
+        )
+        targSize = _object_sizes(targ_labeled_array, targ_num_features)
+    if minsize > 1 and predSize.min() < minsize:
+        pred_labeled_array, pred_num_features = _drop_small_objects(
+            pred_labeled_array, predSize, minsize
+        )
+        predSize = _object_sizes(pred_labeled_array, pred_num_features)
 
     # Compute SAL score (as Wernli et al, 2008)
 
@@ -2429,46 +2621,30 @@ def compute_sal(
     # - assumes small region so actual distances roughly equal?
     # centre_of_mass() assumes data non-negative and non-missing
     max_d = np.sqrt(target.shape[0] ** 2 + target.shape[1] ** 2)
-    targ_shifted = target - np.nanmin(target)
-    targCoM = sp.ndimage.center_of_mass(np.nan_to_num(targ_shifted, nan=0))
-    pred_shifted = prediction - np.nanmin(prediction)
-    predCoM = sp.ndimage.center_of_mass(np.nan_to_num(pred_shifted, nan=0))
+    targ_weights = np.nan_to_num(target - np.nanmin(target), nan=0)
+    targCoM = sp.ndimage.center_of_mass(targ_weights)
+    pred_weights = np.nan_to_num(prediction - np.nanmin(prediction), nan=0)
+    predCoM = sp.ndimage.center_of_mass(pred_weights)
     diffCoM = np.sqrt((predCoM[1] - targCoM[1]) ** 2 + (predCoM[0] - targCoM[0]) ** 2)
     Loc1 = np.abs(diffCoM) / max_d
 
     # --- location 2 based on centre of mass of individual objects
     # - Compute total sum of values per object (sum of all grid points) [Rn]
-    targTotal = np.zeros(targ_num_features)
-    for icount in range(targ_num_features):
-        targTotal[icount] = target[targ_labeled_array == icount + 1].sum()
-    predTotal = np.zeros(pred_num_features)
-    for icount in range(pred_num_features):
-        predTotal[icount] = prediction[pred_labeled_array == icount + 1].sum()
+    # - Compute centre of mass of each object and distance from centre of
+    #   its total field (each in one pass over the field for all objects)
+    targ_index = np.arange(1, targ_num_features + 1)
+    pred_index = np.arange(1, pred_num_features + 1)
+    targTotal = sp.ndimage.sum_labels(target, targ_labeled_array, targ_index)
+    predTotal = sp.ndimage.sum_labels(prediction, pred_labeled_array, pred_index)
 
-    # Compute centre of mass of each object and distance from centre of its total field
-    targ_distCoM = np.zeros(targ_num_features)
-    targ_obj_CoM = []
-    for icount in range(targ_num_features):
-        tmp_shifted = target.copy() - np.nanmin(target)
-        tmp_shifted[targ_labeled_array != icount + 1] = np.nan
-        CoMtmp = sp.ndimage.center_of_mass(np.nan_to_num(tmp_shifted, nan=0))
-        dist_tmp = np.sqrt(
-            (CoMtmp[1] - targCoM[1]) ** 2 + (CoMtmp[0] - targCoM[0]) ** 2
-        )
-        targ_distCoM[icount] = dist_tmp
-        targ_obj_CoM.append(CoMtmp)
-
-    pred_distCoM = np.zeros(pred_num_features)
-    pred_obj_CoM = []
-    for icount in range(pred_num_features):
-        tmp_shifted = prediction.copy() - np.nanmin(prediction)
-        tmp_shifted[pred_labeled_array != icount + 1] = np.nan
-        CoMtmp = sp.ndimage.center_of_mass(np.nan_to_num(tmp_shifted, nan=0))
-        dist_tmp = np.sqrt(
-            (CoMtmp[1] - predCoM[1]) ** 2 + (CoMtmp[0] - predCoM[0]) ** 2
-        )
-        pred_distCoM[icount] = dist_tmp
-        pred_obj_CoM.append(CoMtmp)
+    targ_obj_CoM = _object_centres_of_mass(targ_weights, targ_labeled_array, targ_index)
+    pred_obj_CoM = _object_centres_of_mass(pred_weights, pred_labeled_array, pred_index)
+    targ_distCoM = np.hypot(
+        targ_obj_CoM[:, 1] - targCoM[1], targ_obj_CoM[:, 0] - targCoM[0]
+    )
+    pred_distCoM = np.hypot(
+        pred_obj_CoM[:, 1] - predCoM[1], pred_obj_CoM[:, 0] - predCoM[0]
+    )
 
     # Compute weighted average distance of each object from centre of its total field [r]
     targ_wadistCoM = (targTotal * np.abs(targ_distCoM)).sum() / targTotal.sum()
@@ -2483,12 +2659,8 @@ def compute_sal(
     #   Measure of relative 'volume' in objects
 
     # - Compute max value in each object
-    targMax = np.zeros(targ_num_features)
-    for icount in range(targ_num_features):
-        targMax[icount] = target[targ_labeled_array == icount + 1].max()
-    predMax = np.zeros(pred_num_features)
-    for icount in range(pred_num_features):
-        predMax[icount] = prediction[pred_labeled_array == icount + 1].max()
+    targMax = _object_maxima(target, targ_labeled_array, targ_num_features)
+    predMax = _object_maxima(prediction, pred_labeled_array, pred_num_features)
 
     targVOL = targTotal / targMax
     predVOL = predTotal / predMax
@@ -2512,8 +2684,8 @@ def compute_sal(
         }
     )
 
-    targ_com_array = np.array(targ_obj_CoM)
-    pred_com_array = np.array(pred_obj_CoM)
+    targ_com_array = targ_obj_CoM
+    pred_com_array = pred_obj_CoM
 
     targ_object_xarray = xr.Dataset(
         {
@@ -2581,6 +2753,43 @@ def make_mask(input, eThresh, relation="gt"):
         )
 
     return comparison_map[relation](input, eThresh) & np.isfinite(input)
+
+
+# SPDX-FileCopyrightText: 2026 Klima consulting
+# SPDX-License-Identifier: MIT
+# Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 2.
+def _sfss2D_fields(prediction, target, eThresh, relation="gt", window=1):
+    """
+    SFSS of each 2-D field in numpy arrays shaped [..., lat, lon].
+
+    Core of :func:`compute_sfss2D_xr`, applied blockwise. Returns an array of
+    the leading shape [...] (a scalar for a single 2-D field).
+    """
+    axes = (-2, -1)
+    # Binary event fields [0, 1]; non-finite points count as non-events
+    prediction_bin = make_mask(prediction, eThresh, relation=relation).astype(float)
+    target_bin = make_mask(target, eThresh, relation=relation).astype(float)
+
+    # Generate fractions: for each point, compute fraction of surrounding points
+    # within given length scale (window) that have event (value = 1)
+    # e.g. use smoothing fn so Xij becomes the average of all values in surrounding square window
+    # For values at edge, this fills empty part of window with zeros
+    prediction_frac = sp.ndimage.uniform_filter(
+        prediction_bin, size=window, axes=axes, mode="constant", cval=0.0
+    )
+    target_frac = sp.ndimage.uniform_filter(
+        target_bin, size=window, axes=axes, mode="constant", cval=0.0
+    )
+
+    # Compute MSE between 2 fields
+    mse = ((prediction_frac - target_frac) ** 2).mean(axis=axes)
+
+    # Compute MSE reference <= worst (largest) possible MSE (assumes completely unaligned fields)
+    mse_ref = (prediction_frac**2).mean(axis=axes) + (target_frac**2).mean(axis=axes)
+
+    # Compute SFFS, nan where the reference is 0 (no events in either field)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(mse_ref != 0, 1.0 - mse / mse_ref, np.nan)
 
 
 # SPDX-FileCopyrightText: 2026 Klima consulting
@@ -2695,65 +2904,25 @@ def compute_sfss2D_xr(
     prediction = prediction.transpose(*ordered_dims)
     target = target.transpose(*ordered_dims)
 
-    # False/True fields
-    prediction_masked = make_mask(prediction, eThresh, relation=relation)
-    target_masked = make_mask(target, eThresh, relation=relation)
+    # The score is computed per 2-D field, so each dask chunk must hold whole
+    # (lat, lon) fields, with the leading dims split into small blocks.
+    # This lets dask stream through the leading dims instead of loading
+    # everything into memory at once.
+    if prediction.chunks is not None or target.chunks is not None:
+        chunks = _whole_field_chunks(prediction, leading_dims, lat_name, lon_name)
+        prediction = prediction.chunk(chunks)
+        target = target.chunk(chunks)
 
-    prediction_bin = prediction.copy()
-    target_bin = target.copy()
-    prediction_bin.values[prediction_masked] = 1.0
-    prediction_bin.values[~prediction_masked] = 0.0
-    target_bin.values[target_masked] = 1.0
-    target_bin.values[~target_masked] = 0.0
-
-    # Define filter_axes, used for assigning neighbours within window
-    if len(prediction.shape) <= 2:
-        filter_axes = None
-    if len(prediction.shape) > 2:
-        filter_axes = (-1, -2)
-
-    # Generate fractions: for each point, compute fraction of surrounding points
-    # within given length scale (window) that have event (value = 1)
-    # e.g. use smoothing fn so Xij becomes the average of all values in surrounding square window
-    # For values at edge, this fills empty part of window with zeros
-    # - outputs np.ndarray regardless if input type
-
-    prediction_frac = sp.ndimage.uniform_filter(
-        prediction_bin.astype(float),
-        size=window,
-        axes=filter_axes,
-        mode="constant",
-        cval=0.0,
+    sfss_out = xr.apply_ufunc(
+        _sfss2D_fields,
+        prediction,
+        target,
+        input_core_dims=[[lat_name, lon_name], [lat_name, lon_name]],
+        output_core_dims=[[]],
+        kwargs={"eThresh": eThresh, "relation": relation, "window": window},
+        dask="parallelized",
+        output_dtypes=[np.float64],
     )
-    target_frac = sp.ndimage.uniform_filter(
-        target_bin.astype(float),
-        size=window,
-        axes=filter_axes,
-        mode="constant",
-        cval=0.0,
-    )
-
-    tmp = prediction.copy()
-    tmp.values = prediction_frac
-    prediction_frac = tmp.copy()
-    tmp = target.copy()
-    tmp.values = target_frac
-    target_frac = tmp.copy()
-    tmp = 0.0
-
-    # Compute MSE between 2 fields
-    mse = ((prediction_frac - target_frac) ** 2).mean(axis=filter_axes)
-
-    # Compute MSE reference <= worst (largest) possible MSE (assumes completely unaligned fields)
-    mse_ref = (prediction_frac**2).mean(axis=filter_axes) + (target_frac**2).mean(
-        axis=filter_axes
-    )
-    # Replace 0s with nan
-    mse_ref = mse_ref.where(mse_ref != 0)
-
-    # Compute SFFS
-    mse_ratio = mse / mse_ref
-    sfss_out = 1.0 - mse_ratio
 
     sfss_xr = xr.Dataset({var: sfss_out})
 
@@ -2933,7 +3102,7 @@ def calc_bivariate_pdf_metric_nparray(
             f"arr1_x {arr1_x.shape}, arr1_y {arr1_y.shape}"
         )
 
-    nbins_x, nbins_y = (nbins, nbins) if np.isscalar(nbins) else nbins
+    nbins_x, nbins_y = (nbins, nbins) if isinstance(nbins, int) else nbins
     edges_x = _bivariate_bin_edges(arr0_x, arr1_x, bins_x, nbins_x, bin_target_only)
     edges_y = _bivariate_bin_edges(arr0_y, arr1_y, bins_y, nbins_y, bin_target_only)
 
@@ -3168,9 +3337,11 @@ def calc_bivariate_pdf_metric_xr(
 
     # Flatten all dim dims into a single axis so can compute over 0th dim
     output_shape = pred_ref.shape[len(dim_tuple) :]
-    flat = [da.values.reshape(-1, *output_shape) for da in arrs]
+    tx_f, ty_f, px_f, py_f = (da.values.reshape(-1, *output_shape) for da in arrs)
 
-    dist_out = calc_bivariate_pdf_metric_nparray(*flat, axis=0, **metric_kwargs)
+    dist_out = calc_bivariate_pdf_metric_nparray(
+        tx_f, ty_f, px_f, py_f, axis=0, **metric_kwargs
+    )
 
     dist_out_xr = xr.Dataset({out_name: (output_dims, dist_out)})
 

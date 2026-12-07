@@ -69,7 +69,8 @@ def _has_hist(base: str, var: str) -> bool:
 
 def _default_colors(n: int) -> list:
     """``n`` model colours from the tab10 cycle (black is kept for the target)."""
-    cycle = plt.get_cmap("tab10").colors
+    cmap = plt.get_cmap("tab10")
+    cycle = [cmap(i) for i in range(cmap.N)]  # the 10 tab10 colours, as RGBA
     return [cycle[i % len(cycle)] for i in range(n)]
 
 

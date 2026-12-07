@@ -293,7 +293,7 @@ def member_dims(da: xr.DataArray) -> tuple[str, ...]:
     In practice that is the ensemble axis, whatever it is called.
     """
     known = ("year", *spatial_dims_present(da))
-    return tuple(d for d in da.dims if d not in known)
+    return tuple(str(d) for d in da.dims if d not in known)
 
 
 def _series_keep(da: xr.DataArray) -> tuple[str, ...]:

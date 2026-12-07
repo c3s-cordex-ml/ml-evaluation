@@ -227,7 +227,7 @@ def standardize_precip_units(ds: xr.Dataset, var: str) -> xr.Dataset:
         and the data are all NaN (so they cannot be inferred).
     """
 
-    SECONDS_PER_DAY = 86400
+    SECONDS_PER_DAY = 86400.0
     THRESHOLD = 0.1
     PRECIP_FLUX_UNITS = {
         "kg m-2 s-1",

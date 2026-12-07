@@ -16,6 +16,42 @@ dask_default_params: dict[str, Any] = dict(
 )
 
 
+def dask_scaled_params(
+    memory_per_worker: str = "4GiB", max_memory_fraction: float = 0.75
+) -> dict[str, Any]:
+    """
+    Local dask cluster parameters with as many single-threaded workers as the
+    available CPUs and memory allow.
+
+    For commands whose tasks are small and CPU-bound (e.g. per-field scores),
+    where more, smaller workers beat the fixed ``dask_default_params``.
+
+    Parameters
+    ----------
+    memory_per_worker : str
+        Memory limit of each worker, e.g. "2GiB".
+    max_memory_fraction : float
+        Fraction of the available memory the workers may use in total.
+
+    Returns
+    -------
+    dict
+        Keyword arguments for ``dask.distributed.Client``.
+    """
+    from dask.system import CPU_COUNT
+    from dask.utils import parse_bytes
+    from distributed.system import MEMORY_LIMIT
+
+    # Both respect CPU affinity / cgroup limits (e.g. on a batch system)
+    by_memory = int(
+        max_memory_fraction * MEMORY_LIMIT // parse_bytes(memory_per_worker)
+    )
+    n_workers = max(1, min(CPU_COUNT, by_memory))
+    return dict(
+        n_workers=n_workers, threads_per_worker=1, memory_limit=memory_per_worker
+    )
+
+
 def get_output_path(base: str, suffix: str) -> str:
     """
     Construct the output file path based on a base path and a suffix.

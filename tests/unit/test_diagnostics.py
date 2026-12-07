@@ -140,3 +140,34 @@ def test_pixelwise_metrics_ignore_dim_order(
     mixed_order = mixed_order if isinstance(mixed_order, tuple) else (mixed_order,)
     for expected, result in zip(same_order, mixed_order):
         xr.testing.assert_allclose(result.transpose(*expected.dims), expected)
+
+
+@pytest.mark.parametrize(
+    "field, fill",
+    [("target", 0.0), ("prediction", 0.0), ("target", np.nan)],
+)
+def test_sal_empty_field_gives_nan(field: str, fill: float) -> None:
+    """
+    A field with no positive values (e.g. a dry day) used to crash the quantile
+    thresholds; SAL is now NaN with zero objects for that field only.
+    """
+    from ml_evaluation.evaluation.diagnostics import compute_sal_xr
+
+    rng = np.random.default_rng(seed=0)
+    dims = ("time", "y", "x")
+    target = xr.DataArray(rng.gamma(0.5, 4.0, (3, 20, 25)), dims=dims)
+    prediction = xr.DataArray(rng.gamma(0.5, 4.0, (3, 20, 25)), dims=dims)
+    kwargs = dict(
+        thr_quantile=0.95, thr_factor=1 / 15, minFac=0.0, lat_name="y", lon_name="x"
+    )
+    expected = compute_sal_xr(prediction, target, "pr", **kwargs)
+
+    {"target": target, "prediction": prediction}[field][1] = fill
+    result = compute_sal_xr(prediction, target, "pr", **kwargs)
+
+    sal_s, *_, targ_num, pred_num = result
+    assert np.isnan(sal_s["pr"][1])
+    assert targ_num["pr"][1] == 0 and pred_num["pr"][1] == 0
+    # The other time steps are unaffected
+    for res, exp in zip(result, expected):
+        xr.testing.assert_allclose(res.isel(time=[0, 2]), exp.isel(time=[0, 2]))

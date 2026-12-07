@@ -27,12 +27,19 @@ from ml_evaluation.evaluation.diagnostics import (
     calc_bivariate_pdf_metric_xr,
 )
 import ml_evaluation.evaluation.indices as indices
+from ml_evaluation.evaluation.utils import filter_by_monthseason
 from ml_evaluation.evaluation.signal import (
     canonicalize_units,
     compute_signal,
     snap_grid,
 )
-from ml_evaluation.io import load_dataset, write_json, write_zarr, dask_default_params
+from ml_evaluation.io import (
+    load_dataset,
+    write_json,
+    write_zarr,
+    dask_default_params,
+    dask_scaled_params,
+)
 from ml_evaluation.transformations import (
     align_dims,
     convert_threshold_units,
@@ -231,6 +238,7 @@ def fast(
     x0_ds = load_dataset(
         x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
     )
+
     click.echo(f"Loading prediction: {x1}")
     x1_ds = load_dataset(
         x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
@@ -258,7 +266,7 @@ def fast(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
@@ -788,7 +796,7 @@ def benchmark(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     # Force loading when testing on smaller datasets so quick to run
@@ -1275,7 +1283,7 @@ def slow(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
@@ -1948,8 +1956,8 @@ def slow(
         "tcoh_series": temp_coh,
     }
 
-    metrics_path = _get_output_path(output, "metrics_slow_field.zarr")
-    write_zarr(metrics, metrics_path, mode="w", var=var)
+    metrics_path_field = _get_output_path(output, "metrics_slow_field.zarr")
+    write_zarr(metrics, metrics_path_field, mode="w", var=var)
 
     metrics_path_series = _get_output_path(output, "metrics_slow_series.zarr")
     write_zarr(metrics_series, metrics_path_series, mode="w", var=var)
@@ -1962,17 +1970,17 @@ def slow(
         write_zarr(metrics_pr_field, metrics_pr_path, mode="w", var=var)
 
     if var == "tasmax":
-        metrics_path = _get_output_path(output, "metrics_slow_tasmax_field.zarr")
-        write_zarr(metrics_tasmax, metrics_path, mode="w", var=var)
+        metrics_tx_path = _get_output_path(output, "metrics_slow_tasmax_field.zarr")
+        write_zarr(metrics_tasmax, metrics_tx_path, mode="w", var=var)
 
     if var == "tasmin":
-        metrics_path = _get_output_path(output, "metrics_slow_tasmin_field.zarr")
-        write_zarr(metrics_tasmin, metrics_path, mode="w", var=var)
+        metrics_tn_path = _get_output_path(output, "metrics_slow_tasmin_field.zarr")
+        write_zarr(metrics_tasmin, metrics_tn_path, mode="w", var=var)
 
-    metrics_path = _get_output_path(output, "metrics_slow_hist.zarr")
-    write_zarr(metrics_hist, metrics_path, mode="w", var=var)
+    metrics_hist_path = _get_output_path(output, "metrics_slow_hist.zarr")
+    write_zarr(metrics_hist, metrics_hist_path, mode="w", var=var)
 
-    click.echo(f"Saved all slow-track metrics to {metrics_path} etc...")
+    click.echo(f"Saved all slow-track metrics to {metrics_path_field} etc...")
 
     click.echo("Slow-track evaluation complete.")
 
@@ -2097,6 +2105,11 @@ def multivar(
         if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
             click.echo("WARNING: pr converted from mm/day to kg/m2/s")
             x1_ds["pr"] = x1_ds["pr"] / 86400.0
+        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+            click.echo(
+                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
+            )
+            x1_ds["pr"] = x1_ds["pr"] * 86400.0
 
     if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
         if x1_ds[var].min() < 0:
@@ -2104,7 +2117,7 @@ def multivar(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     if var2 == "pr" or var2 == "hurs" or var2 == "rlds" or var2 == "rsds":
@@ -2603,7 +2616,7 @@ def prob(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=None)
@@ -2987,7 +3000,7 @@ def cdextremes(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
@@ -3289,7 +3302,8 @@ def binaryevents(
     Run the binary-event evaluation workflow.
 
     Computes SAL scores and Spatial FSS for x1 wrt x0
-    for the specified variable and optionally filters by season.
+    for the specified variable and optionally filters both datasets
+    to a season/month before computing the scores.
 
     Parameters
     ----------
@@ -3322,8 +3336,10 @@ def binaryevents(
     if use_dask:
         from dask.distributed import Client
 
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+        # SAL/FSS tasks are small and CPU-bound: use more, smaller workers
+        params = dask_scaled_params(memory_per_worker="2GiB")
+        _client = Client(**params)
+        click.echo(f"Using dask ({params['n_workers']} workers)")
 
     click.echo(f"Running binary-event evaluation for variable '{var}'...")
     click.echo(f"Loading reference: {x0}")
@@ -3357,10 +3373,20 @@ def binaryevents(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
+    # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
+    # (rlat, rlon) / (y, x) on a curvilinear one where lat/lon are 2-D coords.
+    lat_dim, lon_dim = spatial_dims(x1_ds, var)
+
+    # SAL and FSS have no season argument, so filter the time series here
+    # (before any loading) so all daily scores use only the requested season/month.
+    if season is not None:
+        click.echo(f"Filtering data to season/month '{season}'...")
+        x0_ds = filter_by_monthseason(x0_ds, season)
+        x1_ds = filter_by_monthseason(x1_ds, season)
 
     # Force loading when testing on smaller datasets so quick to run
     # Works well on 6 years 3 members
@@ -3389,8 +3415,8 @@ def binaryevents(
             eThresh=1.0 * scale + shift,
             relation="gt",
             window=3,
-            lat_name="lat",
-            lon_name="lon",
+            lat_name=lat_dim,
+            lon_name=lon_dim,
             member_name=member_dim,
         )
 
@@ -3412,8 +3438,8 @@ def binaryevents(
             thr_factor=1 / 15,
             minFac=0.0,
             minsize=0,
-            lat_name="lat",
-            lon_name="lon",
+            lat_name=lat_dim,
+            lon_name=lon_dim,
             member_name=member_dim,
         )
 
