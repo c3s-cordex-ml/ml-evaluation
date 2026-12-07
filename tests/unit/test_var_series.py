@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+from typing import Any
 
 import numpy as np
 import pytest
@@ -108,6 +109,7 @@ def test_plot_series_values_and_signal(
         driver="GCM",
         units="K",
     )
+    assert raw is not None
     assert pathlib.Path(raw).is_file()
     assert pathlib.Path(raw).name == "series_tasmax_mean_annual.png"
 
@@ -121,6 +123,7 @@ def test_plot_series_values_and_signal(
         baseline=(1981, 2000),
         units="K",
     )
+    assert anom is not None
     assert pathlib.Path(anom).name == "series_tasmax_mean_anom_annual.png"
 
 
@@ -287,7 +290,7 @@ def test_plot_var_series_draws_a_member_band(
     monkeypatch.setattr(ps.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(ps, "metrics_dir", lambda base, var: str(base))
 
-    seen = {}
+    seen: dict[str, Any] = {}
     monkeypatch.setattr(
         ps,
         "render_series",
@@ -326,7 +329,7 @@ def test_member_band_follows_the_anomaly_baseline(
     monkeypatch.setattr(ps.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(ps, "metrics_dir", lambda base, var: str(base))
 
-    seen = {}
+    seen: dict[str, Any] = {}
     monkeypatch.setattr(
         ps,
         "render_series",
@@ -400,7 +403,7 @@ def test_plot_var_series_uses_the_stored_spread(
     )
     monkeypatch.setattr(ps.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(ps, "metrics_dir", lambda base, var: str(base))
-    seen = {}
+    seen: dict[str, Any] = {}
     monkeypatch.setattr(
         ps,
         "render_series",
@@ -489,14 +492,12 @@ def test_variant_without_its_base_gets_its_own_colour(
     years = np.arange(2041, 2043)
     drawn = []
     real_plot = ps.plt.Axes.plot
-    monkeypatch.setattr(
-        ps.plt.Axes,
-        "plot",
-        lambda self, *a, **kw: (
-            drawn.append((kw.get("label"), kw.get("color")))
-            or real_plot(self, *a, **kw)
-        ),
-    )
+
+    def _spy_plot(self, *a, **kw):
+        drawn.append((kw.get("label"), kw.get("color")))
+        return real_plot(self, *a, **kw)
+
+    monkeypatch.setattr(ps.plt.Axes, "plot", _spy_plot)
     per = {"A (imperfect)": (years, np.ones(2)), "B (perfect)": (years, np.ones(2))}
     ps.render_series(
         per,

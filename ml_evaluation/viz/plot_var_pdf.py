@@ -55,6 +55,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
 
 from ml_evaluation.viz.plot_hexagon import metrics_dir, normalize_paths
 from ml_evaluation.viz.plot_multivar_pdf import HIST_STORE, plot_pdf_multi_model_Mvar
@@ -69,8 +70,11 @@ def _has_hist(base: str, var: str) -> bool:
 
 def _default_colors(n: int) -> list:
     """``n`` model colours from the tab10 cycle (black is kept for the target)."""
-    cycle = plt.get_cmap("tab10").colors
-    return [cycle[i % len(cycle)] for i in range(n)]
+    cmap = plt.get_cmap("tab10")
+    if isinstance(cmap, ListedColormap) and isinstance(cmap.colors, (list, tuple)):
+        cycle = cmap.colors
+        return [cycle[i % len(cycle)] for i in range(n)]
+    return [cmap(i / max(n - 1, 1)) for i in range(n)]
 
 
 def _render(
