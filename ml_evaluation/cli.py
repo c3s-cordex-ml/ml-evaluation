@@ -80,6 +80,53 @@ def _get_output_path(base: str, default_name: str) -> str:
     return f"{base}_{default_name}"
 
 
+def _merge_var2(
+    ds: xr.Dataset,
+    path: str,
+    var: str,
+    var2: str,
+    align_leap_days: str | None,
+    use_dask: bool,
+) -> xr.Dataset:
+    """
+    Combine ``var`` from ``ds`` with ``var2`` loaded from a separate file.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Dataset containing ``var``.
+    path : str
+        Path to the NetCDF file containing ``var2``.
+    var : str
+        Name of the first variable (kept from ``ds``).
+    var2 : str
+        Name of the second variable (taken from ``path``).
+    align_leap_days : str | None
+        Passed to ``load_dataset``.
+    use_dask : bool
+        Whether to load ``path`` with Dask chunking.
+
+    Returns
+    -------
+    xr.Dataset
+        Dataset with both ``var`` and ``var2``.
+
+    Raises
+    ------
+    ValueError
+        If the coordinates of the two files do not match exactly.
+    """
+    ds2 = load_dataset(
+        path, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
+    )
+    return xr.merge(
+        [ds[[var]], ds2[[var2]]],
+        join="exact",
+        compat="override",
+        combine_attrs="override",
+    )
+
+
 def _select_member(ds, var: str, member_num: int | None):
     """
     Reduce a member/ensemble dimension of a single source before the signal.
@@ -1998,6 +2045,20 @@ def slow(
     type=click.Path(exists=True),
     help="Path to predictions NetCDF file.",
 )
+@click.option(
+    "--x0-var2",
+    type=click.Path(exists=True),
+    default=None,
+    help="Optional path to ground-truth NetCDF file for var2, "
+    "if var2 is not in the x0 file.",
+)
+@click.option(
+    "--x1-var2",
+    type=click.Path(exists=True),
+    default=None,
+    help="Optional path to predictions NetCDF file for var2, "
+    "if var2 is not in the x1 file.",
+)
 @click.option("--var", required=True, type=str, help="Variable name to evaluate.")
 @click.option("--var2", required=True, type=str, help="2nd Variable name to evaluate.")
 @click.option(
@@ -2039,6 +2100,8 @@ def slow(
 def multivar(
     x0: str,
     x1: str,
+    x0_var2: str | None,
+    x1_var2: str | None,
     var: str,
     var2: str,
     output: str,
@@ -2060,6 +2123,12 @@ def multivar(
         Path to ground-truth NetCDF file.
     x1 : str
         Path to predictions NetCDF file.
+    x0_var2 : str | None
+        Optional path to ground-truth NetCDF file containing var2. If None,
+        var2 is read from x0.
+    x1_var2 : str | None
+        Optional path to predictions NetCDF file containing var2. If None,
+        var2 is read from x1.
     var : str
         Variable name to evaluate.
     var2 : str
@@ -2099,6 +2168,14 @@ def multivar(
     x1_ds = load_dataset(
         x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
     )
+
+    # Optionally read var2 from separate files
+    if x0_var2 is not None:
+        click.echo(f"Loading reference for {var2}: {x0_var2}")
+        x0_ds = _merge_var2(x0_ds, x0_var2, var, var2, align_leap_days, use_dask)
+    if x1_var2 is not None:
+        click.echo(f"Loading prediction for {var2}: {x1_var2}")
+        x1_ds = _merge_var2(x1_ds, x1_var2, var, var2, align_leap_days, use_dask)
 
     # Check for different pr units in target vs prediction
     if var == "pr" or var2 == "pr":

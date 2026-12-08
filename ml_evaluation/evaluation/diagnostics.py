@@ -3044,6 +3044,7 @@ def calc_bivariate_pdf_metric_nparray(
     printBins: bool = False,
     min_freq: int = 10,
     max_chunk_bins: int = 20_000_000,
+    max_chunk_values: int = 20_000_000,
 ) -> np.ndarray | float:
     """
     Calculate bivariate (joint) distribution comparison metrics between two
@@ -3080,6 +3081,9 @@ def calc_bivariate_pdf_metric_nparray(
     max_chunk_bins : int, default 2e7
         Upper limit on (npoints * nbins_x * nbins_y) processed at once, to
         bound memory use for large grids.
+    max_chunk_values : int, default 2e7
+        Upper limit on (nsamples * npoints) processed at once, bounding the
+        int64 bin-index arrays built for each histogram.
 
     Returns
     -------
@@ -3126,7 +3130,8 @@ def calc_bivariate_pdf_metric_nparray(
     bin_area = np.outer(np.diff(edges_x), np.diff(edges_y))[None, :, :]
     npts = a0x.shape[1]
     nb = bin_area.size
-    chunk = max(1, int(max_chunk_bins // nb))
+    nsamples = max(1, a0x.shape[0])
+    chunk = max(1, min(int(max_chunk_bins // nb), int(max_chunk_values // nsamples)))
 
     dist_flat = np.empty(npts, dtype=float)
     for start in range(0, npts, chunk):
@@ -3323,6 +3328,19 @@ def calc_bivariate_pdf_metric_xr(
     # Identify output dimensions i.e. those not in dim dimensions
     output_dims = [d for d in pred_dims if d not in dim_tuple]
 
+    # --- Dask-backed inputs: compute chunk-wise, never gather whole arrays ---
+    if any(da.chunks is not None for da in (tx, ty, px, py)):
+        return _calc_bivariate_pdf_metric_xr_dask(
+            tx,
+            ty,
+            px,
+            py,
+            out_name=out_name,
+            dim_tuple=dim_tuple,
+            output_dims=output_dims,
+            **metric_kwargs,
+        )
+
     # --- Special case: output_dims empty => compute metric over all data ---
     if not output_dims:
         dist_out = calc_bivariate_pdf_metric_nparray(
@@ -3349,5 +3367,166 @@ def calc_bivariate_pdf_metric_xr(
     for d in output_dims:
         if d in pred_ref.coords:
             dist_out_xr[d] = pred_ref[d]
+
+    return dist_out_xr
+
+
+def _calc_bivariate_pdf_metric_xr_dask(
+    tx: xr.DataArray,
+    ty: xr.DataArray,
+    px: xr.DataArray,
+    py: xr.DataArray,
+    out_name: str,
+    dim_tuple: tuple[str, ...],
+    output_dims: list[Any],
+    bins_x: np.ndarray | None,
+    bins_y: np.ndarray | None,
+    nbins: int | tuple[int, int],
+    bin_target_only: bool,
+    typedistance: str,
+    printBins: bool,
+    min_freq: int,
+    chunk_size: str = "32MiB",
+) -> xr.Dataset:
+    """
+    Dask-aware path of calc_bivariate_pdf_metric_xr: never gathers the full arrays.
+
+    - Bin edges (if not given) are computed once from the global nan-min/max,
+      exactly as calc_bivariate_pdf_metric_nparray would, so results match
+      the in-memory path.
+    - output_dims non-empty: metric computed block-wise over output_dims chunks
+      with the dim_tuple dims held in a single chunk (lazy result). Blocks are
+      kept to ``chunk_size`` as the 2D histogram needs several int64 arrays
+      the size of each block.
+    - output_dims empty: 2D histogram counts accumulated chunk-wise and the
+      metric computed from the summed counts.
+    """
+    import dask
+    import dask.array as dsa
+
+    nbins_x, nbins_y = (nbins, nbins) if isinstance(nbins, int) else nbins
+
+    # Global bin edges: same rule as _bivariate_bin_edges, computed in one pass
+    edges: dict[str, np.ndarray] = {}
+    pending: dict[str, tuple[int, list[Any]]] = {}
+    for key, bins, nb, a0, a1 in (
+        ("x", bins_x, nbins_x, tx, px),
+        ("y", bins_y, nbins_y, ty, py),
+    ):
+        if isinstance(bins, np.ndarray):
+            edges[key] = bins
+            continue
+        if nb < 1:
+            raise ValueError(f"Error: nbins not a positive integer: {nb}")
+        srcs = [a0] if bin_target_only else [a0, a1]
+        reds = []
+        for a in srcs:
+            d = dsa.asarray(a.data)
+            reds += [dsa.nanmin(d), dsa.nanmax(d)]
+        pending[key] = (int(nb), reds)
+    if pending:
+        computed = dask.compute(*[r for _, reds in pending.values() for r in reds])
+        i = 0
+        for key, (nb, reds) in pending.items():
+            vals = computed[i : i + len(reds)]
+            i += len(reds)
+            lo, hi = min(vals[0::2]), max(vals[1::2])
+            edges[key] = np.linspace(lo, hi, nb + 1)
+    edges_x, edges_y = edges["x"], edges["y"]
+
+    if printBins:
+        print(f"x edges: {edges_x[0]}, {edges_x[1]},... {edges_x[-1]}")
+        print(f"y edges: {edges_y[0]}, {edges_y[1]},... {edges_y[-1]}")
+        print(f"nbins: {len(edges_x)-1} x {len(edges_y)-1}")
+
+    # --- Metric over all data flattened: accumulate 2D counts chunk-wise ---
+    if not output_dims:
+
+        def _counts(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+            return _bivariate_hist_counts(
+                np.asarray(a).reshape(-1, 1),
+                np.asarray(b).reshape(-1, 1),
+                edges_x,
+                edges_y,
+            )[0]
+
+        def _summed_counts(da_x: xr.DataArray, da_y: xr.DataArray) -> Any:
+            ax = dsa.asarray(da_x.data)
+            ay = dsa.asarray(da_y.data).rechunk(ax.chunks)
+            parts = [
+                dask.delayed(_counts)(bx, by)
+                for bx, by in zip(ax.to_delayed().ravel(), ay.to_delayed().ravel())
+            ]
+            return dask.delayed(sum)(parts)
+
+        pcount, qcount = dask.compute(_summed_counts(tx, ty), _summed_counts(px, py))
+        bin_area = np.outer(np.diff(edges_x), np.diff(edges_y))[None, :, :]
+        dist_out = float(
+            _bivariate_metric_from_counts(
+                pcount[None], qcount[None], bin_area, typedistance, min_freq
+            )[0]
+        )
+        return xr.Dataset({out_name: dist_out})
+
+    # --- Metric per point of output_dims, block-wise ---
+    # dim_tuple dims in one chunk; output dims re-chunked to small blocks,
+    # identical for all four arrays
+    chunk_spec: dict[str, Any] = {d: -1 for d in dim_tuple}
+    chunk_spec.update({d: "auto" for d in output_dims})
+    # Chunks taken from the data only: "auto" would chunk e.g. float64 2D
+    # lat/lon coordinates differently from float32 data. Applying explicit
+    # chunks to all four arrays keeps data and coordinates consistent.
+    with dask.config.set({"array.chunk-size": chunk_size}):
+        data_chunks = cast(
+            tuple[tuple[int, ...], ...], px.variable.chunk(chunk_spec).chunks
+        )
+    common_chunks = dict(zip(px.dims, data_chunks))
+    tx, ty, px, py = (da.chunk(common_chunks) for da in (tx, ty, px, py))
+
+    n_core = len(dim_tuple)
+
+    def _block(
+        a0x: np.ndarray, a0y: np.ndarray, a1x: np.ndarray, a1y: np.ndarray
+    ) -> np.ndarray:
+        # apply_ufunc puts core dims last: move them first and flatten
+        src = list(range(a0x.ndim - n_core, a0x.ndim))
+        dst = list(range(n_core))
+        arrs = [np.moveaxis(a, src, dst) for a in (a0x, a0y, a1x, a1y)]
+        out_shape = arrs[0].shape[n_core:]
+        n_total = int(np.prod(arrs[0].shape[:n_core]))
+        f0x, f0y, f1x, f1y = (a.reshape(n_total, *out_shape) for a in arrs)
+        res = calc_bivariate_pdf_metric_nparray(
+            f0x,
+            f0y,
+            f1x,
+            f1y,
+            axis=0,
+            bins_x=edges_x,
+            bins_y=edges_y,
+            typedistance=typedistance,
+            printBins=False,
+            min_freq=min_freq,
+        )
+        return np.asarray(res, dtype=float).reshape(out_shape)
+
+    core = list(dim_tuple)
+    result = xr.apply_ufunc(
+        _block,
+        tx,
+        ty,
+        px,
+        py,
+        input_core_dims=[core, core, core, core],
+        output_core_dims=[[]],
+        dask="parallelized",
+        output_dtypes=[float],
+    ).transpose(*output_dims)
+
+    dist_out_xr = xr.Dataset({out_name: (output_dims, result.data)})
+
+    # Restore coordinates for all output dimensions
+    for d in output_dims:
+        if d in px.coords:
+            dist_out_xr[d] = px[d]
 
     return dist_out_xr
