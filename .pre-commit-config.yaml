@@ -33,6 +33,7 @@ repos:
     args: [--autofix, --preserve-quotes]
   - id: pretty-format-toml
     args: [--autofix]
+    additional_dependencies: [toml-sort==0.25.0]
 - repo: https://github.com/gitleaks/gitleaks
   rev: v8.21.2
   hooks:

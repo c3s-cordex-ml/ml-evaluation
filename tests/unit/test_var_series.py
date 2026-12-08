@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 import pathlib
+from typing import Any
 
 import numpy as np
 import pytest
@@ -110,6 +111,7 @@ def test_plot_series_values_and_signal(
         driver="GCM",
         units="K",
     )
+    assert raw is not None
     assert pathlib.Path(raw).is_file()
     assert pathlib.Path(raw).name == "series_tasmax_mean_annual.png"
 
@@ -123,6 +125,7 @@ def test_plot_series_values_and_signal(
         baseline=(1981, 2000),
         units="K",
     )
+    assert anom is not None
     assert pathlib.Path(anom).name == "series_tasmax_mean_anom_annual.png"
 
 
@@ -492,11 +495,11 @@ def test_variant_without_its_base_gets_its_own_colour(
     drawn = []
     real_plot = ps.plt.Axes.plot
 
-    def spy_plot(self, *a, **kw):
+    def _spy_plot(self, *a, **kw):
         drawn.append((kw.get("label"), kw.get("color")))
         return real_plot(self, *a, **kw)
 
-    monkeypatch.setattr(ps.plt.Axes, "plot", spy_plot)
+    monkeypatch.setattr(ps.plt.Axes, "plot", _spy_plot)
     per = {"A (imperfect)": (years, np.ones(2)), "B (perfect)": (years, np.ones(2))}
     ps.render_series(
         per,

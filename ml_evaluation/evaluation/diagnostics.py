@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import warnings
 
-from typing import Any, Callable, cast
+from typing import Any, Callable, Literal, cast, overload
 
 import numpy as np
 import scipy as sp
@@ -32,6 +32,59 @@ from ml_evaluation.transformations import spatial_dims
 # SPDX-FileCopyrightText: 2026 CORDEX
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 1.
+@overload
+def bias_index(
+    x0: xr.Dataset,
+    x1: xr.Dataset,
+    index_fn: Callable[..., xr.Dataset | xr.DataArray],
+    season: str | None = None,
+    relative: bool = False,
+    output_index: Literal[False] = False,
+    *,
+    x0_index_kwargs: dict[str, Any] | None = None,
+    x1_index_kwargs: dict[str, Any] | None = None,
+    **index_kwargs: Any,
+) -> xr.Dataset | xr.DataArray: ...
+
+
+@overload
+def bias_index(
+    x0: xr.Dataset,
+    x1: xr.Dataset,
+    index_fn: Callable[..., xr.Dataset | xr.DataArray],
+    season: str | None = None,
+    relative: bool = False,
+    output_index: Literal[True] = ...,
+    *,
+    x0_index_kwargs: dict[str, Any] | None = None,
+    x1_index_kwargs: dict[str, Any] | None = None,
+    **index_kwargs: Any,
+) -> tuple[
+    xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray
+]: ...
+
+
+@overload
+def bias_index(
+    x0: xr.Dataset,
+    x1: xr.Dataset,
+    index_fn: Callable[..., xr.Dataset | xr.DataArray],
+    season: str | None = None,
+    relative: bool = False,
+    output_index: bool = False,
+    *,
+    x0_index_kwargs: dict[str, Any] | None = None,
+    x1_index_kwargs: dict[str, Any] | None = None,
+    **index_kwargs: Any,
+) -> (
+    xr.Dataset
+    | xr.DataArray
+    | tuple[
+        xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray
+    ]
+): ...
+
+
 def bias_index(
     x0: xr.Dataset,
     x1: xr.Dataset,
@@ -119,6 +172,56 @@ def bias_index(
 # SPDX-FileCopyrightText: 2026 CORDEX
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 1.
+@overload
+def ratio_index(
+    x0: xr.Dataset,
+    x1: xr.Dataset,
+    index_fn: Callable[..., xr.Dataset | xr.DataArray],
+    season: str | None = None,
+    output_index: Literal[False] = False,
+    *,
+    x0_index_kwargs: dict[str, Any] | None = None,
+    x1_index_kwargs: dict[str, Any] | None = None,
+    **index_kwargs: Any,
+) -> xr.Dataset | xr.DataArray: ...
+
+
+@overload
+def ratio_index(
+    x0: xr.Dataset,
+    x1: xr.Dataset,
+    index_fn: Callable[..., xr.Dataset | xr.DataArray],
+    season: str | None = None,
+    output_index: Literal[True] = ...,
+    *,
+    x0_index_kwargs: dict[str, Any] | None = None,
+    x1_index_kwargs: dict[str, Any] | None = None,
+    **index_kwargs: Any,
+) -> tuple[
+    xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray
+]: ...
+
+
+@overload
+def ratio_index(
+    x0: xr.Dataset,
+    x1: xr.Dataset,
+    index_fn: Callable[..., xr.Dataset | xr.DataArray],
+    season: str | None = None,
+    output_index: bool = False,
+    *,
+    x0_index_kwargs: dict[str, Any] | None = None,
+    x1_index_kwargs: dict[str, Any] | None = None,
+    **index_kwargs: Any,
+) -> (
+    xr.Dataset
+    | xr.DataArray
+    | tuple[
+        xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray, xr.Dataset | xr.DataArray
+    ]
+): ...
+
+
 def ratio_index(
     x0: xr.Dataset,
     x1: xr.Dataset,
@@ -1840,23 +1943,22 @@ def crps_xr(
         If can't determine member dimension
     """
     # Spot member dimension name if exists
-    member_dim = None
+    member_dim: str | None = None
     x0_dims = set(x0.dims)
     x1_dims = set(x1.dims)
     extra_dim = x1_dims - x0_dims
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
     if len(extra_dim) == 1:
-        member_dim = str(next(iter(extra_dim)))
+        member_dim = str(list(extra_dim)[0])
+    if member_dim is None:
+        raise ValueError("Error: can't compute CRPS if can't determine member dimension")
 
     x0_filtered = filter_by_monthseason(x0, season)
     x1_filtered = filter_by_monthseason(x1, season)
 
     x0_da = x0_filtered[var]
     x1_da = x1_filtered[var]
-
-    if member_dim is None:
-        raise ValueError("Error: can't compute CRPS if no member dimension")
 
     nmembers = x1_da[member_dim].size
     if nmembers < 2:
@@ -2036,14 +2138,14 @@ def mean_spread_skill_ratio(
         If can't determine member dimension
     """
     # Spot member dimension name if exists
-    member_dim = None
+    member_dim: str | None = None
     x0_dims = set(x0.dims)
     x1_dims = set(x1.dims)
     extra_dim = x1_dims - x0_dims
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
     if len(extra_dim) == 1:
-        member_dim = str(next(iter(extra_dim)))
+        member_dim = str(list(extra_dim)[0])
 
     if member_dim is None:
         raise ValueError("Error: can't compute ensemble spread if no member dimension")
@@ -2374,17 +2476,17 @@ def _nanmin_or_nan(values):
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 2.
 def compute_sal(
-    prediction,
-    target,
-    eThreshFix=None,
-    eThreshPrFix=None,
-    thr_quantile=None,
-    thr_factor=None,
-    minFac=None,
-    minsize=0,
-    structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int),
-    printThresh=False,
-):
+    prediction: np.ndarray,
+    target: np.ndarray,
+    eThreshFix: float | None = None,
+    eThreshPrFix: float | None = None,
+    thr_quantile: float | None = None,
+    thr_factor: float | None = None,
+    minFac: float | str | None = None,
+    minsize: int = 0,
+    structure: np.ndarray = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int),
+    printThresh: bool = False,
+) -> tuple[xr.Dataset, xr.Dataset | None, xr.Dataset | None]:
     """
     Compute SAL score wrt given threhold(s)
     Based on Wernli et al., 2008 and 2009
@@ -3102,7 +3204,10 @@ def calc_bivariate_pdf_metric_nparray(
             f"arr1_x {arr1_x.shape}, arr1_y {arr1_y.shape}"
         )
 
-    nbins_x, nbins_y = (nbins, nbins) if isinstance(nbins, int) else nbins
+    if isinstance(nbins, int):
+        nbins_x = nbins_y = nbins
+    else:
+        nbins_x, nbins_y = nbins
     edges_x = _bivariate_bin_edges(arr0_x, arr1_x, bins_x, nbins_x, bin_target_only)
     edges_y = _bivariate_bin_edges(arr0_y, arr1_y, bins_y, nbins_y, bin_target_only)
 
@@ -3337,10 +3442,12 @@ def calc_bivariate_pdf_metric_xr(
 
     # Flatten all dim dims into a single axis so can compute over 0th dim
     output_shape = pred_ref.shape[len(dim_tuple) :]
-    tx_f, ty_f, px_f, py_f = (da.values.reshape(-1, *output_shape) for da in arrs)
+    tx_flat, ty_flat, px_flat, py_flat = (
+        da.values.reshape(-1, *output_shape) for da in arrs
+    )
 
     dist_out = calc_bivariate_pdf_metric_nparray(
-        tx_f, ty_f, px_f, py_f, axis=0, **metric_kwargs
+        tx_flat, ty_flat, px_flat, py_flat, axis=0, **metric_kwargs
     )
 
     dist_out_xr = xr.Dataset({out_name: (output_dims, dist_out)})

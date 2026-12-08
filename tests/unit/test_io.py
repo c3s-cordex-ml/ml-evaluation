@@ -97,7 +97,11 @@ def test_write_zarr(tmp_path: pathlib.Path) -> None:
     write_zarr(ds, str(file_path), mode="w")
 
     loaded = xr.open_zarr(str(file_path))
-    xr.testing.assert_identical(ds, loaded)
+    xr.testing.assert_equal(ds, loaded)
+    assert loaded.attrs["Conventions"] == "CF-1.8"
+    assert loaded.attrs["source"] == "ml-evaluation"
+    assert "title" not in loaded.attrs
+    assert "history" not in loaded.attrs
 
 
 def test_write_diagnostics_dict(tmp_path: pathlib.Path) -> None:
