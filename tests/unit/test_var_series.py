@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-import pathlib
 from typing import Any
+
+import pathlib
 
 import numpy as np
 import pytest

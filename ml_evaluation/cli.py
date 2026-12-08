@@ -27,6 +27,7 @@ from ml_evaluation.evaluation.diagnostics import (
     calc_bivariate_pdf_metric_xr,
 )
 import ml_evaluation.evaluation.indices as indices
+from ml_evaluation.evaluation.utils import filter_by_monthseason
 from ml_evaluation.evaluation.signal import (
     canonicalize_units,
     compute_signal,
@@ -34,6 +35,7 @@ from ml_evaluation.evaluation.signal import (
 )
 from ml_evaluation.io import (
     dask_default_params,
+    dask_scaled_params,
     load_dataset,
     write_json,
     write_netcdf,
@@ -77,6 +79,53 @@ def _get_output_path(base: str, default_name: str) -> str:
     if base.endswith((".zarr", ".json")):
         return base
     return f"{base}_{default_name}"
+
+
+def _merge_var2(
+    ds: xr.Dataset,
+    path: str,
+    var: str,
+    var2: str,
+    align_leap_days: str | None,
+    use_dask: bool,
+) -> xr.Dataset:
+    """
+    Combine ``var`` from ``ds`` with ``var2`` loaded from a separate file.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Dataset containing ``var``.
+    path : str
+        Path to the NetCDF file containing ``var2``.
+    var : str
+        Name of the first variable (kept from ``ds``).
+    var2 : str
+        Name of the second variable (taken from ``path``).
+    align_leap_days : str | None
+        Passed to ``load_dataset``.
+    use_dask : bool
+        Whether to load ``path`` with Dask chunking.
+
+    Returns
+    -------
+    xr.Dataset
+        Dataset with both ``var`` and ``var2``.
+
+    Raises
+    ------
+    ValueError
+        If the coordinates of the two files do not match exactly.
+    """
+    ds2 = load_dataset(
+        path, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
+    )
+    return xr.merge(
+        [ds[[var]], ds2[[var2]]],
+        join="exact",
+        compat="override",
+        combine_attrs="override",
+    )
 
 
 def _select_member(ds, var: str, member_num: int | None):
@@ -237,6 +286,7 @@ def fast(
     x0_ds = load_dataset(
         x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
     )
+
     click.echo(f"Loading prediction: {x1}")
     x1_ds = load_dataset(
         x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
@@ -264,7 +314,7 @@ def fast(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
@@ -794,7 +844,7 @@ def benchmark(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     # Force loading when testing on smaller datasets so quick to run
@@ -1281,7 +1331,7 @@ def slow(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
@@ -1954,8 +2004,8 @@ def slow(
         "tcoh_series": temp_coh,
     }
 
-    metrics_path = _get_output_path(output, "metrics_slow_field.zarr")
-    write_zarr(metrics, metrics_path, mode="w", var=var)
+    metrics_path_field = _get_output_path(output, "metrics_slow_field.zarr")
+    write_zarr(metrics, metrics_path_field, mode="w", var=var)
 
     metrics_path_series = _get_output_path(output, "metrics_slow_series.zarr")
     write_zarr(metrics_series, metrics_path_series, mode="w", var=var)
@@ -1968,17 +2018,17 @@ def slow(
         write_zarr(metrics_pr_field, metrics_pr_path, mode="w", var=var)
 
     if var == "tasmax":
-        metrics_path = _get_output_path(output, "metrics_slow_tasmax_field.zarr")
-        write_zarr(metrics_tasmax, metrics_path, mode="w", var=var)
+        metrics_tx_path = _get_output_path(output, "metrics_slow_tasmax_field.zarr")
+        write_zarr(metrics_tasmax, metrics_tx_path, mode="w", var=var)
 
     if var == "tasmin":
-        metrics_path = _get_output_path(output, "metrics_slow_tasmin_field.zarr")
-        write_zarr(metrics_tasmin, metrics_path, mode="w", var=var)
+        metrics_tn_path = _get_output_path(output, "metrics_slow_tasmin_field.zarr")
+        write_zarr(metrics_tasmin, metrics_tn_path, mode="w", var=var)
 
-    metrics_path = _get_output_path(output, "metrics_slow_hist.zarr")
-    write_zarr(metrics_hist, metrics_path, mode="w", var=var)
+    metrics_hist_path = _get_output_path(output, "metrics_slow_hist.zarr")
+    write_zarr(metrics_hist, metrics_hist_path, mode="w", var=var)
 
-    click.echo(f"Saved all slow-track metrics to {metrics_path} etc...")
+    click.echo(f"Saved all slow-track metrics to {metrics_path_field} etc...")
 
     click.echo("Slow-track evaluation complete.")
 
@@ -1995,6 +2045,20 @@ def slow(
     required=True,
     type=click.Path(exists=True),
     help="Path to predictions NetCDF file.",
+)
+@click.option(
+    "--x0-var2",
+    type=click.Path(exists=True),
+    default=None,
+    help="Optional path to ground-truth NetCDF file for var2, "
+    "if var2 is not in the x0 file.",
+)
+@click.option(
+    "--x1-var2",
+    type=click.Path(exists=True),
+    default=None,
+    help="Optional path to predictions NetCDF file for var2, "
+    "if var2 is not in the x1 file.",
 )
 @click.option("--var", required=True, type=str, help="Variable name to evaluate.")
 @click.option("--var2", required=True, type=str, help="2nd Variable name to evaluate.")
@@ -2037,6 +2101,8 @@ def slow(
 def multivar(
     x0: str,
     x1: str,
+    x0_var2: str | None,
+    x1_var2: str | None,
     var: str,
     var2: str,
     output: str,
@@ -2058,6 +2124,12 @@ def multivar(
         Path to ground-truth NetCDF file.
     x1 : str
         Path to predictions NetCDF file.
+    x0_var2 : str | None
+        Optional path to ground-truth NetCDF file containing var2. If None,
+        var2 is read from x0.
+    x1_var2 : str | None
+        Optional path to predictions NetCDF file containing var2. If None,
+        var2 is read from x1.
     var : str
         Variable name to evaluate.
     var2 : str
@@ -2098,11 +2170,24 @@ def multivar(
         x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
     )
 
+    # Optionally read var2 from separate files
+    if x0_var2 is not None:
+        click.echo(f"Loading reference for {var2}: {x0_var2}")
+        x0_ds = _merge_var2(x0_ds, x0_var2, var, var2, align_leap_days, use_dask)
+    if x1_var2 is not None:
+        click.echo(f"Loading prediction for {var2}: {x1_var2}")
+        x1_ds = _merge_var2(x1_ds, x1_var2, var, var2, align_leap_days, use_dask)
+
     # Check for different pr units in target vs prediction
     if var == "pr" or var2 == "pr":
         if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
             click.echo("WARNING: pr converted from mm/day to kg/m2/s")
             x1_ds["pr"] = x1_ds["pr"] / 86400.0
+        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+            click.echo(
+                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
+            )
+            x1_ds["pr"] = x1_ds["pr"] * 86400.0
 
     if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
         if x1_ds[var].min() < 0:
@@ -2110,7 +2195,7 @@ def multivar(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     if var2 == "pr" or var2 == "hurs" or var2 == "rlds" or var2 == "rsds":
@@ -2615,7 +2700,7 @@ def prob(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=None)
@@ -2999,7 +3084,7 @@ def cdextremes(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
@@ -3301,7 +3386,8 @@ def binaryevents(
     Run the binary-event evaluation workflow.
 
     Computes SAL scores and Spatial FSS for x1 wrt x0
-    for the specified variable and optionally filters by season.
+    for the specified variable and optionally filters both datasets
+    to a season/month before computing the scores.
 
     Parameters
     ----------
@@ -3334,8 +3420,10 @@ def binaryevents(
     if use_dask:
         from dask.distributed import Client
 
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+        # SAL/FSS tasks are small and CPU-bound: use more, smaller workers
+        params = dask_scaled_params(memory_per_worker="2GiB")
+        _client = Client(**params)
+        click.echo(f"Using dask ({params['n_workers']} workers)")
 
     click.echo(f"Running binary-event evaluation for variable '{var}'...")
     click.echo(f"Loading reference: {x0}")
@@ -3369,10 +3457,20 @@ def binaryevents(
             x1_ds[var] = x1_ds[var].clip(min=0.0)
     if var == "hurs":
         if x1_ds[var].max() > 100:
-            click.echo("WARNING: pred {var} has values > 100: clip to max 100.0")
+            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
             x1_ds[var] = x1_ds[var].clip(max=100.0)
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
+    # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
+    # (rlat, rlon) / (y, x) on a curvilinear one where lat/lon are 2-D coords.
+    lat_dim, lon_dim = spatial_dims(x1_ds, var)
+
+    # SAL and FSS have no season argument, so filter the time series here
+    # (before any loading) so all daily scores use only the requested season/month.
+    if season is not None:
+        click.echo(f"Filtering data to season/month '{season}'...")
+        x0_ds = filter_by_monthseason(x0_ds, season)
+        x1_ds = filter_by_monthseason(x1_ds, season)
 
     # Force loading when testing on smaller datasets so quick to run
     # Works well on 6 years 3 members
@@ -3401,8 +3499,8 @@ def binaryevents(
             eThresh=1.0 * scale + shift,
             relation="gt",
             window=3,
-            lat_name="lat",
-            lon_name="lon",
+            lat_name=lat_dim,
+            lon_name=lon_dim,
             member_name=member_dim,
         )
 
@@ -3424,8 +3522,8 @@ def binaryevents(
             thr_factor=1 / 15,
             minFac=0.0,
             minsize=0,
-            lat_name="lat",
-            lon_name="lon",
+            lat_name=lat_dim,
+            lon_name=lon_dim,
             member_name=member_dim,
         )
 

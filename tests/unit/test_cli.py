@@ -742,6 +742,69 @@ def test_cli_multivar_workflow(
     assert os.path.exists(f"{output_prefix_dask}_metrics_mv_field.zarr")
 
 
+def test_cli_multivar_separate_var2_files(
+    temp_multivar_nc_files: tuple[str, str], tmp_path: pathlib.Path
+) -> None:
+    """
+    Test the CLI multi-variate workflow with var2 read from separate files.
+
+    Results must match those from files containing both variables.
+
+    Parameters
+    ----------
+    temp_multivar_nc_files : tuple[str, str]
+        Fixture providing multi-variable reference and prediction NetCDF files.
+    tmp_path : pathlib.Path
+        Fixture providing a temporary directory.
+
+    Returns
+    -------
+    None
+    """
+    x0, x1 = temp_multivar_nc_files
+    paths = {}
+    for name, path in (("x0", x0), ("x1", x1)):
+        with xr.open_dataset(path) as ds:
+            ds = ds.load()
+        paths[name] = str(tmp_path / f"{name}_var.nc")
+        paths[f"{name}_var2"] = str(tmp_path / f"{name}_var2.nc")
+        ds[["tasmax"]].to_netcdf(paths[name])
+        ds[["tasmin"]].to_netcdf(paths[f"{name}_var2"])
+
+    common = ["--var", "tasmax", "--var2", "tasmin"]
+    runner = CliRunner()
+    out_both = str(tmp_path / "mv_both")
+    result = runner.invoke(
+        main,
+        ["multivar", "--x0", x0, "--x1", x1, *common, "--output", out_both],
+    )
+    assert result.exit_code == 0, result.output
+
+    out_split = str(tmp_path / "mv_split")
+    result = runner.invoke(
+        main,
+        [
+            "multivar",
+            "--x0",
+            paths["x0"],
+            "--x1",
+            paths["x1"],
+            "--x0-var2",
+            paths["x0_var2"],
+            "--x1-var2",
+            paths["x1_var2"],
+            *common,
+            "--output",
+            out_split,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    expected = xr.open_zarr(f"{out_both}_metrics_mv_field.zarr")
+    actual = xr.open_zarr(f"{out_split}_metrics_mv_field.zarr")
+    xr.testing.assert_allclose(actual, expected)
+
+
 def test_cli_calendar_day_workflow(
     temp_nc_files: tuple[str, str], tmp_path: pathlib.Path
 ) -> None:

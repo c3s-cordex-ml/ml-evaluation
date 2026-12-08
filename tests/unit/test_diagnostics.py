@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -140,3 +142,104 @@ def test_pixelwise_metrics_ignore_dim_order(
     mixed_order = mixed_order if isinstance(mixed_order, tuple) else (mixed_order,)
     for expected, result in zip(same_order, mixed_order):
         xr.testing.assert_allclose(result.transpose(*expected.dims), expected)
+
+
+@pytest.mark.parametrize(
+    "field, fill",
+    [("target", 0.0), ("prediction", 0.0), ("target", np.nan)],
+)
+def test_sal_empty_field_gives_nan(field: str, fill: float) -> None:
+    """
+    A field with no positive values (e.g. a dry day) used to crash the quantile
+    thresholds; SAL is now NaN with zero objects for that field only.
+    """
+    from ml_evaluation.evaluation.diagnostics import compute_sal_xr
+
+    rng = np.random.default_rng(seed=0)
+    dims = ("time", "y", "x")
+    target = xr.DataArray(rng.gamma(0.5, 4.0, (3, 20, 25)), dims=dims)
+    prediction = xr.DataArray(rng.gamma(0.5, 4.0, (3, 20, 25)), dims=dims)
+    kwargs = dict(
+        thr_quantile=0.95, thr_factor=1 / 15, minFac=0.0, lat_name="y", lon_name="x"
+    )
+    expected = compute_sal_xr(prediction, target, "pr", **kwargs)
+
+    {"target": target, "prediction": prediction}[field][1] = fill
+    result = compute_sal_xr(prediction, target, "pr", **kwargs)
+
+    sal_s, *_, targ_num, pred_num = result
+    assert np.isnan(sal_s["pr"][1])
+    assert targ_num["pr"][1] == 0 and pred_num["pr"][1] == 0
+    # The other time steps are unaffected
+    for res, exp in zip(result, expected):
+        xr.testing.assert_allclose(res.isel(time=[0, 2]), exp.isel(time=[0, 2]))
+
+
+@pytest.mark.parametrize("typedistance", ["pss", "lhd", "jsd", "alhd"])
+@pytest.mark.parametrize("dim", [("time",), ("time", "lat", "lon")])
+@pytest.mark.parametrize("bin_target_only", [True, False])
+@pytest.mark.parametrize("chunk_size", ["32MiB", "16KiB"])
+def test_bivariate_pdf_metric_dask_matches_numpy(
+    typedistance: str,
+    dim: tuple[str, ...],
+    bin_target_only: bool,
+    chunk_size: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The dask path of calc_bivariate_pdf_metric_xr (chunk-wise, never loading
+    the whole arrays) gives the same result as the in-memory numpy path,
+    including an ensemble prediction, NaNs, a season filter and 2D
+    coordinates. The small chunk_size splits the grid into many blocks.
+    """
+    import functools
+
+    import ml_evaluation.evaluation.diagnostics as diag
+    from ml_evaluation.evaluation.diagnostics import calc_bivariate_pdf_metric_xr
+
+    monkeypatch.setattr(
+        diag,
+        "_calc_bivariate_pdf_metric_xr_dask",
+        functools.partial(
+            diag._calc_bivariate_pdf_metric_xr_dask, chunk_size=chunk_size
+        ),
+    )
+
+    rng = np.random.default_rng(seed=0)
+    times = pd.date_range("2000-01-01", periods=400, freq="D")
+
+    def make(n_members: int | None) -> xr.Dataset:
+        shape: tuple[int, ...] = (400, 13, 17)
+        dims: tuple[str, ...] = ("time", "lat", "lon")
+        coords = {"time": times, "lat": np.arange(13.0), "lon": np.arange(17.0)}
+        if n_members is not None:
+            shape = (n_members, *shape)
+            dims = ("member", *dims)
+            coords["member"] = np.arange(n_members)
+        u = rng.normal(size=shape).astype("f4")
+        v = (0.5 * u + rng.normal(size=shape)).astype("f4")
+        u.flat[5] = np.nan
+        ds = xr.Dataset({"u": (dims, u), "v": (dims, v)}, coords=coords)
+        # float64 2D coordinates, as on a rotated grid: "auto" chunking would
+        # split them differently from the float32 data
+        lat2d, lon2d = np.meshgrid(np.arange(13.0), np.arange(17.0), indexing="ij")
+        return ds.assign_coords(
+            lat2d=(("lat", "lon"), lat2d), lon2d=(("lat", "lon"), lon2d)
+        )
+
+    x0, x1 = make(None), make(3)
+    kwargs: dict[str, Any] = dict(
+        var_x="u",
+        var_y="v",
+        dim=dim,
+        season="DJF",
+        member_name="member",
+        nbins=20,
+        bin_target_only=bin_target_only,
+        typedistance=typedistance,
+    )
+    expected = calc_bivariate_pdf_metric_xr(x0, x1, **kwargs)
+    result = calc_bivariate_pdf_metric_xr(
+        x0.chunk({"time": 50, "lat": 5}), x1.chunk({"time": 70, "lon": 4}), **kwargs
+    )
+    xr.testing.assert_allclose(result.compute(), expected)
