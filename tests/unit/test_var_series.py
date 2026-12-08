@@ -109,6 +109,7 @@ def test_plot_series_values_and_signal(
         driver="GCM",
         units="K",
     )
+    assert raw is not None
     assert pathlib.Path(raw).is_file()
     assert pathlib.Path(raw).name == "series_tasmax_mean_annual.png"
 
@@ -122,6 +123,7 @@ def test_plot_series_values_and_signal(
         baseline=(1981, 2000),
         units="K",
     )
+    assert anom is not None
     assert pathlib.Path(anom).name == "series_tasmax_mean_anom_annual.png"
 
 
@@ -488,10 +490,10 @@ def test_variant_without_its_base_gets_its_own_colour(
 ) -> None:
     """If the base run is missing, the variant is still drawn distinctly."""
     years = np.arange(2041, 2043)
-    drawn: list[tuple[Any, Any]] = []
+    drawn = []
     real_plot = ps.plt.Axes.plot
 
-    def _spy_plot(self: Any, *a: Any, **kw: Any) -> Any:
+    def _spy_plot(self, *a, **kw):
         drawn.append((kw.get("label"), kw.get("color")))
         return real_plot(self, *a, **kw)
 

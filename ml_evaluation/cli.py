@@ -2396,8 +2396,14 @@ def _prob_metrics(x0_ds, x1_ds, var: str, season: str | None, sdims, nmem: int):
     click.echo("Computing mean brier score wrt p50 (over time, lat, lon): float...")
     bs50p_ds = bs50pf_ds.mean(dim=sdims)
 
-    metrics_field = {"crps_mean_field": crpsf_ds, "bs50p_field": bs50pf_ds}
-    metrics_float = {"crps_mean_float": crps_ds, "bs50p_float": bs50p_ds}
+    metrics_field: dict[str, xr.Dataset | xr.DataArray] = {
+        "crps_mean_field": crpsf_ds,
+        "bs50p_field": bs50pf_ds,
+    }
+    metrics_float: dict[str, xr.Dataset | xr.DataArray] = {
+        "crps_mean_float": crps_ds,
+        "bs50p_float": bs50p_ds,
+    }
 
     # -------------------
     # Spread-Error statistics

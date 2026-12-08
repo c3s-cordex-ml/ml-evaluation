@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import pathlib
-from typing import Any
 
 import numpy as np
 import pytest
@@ -137,11 +136,11 @@ def test_scorecard_entry_points_accept_member_num(
         (tmp_path / model / "pr").mkdir(parents=True)
     paths = {m: str(tmp_path / m) for m in ("A", "B")}
 
-    def _spy_read_metric(d: Any, k: Any, *, member_dim: Any, member_num: Any) -> float:
+    def _read_metric_spy(d, k, *, member_dim, member_num):
         seen.append(member_num)
         return 1.0
 
-    monkeypatch.setattr(ph, "_read_metric", _spy_read_metric)
+    monkeypatch.setattr(ph, "_read_metric", _read_metric_spy)
     monkeypatch.setattr(ph.plt, "savefig", lambda *a, **k: None)
     plot_multivar_skill_scorecard(
         paths, str(tmp_path / "fig"), ["pr"], reference="A", member_num=2
@@ -150,13 +149,11 @@ def test_scorecard_entry_points_accept_member_num(
 
     seen.clear()
 
-    def _spy_read_var_skill(
-        d: Any, var: Any, metrics: Any, *, member_dim: Any, member_num: Any
-    ) -> dict[str, tuple[float, float]]:
+    def _read_var_skill_spy(d, var, metrics, *, member_dim, member_num):
         seen.append(member_num)
         return {"rmse": (1.0, 0.1)}
 
-    monkeypatch.setattr(pvs, "read_var_skill_metrics", _spy_read_var_skill)
+    monkeypatch.setattr(pvs, "read_var_skill_metrics", _read_var_skill_spy)
     monkeypatch.setattr(pvs, "render_var_skill_scorecard", lambda *a, **k: "fig.png")
     pvs.plot_var_skill_scorecard(
         paths, str(tmp_path / "fig"), ["pr"], metrics=["rmse"], member_num=-1
