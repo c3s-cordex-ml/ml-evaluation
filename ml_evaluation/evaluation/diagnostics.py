@@ -39,12 +39,12 @@ def bias_index(
     index_fn: Callable[..., xr.Dataset | xr.DataArray],
     season: str | None = None,
     relative: bool = False,
-    output_index=False,
+    output_index: bool = False,
     *,
     x0_index_kwargs: dict[str, Any] | None = None,
     x1_index_kwargs: dict[str, Any] | None = None,
     **index_kwargs: Any,
-) -> xr.Dataset | xr.DataArray:
+) -> Any:
     """
     Compute the bias between x0 and x1 for a supplied index function.
 
@@ -111,12 +111,12 @@ def ratio_index(
     x1: xr.Dataset,
     index_fn: Callable[..., xr.Dataset | xr.DataArray],
     season: str | None = None,
-    output_index=False,
+    output_index: bool = False,
     *,
     x0_index_kwargs: dict[str, Any] | None = None,
     x1_index_kwargs: dict[str, Any] | None = None,
     **index_kwargs: Any,
-) -> xr.Dataset | xr.DataArray:
+) -> Any:
     """
     Compute the ratio between x1 and x0 for a supplied index function.
 
@@ -464,7 +464,7 @@ def psd(
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
     if len(extra_dim) == 1:
-        member_dim = list(extra_dim)[0]
+        member_dim = str(list(extra_dim)[0])
 
     x0_filtered = filter_by_monthseason(x0, season)
     x1_filtered = filter_by_monthseason(x1, season)
@@ -1658,7 +1658,7 @@ def crps_xr(
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
     if len(extra_dim) == 1:
-        member_dim = list(extra_dim)[0]
+        member_dim = str(list(extra_dim)[0])
 
     x0_filtered = filter_by_monthseason(x0, season)
     x1_filtered = filter_by_monthseason(x1, season)
@@ -1666,16 +1666,19 @@ def crps_xr(
     x0_da = x0_filtered[var]
     x1_da = x1_filtered[var]
 
+    if member_dim is None:
+        raise ValueError("Error: can't compute CRPS if no member dimension")
+
     nmembers = x1_da[member_dim].size
     if nmembers < 2:
         fair_est = False
 
     # Accuracy
-    accuracy = np.abs(x1_da - x0_da).mean(member_dim)
+    accuracy = abs(x1_da - x0_da).mean(member_dim)
     # Spread
     pred_i = x1_da
     pred_j = x1_da.rename({member_dim: member_dim + "_2"})
-    spread = np.abs(pred_i - pred_j).mean([member_dim, member_dim + "_2"])
+    spread = abs(pred_i - pred_j).mean([member_dim, member_dim + "_2"])
     if fair_est:
         spread = spread * (nmembers / (nmembers - 1))
 
@@ -1811,7 +1814,7 @@ def mean_spread_skill_ratio(
     var: str,
     dim: str | tuple[str, ...] | None = None,
     season: str | None = None,
-) -> xr.Dataset | xr.DataArray:
+) -> xr.Dataset:
     """
     Compute the spread skill ratio for an ensemble prediction.
     For ensembles with at least 2 members.
@@ -1851,7 +1854,7 @@ def mean_spread_skill_ratio(
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
     if len(extra_dim) == 1:
-        member_dim = list(extra_dim)[0]
+        member_dim = str(list(extra_dim)[0])
 
     if member_dim is None:
         raise ValueError("Error: can't compute ensemble spread if no member dimension")
@@ -2933,7 +2936,10 @@ def calc_bivariate_pdf_metric_nparray(
             f"arr1_x {arr1_x.shape}, arr1_y {arr1_y.shape}"
         )
 
-    nbins_x, nbins_y = (nbins, nbins) if np.isscalar(nbins) else nbins
+    if isinstance(nbins, int):
+        nbins_x, nbins_y = nbins, nbins
+    else:
+        nbins_x, nbins_y = int(nbins[0]), int(nbins[1])
     edges_x = _bivariate_bin_edges(arr0_x, arr1_x, bins_x, nbins_x, bin_target_only)
     edges_y = _bivariate_bin_edges(arr0_y, arr1_y, bins_y, nbins_y, bin_target_only)
 
@@ -3170,7 +3176,9 @@ def calc_bivariate_pdf_metric_xr(
     output_shape = pred_ref.shape[len(dim_tuple) :]
     flat = [da.values.reshape(-1, *output_shape) for da in arrs]
 
-    dist_out = calc_bivariate_pdf_metric_nparray(*flat, axis=0, **metric_kwargs)
+    dist_out = calc_bivariate_pdf_metric_nparray(
+        flat[0], flat[1], flat[2], flat[3], axis=0, **metric_kwargs
+    )
 
     dist_out_xr = xr.Dataset({out_name: (output_dims, dist_out)})
 

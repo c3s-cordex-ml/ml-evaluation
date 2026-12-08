@@ -621,7 +621,11 @@ _INDEX_SPECS: dict[str, tuple[str, str, str | None, str]] = {
 
 _PREFIX_LABELS: dict[str, tuple[str, str, bool]] = {
     "relbias_": ("relative_bias", "Relative Bias of", True),
-    "reldelta_": ("relative_climate_change_signal", "Relative Climate Change Signal of", True),
+    "reldelta_": (
+        "relative_climate_change_signal",
+        "Relative Climate Change Signal of",
+        True,
+    ),
     "bias_": ("bias", "Bias of", False),
     "delta_": ("climate_change_signal", "Climate Change Signal of", False),
     "targ_": ("target", "Reference (Target)", False),
@@ -738,7 +742,11 @@ def get_metric_metadata(
             core = base[len(prefix) :]
             if core in _INDEX_SPECS:
                 idx_std, idx_long, idx_units, idx_cell = _INDEX_SPECS[core]
-                units = "1" if is_relative else (idx_units if idx_units is not None else var_units)
+                units = (
+                    "1"
+                    if is_relative
+                    else (idx_units if idx_units is not None else var_units)
+                )
                 std_name = f"{std_prefix}_{idx_std}"
                 long_name = f"{label_prefix} {idx_long}"
                 if var_label:
@@ -829,7 +837,9 @@ def _apply_consolidated_value_attrs(
     if not diag_names:
         return
 
-    metas = [get_metric_metadata(name, original_var=original_var) for name in diag_names]
+    metas = [
+        get_metric_metadata(name, original_var=original_var) for name in diag_names
+    ]
     attrs = dict(ds["value"].attrs)
 
     if len(metas) == 1:
