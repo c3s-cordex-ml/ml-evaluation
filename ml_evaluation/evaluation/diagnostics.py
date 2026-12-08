@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import warnings
 
+from collections.abc import Hashable
 from typing import Any, Callable, Literal, cast, overload
 
 import numpy as np
@@ -1651,7 +1652,7 @@ def _calc_pdf_metric_xr_dask(
     prediction_xr: xr.DataArray,
     var: str,
     dim_tuple: tuple[str, ...],
-    output_dims: list[str],
+    output_dims: list[Hashable],
     bins_arr: np.ndarray | None,
     nbins: int,
     bin_target_only: bool,
@@ -1714,6 +1715,7 @@ def _calc_pdf_metric_xr_dask(
             pfreq, _ = dsa.histogram(t_data, bins=bins_arr)
             qfreq, _ = dsa.histogram(p_data, bins=bins_arr)
             pfreq, qfreq = dask.compute(pfreq, qfreq)
+            assert bins_arr is not None  # always set above when typedistance != "wd"
             dist_out = _pdf_metric_from_counts(
                 pfreq, qfreq, bins_arr, typedistance, min_freq
             )
@@ -1721,7 +1723,7 @@ def _calc_pdf_metric_xr_dask(
 
     # --- Metric per point of output_dims, block-wise ---
     # dim_tuple dims in one chunk; output dims re-chunked to sensible sizes
-    chunk_spec: dict[str, Any] = {d: -1 for d in dim_tuple}
+    chunk_spec: dict[Hashable, Any] = {d: -1 for d in dim_tuple}
     chunk_spec.update({d: "auto" for d in output_dims})
     target_xr = target_xr.chunk(chunk_spec)
     prediction_xr = prediction_xr.chunk(chunk_spec)
@@ -1952,7 +1954,9 @@ def crps_xr(
     if len(extra_dim) == 1:
         member_dim = str(list(extra_dim)[0])
     if member_dim is None:
-        raise ValueError("Error: can't compute CRPS if can't determine member dimension")
+        raise ValueError(
+            "Error: can't compute CRPS if can't determine member dimension"
+        )
 
     x0_filtered = filter_by_monthseason(x0, season)
     x1_filtered = filter_by_monthseason(x1, season)

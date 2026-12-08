@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -226,7 +228,7 @@ def test_bivariate_pdf_metric_dask_matches_numpy(
         )
 
     x0, x1 = make(None), make(3)
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         var_x="u",
         var_y="v",
         dim=dim,
