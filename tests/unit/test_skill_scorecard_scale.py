@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import pathlib
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -94,7 +96,14 @@ def test_only_unit_carrying_metrics_get_sigma(cell: str) -> None:
         assert np.isnan(variability_scale(cell, key))
 
 
-def _wedge_values(tmp_path, monkeypatch, *, scale, sigma=2.0, errors=None):
+def _wedge_values(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    scale: str,
+    sigma: float = 2.0,
+    errors: dict[str, float] | None = None,
+) -> tuple[dict[str, Any], Callable[[float], Any]]:
     """Draw a two-row scorecard and return the model row's wedge colours."""
     errors = errors or {"REF": 0.01, "M": 0.1}
     for model in errors:

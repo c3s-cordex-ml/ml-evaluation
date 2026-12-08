@@ -72,6 +72,7 @@ Example
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 
 import numpy as np
 import xarray as xr
@@ -160,7 +161,12 @@ def _read_signal_floats(
     return out
 
 
-def _collect_signals(by_label, labels, ref_base, variables):
+def _collect_signals(
+    by_label: dict[str, str],
+    labels: Sequence[str],
+    ref_base: str,
+    variables: Sequence[str],
+) -> tuple[dict[tuple[str, str], dict[str, float]], dict[str, dict[str, float]]]:
     """Read every source's signal once: ``({(label, var): {key: v}}, {var: ...})``.
 
     Shared by both entry points -- the scorecard and the radar plot the same
@@ -440,7 +446,9 @@ def plot_multivar_signal_scorecard(
             for key, pos in signal_indices(var):
                 m = truth_norm.get((var, key), np.nan)
                 for (r_in, r_out), src in zip(bands, srcs):
-                    if src == reference:
+                    if src is None:
+                        val = np.nan
+                    elif src == reference:
                         val = truth.get(var, {}).get(key, np.nan)
                     else:
                         val = signal.get((src, var), {}).get(key, np.nan)

@@ -244,6 +244,7 @@ def standardize_precip_units(ds: xr.Dataset, var: str) -> xr.Dataset:
     raw_units = attrs.get("units")
     units = "" if raw_units is None else str(raw_units).strip().lower()
 
+    factor: float
     if units in PRECIP_FLUX_UNITS:
         factor = SECONDS_PER_DAY
     elif units in PRECIP_DAILY_UNITS:
