@@ -32,7 +32,13 @@ from ml_evaluation.evaluation.signal import (
     compute_signal,
     snap_grid,
 )
-from ml_evaluation.io import load_dataset, write_json, write_zarr, dask_default_params
+from ml_evaluation.io import (
+    dask_default_params,
+    load_dataset,
+    write_json,
+    write_netcdf,
+    write_zarr,
+)
 from ml_evaluation.transformations import (
     align_dims,
     convert_threshold_units,
@@ -2804,7 +2810,7 @@ def cdquantiles(
         x0_ds, var=var, q=0.9, padding=2, pool_dim=pool_dim
     )
     var90p_quantile_path = _get_output_path(output, "quantile_var90p.nc")
-    var_quantile.to_netcdf(var90p_quantile_path)
+    write_netcdf(var_quantile, var90p_quantile_path, var=var)
     click.echo(f"Saved Target 90th cal_day percentile to {var90p_quantile_path}")
 
     # Compute time Bias of freq timesteps lt 10th cal_day percentile: field
@@ -2814,7 +2820,7 @@ def cdquantiles(
         x0_ds, var=var, q=0.1, padding=2, pool_dim=pool_dim
     )
     var10p_quantile_path = _get_output_path(output, "quantile_var10p.nc")
-    var_quantile.to_netcdf(var10p_quantile_path)
+    write_netcdf(var_quantile, var10p_quantile_path, var=var)
     click.echo(f"Saved Target 10th cal_day percentile to {var10p_quantile_path}")
 
 

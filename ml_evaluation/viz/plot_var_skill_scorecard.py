@@ -201,7 +201,7 @@ def var_skill_columns(var: str, metrics=None) -> list[tuple[str, str]]:
         key_str = str(key)
         if key_str not in VALUE_SRC:
             raise KeyError(
-                f"unknown metric {key!r}; available: {', '.join(sorted(VALUE_SRC))}"
+                f"unknown metric {key_str!r}; available: {', '.join(sorted(VALUE_SRC))}"
             )
         label_str = str(label) if label else METRIC_LABELS.get(key_str, key_str)
         columns.append((key_str, label_str))
