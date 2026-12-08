@@ -9,6 +9,7 @@ import xarray as xr
 
 from typing import Any, Literal
 
+from ml_evaluation.metadata import apply_cf_metadata
 from ml_evaluation.transformations import align_calendar
 
 dask_default_params: dict[str, Any] = dict(
@@ -188,12 +189,14 @@ def write_netcdf(
     else:
         ds = dataset
 
+    ds = apply_cf_metadata(ds.load(), original_var=var)
+
     encoding = {}
     if "value" in ds:
         chunks = get_optimized_chunks(ds, "value")
         encoding["value"] = {"zlib": True, "complevel": 5, "chunksizes": chunks}
 
-    ds.load().to_netcdf(path, encoding=encoding)
+    ds.to_netcdf(path, encoding=encoding)
 
 
 def write_zarr(
@@ -237,6 +240,8 @@ def write_zarr(
     else:
         ds = dataset
 
+    ds = apply_cf_metadata(ds.load(), original_var=var)
+
     encoding = {}
     if "value" in ds:
         chunks = get_optimized_chunks(ds, "value")
@@ -245,7 +250,7 @@ def write_zarr(
             "compressors": [{"name": "zstd", "configuration": {"level": 5}}],
         }
 
-    ds.load().to_zarr(path, encoding=encoding, mode=mode)
+    ds.to_zarr(path, encoding=encoding, mode=mode)
 
 
 def write_json(
