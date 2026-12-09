@@ -1788,6 +1788,7 @@ def slow(
             x1_ds,
             var=var,
             season=season,
+            relative=True,
             index_fn=indices.ann_sum_wrt_array,
             cmean=True,
             output_index=False,
@@ -1802,6 +1803,7 @@ def slow(
             x1_ds,
             var=var,
             season=season,
+            relative=True,
             index_fn=indices.ann_sum_wrt_array,
             cmean=True,
             output_index=False,
@@ -1816,6 +1818,7 @@ def slow(
             x1_ds,
             var=var,
             season=season,
+            relative=True,
             index_fn=indices.ann_max_nday,
             ndays=5,
             stat="sum",
@@ -2177,6 +2180,10 @@ def multivar(
     if x1_var2 is not None:
         click.echo(f"Loading prediction for {var2}: {x1_var2}")
         x1_ds = _merge_var2(x1_ds, x1_var2, var, var2, align_leap_days, use_dask)
+
+    # Keep only the two variables of interest (coords are retained)
+    x0_ds = x0_ds[[var, var2]]
+    x1_ds = x1_ds[[var, var2]]
 
     # Check for different pr units in target vs prediction
     if var == "pr" or var2 == "pr":
