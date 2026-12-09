@@ -10,6 +10,7 @@ import pandas as pd
 import xarray as xr
 import pytest
 from ml_evaluation.evaluation.diagnostics import (
+    calc_pdf_metric_nparray,
     calc_pdf_metric_xr,
 )
 
@@ -243,3 +244,22 @@ def test_bivariate_pdf_metric_dask_matches_numpy(
         x0.chunk({"time": 50, "lat": 5}), x1.chunk({"time": 70, "lon": 4}), **kwargs
     )
     xr.testing.assert_allclose(result.compute(), expected)
+
+
+def test_calc_pdf_metric_nparray_wdh_all_nan_pixel() -> None:
+    """All-NaN pixels (e.g. ocean mask) give NaN for 'wdh' instead of crashing."""
+    rng = np.random.default_rng(0)
+    arr0 = rng.normal(size=(200, 3, 4))
+    arr1 = rng.normal(0.5, size=(200, 3, 4))
+    arr0[:, 0, 0] = np.nan  # masked in both
+    arr1[:, 0, 0] = np.nan
+    arr1[:, 1, 1] = np.nan  # masked in prediction only
+
+    res = calc_pdf_metric_nparray(arr0, arr1, typedistance="wdh", axis=0, nbins=20)
+
+    assert res.shape == (3, 4)
+    assert np.isnan(res[0, 0])
+    assert np.isnan(res[1, 1])
+    valid = np.ones((3, 4), dtype=bool)
+    valid[0, 0] = valid[1, 1] = False
+    assert np.all(np.isfinite(res[valid]))

@@ -385,6 +385,36 @@ def ann_max_nday(
     return output
 
 
+def _mask_empty_periods(
+    result: xr.Dataset | xr.DataArray, data: xr.DataArray, freq: str
+) -> xr.Dataset | xr.DataArray:
+    """
+    Set periods with no valid input data to NaN.
+
+    Comparisons such as ``NaN > threshold`` evaluate to False, so counts and
+    spell lengths computed from a boolean event condition come out as 0 for
+    masked pixels (e.g. sea in a land-only field). This restores NaN where
+    every value in the period is missing, matching ``ann_sum_wrt_array``
+    (``sum(min_count=1)``).
+
+    Parameters
+    ----------
+    result : xr.Dataset or xr.DataArray
+        Index resampled at ``freq``.
+    data : xr.DataArray
+        Daily input variable the index was computed from.
+    freq : str
+        Resampling frequency used to compute ``result``.
+
+    Returns
+    -------
+    xr.Dataset or xr.DataArray
+        ``result`` with NaN where ``data`` has no valid value in the period.
+    """
+    n_valid = data.resample(time=freq).count("time")
+    return result.where(n_valid > 0)
+
+
 # SPDX-FileCopyrightText: 2026 CORDEX
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 1.
@@ -485,6 +515,7 @@ def ann_freq_wrt_array(
     if season == "DJF":
         # Compute on consecutive months across year boundary ending at the end of Feb
         ann_freq = econdition.resample(time="1YE-FEB").sum("time")
+        ann_freq = _mask_empty_periods(ann_freq, da[var], "1YE-FEB")
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
@@ -499,6 +530,7 @@ def ann_freq_wrt_array(
                 ann_freq = ann_freq.where(counts >= 59, drop=True)
     else:
         ann_freq = econdition.resample(time="1YE").sum("time")
+        ann_freq = _mask_empty_periods(ann_freq, da[var], "1YE")
 
     if isinstance(ann_freq, xr.Dataset):
         ann_freq_ds = ann_freq
@@ -612,6 +644,7 @@ def ann_maxspell_wrt_array(
     if season == "DJF":
         # Compute on consecutive months across year boundary ending at the end of Feb
         ann_spell = ann_max_spell(econdition, freq="1YE-FEB")
+        ann_spell = _mask_empty_periods(ann_spell, da[var], "1YE-FEB")
         years = np.unique(da["time.year"])
         counts = da.resample(time="1YE-FEB").count()
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
@@ -628,6 +661,7 @@ def ann_maxspell_wrt_array(
                 ann_spell = ann_spell.where(counts >= 59, drop=True)
     else:
         ann_spell = ann_max_spell(econdition, freq="1YE")
+        ann_spell = _mask_empty_periods(ann_spell, da[var], "1YE")
 
     if isinstance(ann_spell, xr.Dataset):
         ann_spell_ds = ann_spell
@@ -746,6 +780,7 @@ def ann_spellfreq_wrt_array(
     if season == "DJF":
         # Compute on consecutive months across year boundary ending at the end of Feb
         ann_sfreq = ann_spell_days(econdition, min_length, freq="1YE-FEB")
+        ann_sfreq = _mask_empty_periods(ann_sfreq, da[var], "1YE-FEB")
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
@@ -760,6 +795,7 @@ def ann_spellfreq_wrt_array(
                 ann_sfreq = ann_sfreq.where(counts >= 59, drop=True)
     else:
         ann_sfreq = ann_spell_days(econdition, min_length, freq="1YE")
+        ann_sfreq = _mask_empty_periods(ann_sfreq, da[var], "1YE")
 
     if isinstance(ann_sfreq, xr.Dataset):
         ann_sfreq_ds = ann_sfreq

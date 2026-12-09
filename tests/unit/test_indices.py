@@ -171,6 +171,27 @@ def test_ann_spellfreq_wrt_array() -> None:
         ann_spellfreq_wrt_array(ds, "tas", threshold=0.5, min_length=0)
 
 
+def test_event_indices_preserve_masked_pixels() -> None:
+    """Fully missing pixels stay NaN (like ann_sum_wrt_array), not 0."""
+    times = pd.date_range("2025-01-01", "2026-12-31", freq="D")
+    data = np.full((times.size, 1, 2), 1.0)
+    data[:, 0, 1] = np.nan  # masked pixel, e.g. sea in a land-only field
+    ds = xr.Dataset(
+        {"tas": (["time", "lat", "lon"], data)},
+        coords={"time": times, "lat": [45.0], "lon": [10.0, 11.0]},
+    )
+
+    results = [
+        ann_freq_wrt_array(ds, "tas", threshold=0.5),
+        ann_maxspell_wrt_array(ds, "tas", threshold=0.5),
+        ann_spellfreq_wrt_array(ds, "tas", threshold=0.5, min_length=3),
+    ]
+    for res in results:
+        assert res["tas"].sel(lon=11.0).isnull().all()
+        assert res["tas"].sel(lon=10.0).notnull().all()
+        assert (res["tas"].sel(lon=10.0) > 0).all()
+
+
 def test_calday_quantile_members() -> None:
     """Window dim must not clash with a 'member' dim; pool_dim pools members."""
     times = pd.date_range("2000-01-01", "2001-12-31", freq="D")

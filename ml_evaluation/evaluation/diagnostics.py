@@ -1230,12 +1230,12 @@ def calc_pdf_metric_nparray(
         if nbins < 1:
             raise ValueError(f"Error: nbins not a positive integer: {nbins}")
         nbins = int(nbins)
-        arr_min = np.array([arr0.min(), arr1.min()]).min()
-        arr_max = np.array([arr0.max(), arr1.max()]).max()
+        arr_min = np.array([np.nanmin(arr0), np.nanmin(arr1)]).min()
+        arr_max = np.array([np.nanmax(arr0), np.nanmax(arr1)]).max()
         if bin_target_only:
             # Fit bins to target truth only so same for all prediction model comparisons
-            arr_min = arr0.min()
-            arr_max = arr0.max()
+            arr_min = np.nanmin(arr0)
+            arr_max = np.nanmax(arr0)
             bins_arr = np.linspace(arr_min, arr_max, nbins + 1)
         else:
             # Fit bins to target truth and prediction so entire distributions are captured
@@ -1399,11 +1399,18 @@ def calc_pdf_metric_nparray(
 
             # scipy's wasserstein_distance accepts weighted samples:
             # pass bin centers as "samples" and normalized counts as weights
-            dist_out = np.zeros(np.prod(arr0.shape[1:]))
+            dist_out = np.full(np.prod(arr0.shape[1:]), np.nan)
             phist_flat = phist.reshape([phist.shape[0], np.prod(phist.shape[1:])])
             qhist_flat = qhist.reshape([qhist.shape[0], np.prod(qhist.shape[1:])])
 
-            for ii in range(np.prod(arr0.shape[1:])):
+            # Points with no valid data in either array (e.g. all-NaN masked
+            # ocean pixels, or all values outside bins_arr) have NaN weights,
+            # which scipy rejects: leave those as NaN, like the other metrics.
+            valid_pts = np.isfinite(phist_flat).all(axis=0) & np.isfinite(
+                qhist_flat
+            ).all(axis=0)
+
+            for ii in np.flatnonzero(valid_pts):
                 dist_out[ii] = scipy_wasserstein_distance(
                     bin_centres,
                     bin_centres,
@@ -1685,10 +1692,13 @@ def _calc_pdf_metric_xr_dask(
         if nbins < 1:
             raise ValueError(f"Error: nbins not a positive integer: {nbins}")
         if bin_target_only:
-            arr_min, arr_max = dask.compute(t_data.min(), t_data.max())
+            arr_min, arr_max = dask.compute(np.nanmin(t_data), np.nanmax(t_data))
         else:
             t_min, t_max, p_min, p_max = dask.compute(
-                t_data.min(), t_data.max(), p_data.min(), p_data.max()
+                np.nanmin(t_data),
+                np.nanmax(t_data),
+                np.nanmin(p_data),
+                np.nanmax(p_data),
             )
             arr_min, arr_max = min(t_min, p_min), max(t_max, p_max)
         bins_arr = np.linspace(arr_min, arr_max, int(nbins) + 1)
@@ -1857,11 +1867,14 @@ def calc_histdata_xr(
         if bins_arr is None:
             if bin_target_only:
                 # Fit bins to target truth only so same for all prediction model comparisons
-                arr_min, arr_max = dask.compute(t_data.min(), t_data.max())
+                arr_min, arr_max = dask.compute(np.nanmin(t_data), np.nanmax(t_data))
             else:
                 # Fit bins to target truth and prediction so entire distributions are captured
                 t_min, t_max, p_min, p_max = dask.compute(
-                    t_data.min(), t_data.max(), p_data.min(), p_data.max()
+                    np.nanmin(t_data),
+                    np.nanmax(t_data),
+                    np.nanmin(p_data),
+                    np.nanmax(p_data),
                 )
                 arr_min, arr_max = min(t_min, p_min), max(t_max, p_max)
             bins_arr = np.linspace(arr_min, arr_max, int(nbins) + 1)
@@ -1883,12 +1896,12 @@ def calc_histdata_xr(
             nbins = int(nbins)
             if bin_target_only:
                 # Fit bins to target truth only so same for all prediction model comparisons
-                arr_min = arr0.min()
-                arr_max = arr0.max()
+                arr_min = np.nanmin(arr0)
+                arr_max = np.nanmax(arr0)
             else:
                 # Fit bins to target truth and prediction so entire distributions are captured
-                arr_min = np.array([arr0.min(), arr1.min()]).min()
-                arr_max = np.array([arr0.max(), arr1.max()]).max()
+                arr_min = np.array([np.nanmin(arr0), np.nanmin(arr1)]).min()
+                arr_max = np.array([np.nanmax(arr0), np.nanmax(arr1)]).max()
             bins_arr = np.linspace(arr_min, arr_max, nbins + 1)
 
         phist, pedge = np.histogram(arr0, bins=bins_arr, density=True)
@@ -2388,8 +2401,9 @@ def compute_sal_xr(
     target_xr = target_xr.transpose(*ordered_dims)
     prediction_xr = prediction_xr.transpose(*ordered_dims)
 
-    # Check for negative values
-    if bool(target_xr.min() < 0) or bool(prediction_xr.min() < 0):
+    # Check for negative values, ignoring missing data (NaN). An all-NaN
+    # field gives a NaN minimum, and NaN < 0 is False, so it is not flagged.
+    if bool(target_xr.min(skipna=True) < 0) or bool(prediction_xr.min(skipna=True) < 0):
         print("WARNING: input fields contain negative values. SAL score function ")
         print("assumes non-negative values, so may behave unexpectedly.")
 
@@ -2474,6 +2488,14 @@ def _nanmin_or_nan(values):
     if finite.size == 0:
         return np.nan
     return finite.min()
+
+
+def _nanmax_or_nan(values):
+    """``np.nanmax`` that returns NaN, without warning, if no finite values."""
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return np.nan
+    return finite.max()
 
 
 # SPDX-FileCopyrightText: 2026 Klima consulting
@@ -2661,8 +2683,8 @@ def compute_sal(
     )
 
     # If all data below event thresholds, then no objects can be found
-    targ_max = target.max()
-    pred_max = prediction.max()
+    targ_max = _nanmax_or_nan(target)
+    pred_max = _nanmax_or_nan(prediction)
     if targ_max <= eThresh or pred_max <= eThreshPr:
         print("No Objects Found: Event thresholds too large")
         return no_object_xr, None, None
@@ -2710,8 +2732,8 @@ def compute_sal(
     # ----------------------------
     # - Amplitude
     #   Measure of total over whole domain
-    sal_amplitude = 2.0 * (prediction.mean() - target.mean())
-    sal_amplitude = sal_amplitude / (prediction.mean() + target.mean())
+    sal_amplitude = 2.0 * (np.nanmean(prediction) - np.nanmean(target))
+    sal_amplitude = sal_amplitude / (np.nanmean(prediction) + np.nanmean(target))
 
     # ----------------------------
     # - Location
