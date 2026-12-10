@@ -67,6 +67,33 @@ def filter_by_monthseason(x: xr.Dataset, season: str | None) -> xr.Dataset:
     return x
 
 
+def period_day_counts(
+    x: xr.Dataset | xr.DataArray, freq: str = "1YE-FEB"
+) -> xr.DataArray:
+    """
+    Count the time steps in each resampling period.
+
+    Counts the ``time`` coordinate rather than the data values, so the result
+    is a small in-memory 1-D array along ``time``, even for dask-backed data.
+    It can then be used as a mask with ``where(..., drop=True)``, which does
+    not accept dask-backed masks. Missing values in the data do not lower the
+    counts.
+
+    Parameters
+    ----------
+    x : xr.Dataset | xr.DataArray
+        Data with a ``time`` coordinate (e.g. already filtered to a season).
+    freq : str, optional
+        Resampling frequency, by default ``"1YE-FEB"`` (DJF seasons).
+
+    Returns
+    -------
+    xr.DataArray
+        Number of time steps per period, along ``time``.
+    """
+    return x["time"].resample(time=freq).count()
+
+
 # SPDX-FileCopyrightText: 2026 CORDEX
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 1.

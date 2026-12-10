@@ -17,6 +17,7 @@ from ml_evaluation.transformations import spatial_dims
 
 from ml_evaluation.evaluation.utils import (
     filter_by_monthseason,
+    period_day_counts,
     ann_max_spell,
     ann_spell_days,
 )
@@ -260,14 +261,14 @@ def ann_extrema(
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
-        counts = da.resample(time="1YE-FEB").count()
+        counts = period_day_counts(da, "1YE-FEB")
         if drop_nonfull:
             # Only include full DJF seasons (90/91 days)
             annual_extrema = annual_extrema.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
-            if len(counts[var]) > len(years):
+            if counts.sizes["time"] > len(years):
                 annual_extrema = annual_extrema.where(counts >= 59, drop=True)
     else:
         if maxmin == "max":
@@ -365,14 +366,14 @@ def ann_max_nday(
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
-        counts = da.resample(time="1YE-FEB").count()
+        counts = period_day_counts(da, "1YE-FEB")
         if drop_nonfull:
             # Only include full DJF seasons (90 days)
             annual_max = annual_max.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
-            if len(counts[var]) > len(years):
+            if counts.sizes["time"] > len(years):
                 annual_max = annual_max.where(counts >= 59, drop=True)
     else:
         annual_max = running.resample(time="1YE").max()
@@ -519,14 +520,14 @@ def ann_freq_wrt_array(
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
-        counts = da.resample(time="1YE-FEB").count()
+        counts = period_day_counts(da, "1YE-FEB")
         if drop_nonfull:
             # Only include full DJF seasons (90/91 days)
             ann_freq = ann_freq.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
-            if len(counts[var]) > len(years):
+            if counts.sizes["time"] > len(years):
                 ann_freq = ann_freq.where(counts >= 59, drop=True)
     else:
         ann_freq = econdition.resample(time="1YE").sum("time")
@@ -646,7 +647,7 @@ def ann_maxspell_wrt_array(
         ann_spell = ann_max_spell(econdition, freq="1YE-FEB")
         ann_spell = _mask_empty_periods(ann_spell, da[var], "1YE-FEB")
         years = np.unique(da["time.year"])
-        counts = da.resample(time="1YE-FEB").count()
+        counts = period_day_counts(da, "1YE-FEB")
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 max values for seasons [JF, DJF, ..., DJF, D] so either
         # - drop all non-full seasons i.e. JF and D
@@ -657,7 +658,7 @@ def ann_maxspell_wrt_array(
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
-            if len(counts[var]) > len(years):
+            if counts.sizes["time"] > len(years):
                 ann_spell = ann_spell.where(counts >= 59, drop=True)
     else:
         ann_spell = ann_max_spell(econdition, freq="1YE")
@@ -784,14 +785,14 @@ def ann_spellfreq_wrt_array(
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
-        counts = da.resample(time="1YE-FEB").count()
+        counts = period_day_counts(da, "1YE-FEB")
         if drop_nonfull:
             # Only include full DJF seasons (90/91 days)
             ann_sfreq = ann_sfreq.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
-            if len(counts[var]) > len(years):
+            if counts.sizes["time"] > len(years):
                 ann_sfreq = ann_sfreq.where(counts >= 59, drop=True)
     else:
         ann_sfreq = ann_spell_days(econdition, min_length, freq="1YE")
@@ -857,14 +858,14 @@ def ann_sdii(
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
-        counts = da.resample(time="1YE-FEB").count()
+        counts = period_day_counts(da, "1YE-FEB")
         if drop_nonfull:
             # Only include full DJF seasons (90/91 days)
             output = output.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
-            if len(counts[var]) > len(years):
+            if counts.sizes["time"] > len(years):
                 output = output.where(counts >= 59, drop=True)
     else:
         output = wet.resample(time="1YE").mean(dim="time")
@@ -967,7 +968,7 @@ def ann_sum_wrt_array(
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
-        counts = da.resample(time="1YE-FEB").count()
+        counts = period_day_counts(da, "1YE-FEB")
         if drop_nonfull:
             # Only include full DJF seasons (90/91 days)
             output = output.where(counts >= 90, drop=True)
@@ -1025,14 +1026,14 @@ def interannual_var(
         # If data covers n years going from Jan Year1 to Dec YearN, there will be
         # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
         years = np.unique(da["time.year"])
-        counts = da.resample(time="1YE-FEB").count()
+        counts = period_day_counts(da, "1YE-FEB")
         if drop_nonfull:
             # Only include full DJF seasons (90/91 days)
             output = output.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
-            if len(counts[var]) > len(years):
+            if counts.sizes["time"] > len(years):
                 output = output.where(counts >= 59, drop=True)
         output_std: xr.Dataset = output.std("time")
     else:
