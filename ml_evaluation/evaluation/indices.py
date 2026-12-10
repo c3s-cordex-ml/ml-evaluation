@@ -262,8 +262,8 @@ def ann_extrema(
         years = np.unique(da["time.year"])
         counts = da.resample(time="1YE-FEB").count()
         if drop_nonfull:
-            # Only include full DJF seasons (90 days)
-            annual_extrema = annual_extrema.where(counts == 90, drop=True)
+            # Only include full DJF seasons (90/91 days)
+            annual_extrema = annual_extrema.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
@@ -368,7 +368,7 @@ def ann_max_nday(
         counts = da.resample(time="1YE-FEB").count()
         if drop_nonfull:
             # Only include full DJF seasons (90 days)
-            annual_max = annual_max.where(counts == 90, drop=True)
+            annual_max = annual_max.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
@@ -521,8 +521,8 @@ def ann_freq_wrt_array(
         years = np.unique(da["time.year"])
         counts = da.resample(time="1YE-FEB").count()
         if drop_nonfull:
-            # Only include full DJF seasons (90 days)
-            ann_freq = ann_freq.where(counts == 90, drop=True)
+            # Only include full DJF seasons (90/91 days)
+            ann_freq = ann_freq.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
@@ -651,8 +651,8 @@ def ann_maxspell_wrt_array(
         # n+1 max values for seasons [JF, DJF, ..., DJF, D] so either
         # - drop all non-full seasons i.e. JF and D
         if drop_nonfull:
-            # Only include full DJF seasons (90 days)
-            ann_spell = ann_spell.where(counts == 90, drop=True)
+            # Only include full DJF seasons (90/91 days)
+            ann_spell = ann_spell.where(counts >= 90, drop=True)
         # - drop shortest season (D)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
@@ -786,8 +786,8 @@ def ann_spellfreq_wrt_array(
         years = np.unique(da["time.year"])
         counts = da.resample(time="1YE-FEB").count()
         if drop_nonfull:
-            # Only include full DJF seasons (90 days)
-            ann_sfreq = ann_sfreq.where(counts == 90, drop=True)
+            # Only include full DJF seasons (90/91 days)
+            ann_sfreq = ann_sfreq.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
@@ -859,8 +859,8 @@ def ann_sdii(
         years = np.unique(da["time.year"])
         counts = da.resample(time="1YE-FEB").count()
         if drop_nonfull:
-            # Only include full DJF seasons (90 days)
-            output = output.where(counts == 90, drop=True)
+            # Only include full DJF seasons (90/91 days)
+            output = output.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
@@ -969,8 +969,8 @@ def ann_sum_wrt_array(
         years = np.unique(da["time.year"])
         counts = da.resample(time="1YE-FEB").count()
         if drop_nonfull:
-            # Only include full DJF seasons (90 days)
-            output = output.where(counts == 90, drop=True)
+            # Only include full DJF seasons (90/91 days)
+            output = output.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
@@ -1027,8 +1027,8 @@ def interannual_var(
         years = np.unique(da["time.year"])
         counts = da.resample(time="1YE-FEB").count()
         if drop_nonfull:
-            # Only include full DJF seasons (90 days)
-            output = output.where(counts == 90, drop=True)
+            # Only include full DJF seasons (90/91 days)
+            output = output.where(counts >= 90, drop=True)
         else:
             # Include full DJF seasons (90 days) and JF season (59 days)
             # but not D season (31 days)
