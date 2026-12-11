@@ -1049,8 +1049,9 @@ def lag1_corr(x: xr.Dataset, var: str, season: str | None = None) -> xr.Dataset:
     """
     Compute the lag-1 autocorrelation of the target variable along time.
 
-    Filters dataset and handles seasonal/monthly first-day masking to avoid
-    pairing values with more than a day lag.
+    Filters dataset, then only pairs values exactly one day apart, so that
+    jumps between seasons/months after filtering and missing time steps never
+    contribute a pair with more than a day lag. Expects daily data.
 
     Parameters
     ----------
@@ -1070,17 +1071,17 @@ def lag1_corr(x: xr.Dataset, var: str, season: str | None = None) -> xr.Dataset:
     da = x_filtered[var]
     shifted = da.shift(time=1)
 
-    # For annual data, .shift automatically masks the first day in data (=nan)
-    # For seasonal or monthly data, also mask the first day of each season/month
-    # to avoid pairing values with more than a day lag
-    if season is not None:
-        month1 = da.time.dt.month[0]
-        if season == "DJF":
-            month1 = 12
-        da = da.sel(time=~((da.time.dt.month == month1) & (da.time.dt.day == 1)))
-        shifted = shifted.sel(
-            time=~((shifted.time.dt.month == month1) & (shifted.time.dt.day == 1))
-        )
+    # Keep only pairs whose time steps are exactly one day apart. This masks
+    # the boundaries between seasons/months left by filtering (whatever month
+    # the data starts in) and any gaps in the time axis. Works for both
+    # numpy datetimes and cftime calendars. NaN values are handled by xr.corr,
+    # which only uses time steps where both arrays are valid.
+    tindex = da.indexes["time"]
+    contiguous = np.zeros(da.sizes["time"], dtype=bool)
+    contiguous[1:] = (tindex[1:] - tindex[:-1]) == timedelta(days=1)
+    shifted = shifted.where(
+        xr.DataArray(contiguous, dims="time", coords={"time": da["time"]})
+    )
 
     lag1_corr_da = xr.corr(da, shifted, dim="time")
     return xr.Dataset({var: lag1_corr_da})

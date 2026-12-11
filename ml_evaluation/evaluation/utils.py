@@ -21,20 +21,27 @@ def filter_by_monthseason(x: xr.Dataset, season: str | None) -> xr.Dataset:
     Filter the dataset by season or month label.
 
     Retrieves data corresponding to standard season names ('DJF', 'MAM',
-    'JJA', 'SON') or standard month names ('JAN', 'FEB', ..., 'DEC'). If the
-    given season is None or invalid, returns the original dataset.
+    'JJA', 'SON') or standard month names ('JAN', 'FEB', ..., 'DEC'). Labels
+    are case-insensitive ('djf' is the same as 'DJF'). If the given season is
+    None, 'ANN' or 'ANNUAL', returns the original dataset.
 
     Parameters
     ----------
     x : xr.Dataset
         Dataset to filter.
     season : str | None
-        Season or Month standard name ('DJF', 'JUN',...) or None to skip filtering.
+        Season or Month standard name ('DJF', 'JUN',...), or None / 'ANN' /
+        'ANNUAL' to skip filtering.
 
     Returns
     -------
     xr.Dataset
         Filtered dataset.
+
+    Raises
+    ------
+    ValueError
+        If ``season`` is not a recognised season, month or annual label.
     """
     MON_LIST = [
         "JAN",
@@ -51,20 +58,26 @@ def filter_by_monthseason(x: xr.Dataset, season: str | None) -> xr.Dataset:
         "DEC",
     ]
     SEAS_LIST = ["DJF", "MAM", "JJA", "SON"]
+    ANNUAL_LIST = ["ANN", "ANNUAL"]
 
-    if season not in MON_LIST and season not in SEAS_LIST:
-        season = None
     if season is None:
         return x
 
-    if season in SEAS_LIST:
-        return x.where(x["time.season"] == season, drop=True)
+    label = season.strip().upper()
+    if label in ANNUAL_LIST:
+        return x
 
-    if season in MON_LIST:
-        month_num = MON_LIST.index(season) + 1
+    if label in SEAS_LIST:
+        return x.where(x["time.season"] == label, drop=True)
+
+    if label in MON_LIST:
+        month_num = MON_LIST.index(label) + 1
         return x.where(x["time.month"] == month_num, drop=True)
 
-    return x
+    raise ValueError(
+        f"Unrecognised season '{season}': expected one of {SEAS_LIST}, "
+        f"{MON_LIST}, {ANNUAL_LIST} (case-insensitive) or None"
+    )
 
 
 def period_day_counts(
