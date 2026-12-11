@@ -11,7 +11,7 @@ from __future__ import annotations
 import warnings
 
 from collections.abc import Hashable
-from typing import Any, Callable, Literal, cast, overload
+from typing import Any, Callable, Literal, NamedTuple, cast, overload
 
 import numpy as np
 import scipy as sp
@@ -28,6 +28,11 @@ from ml_evaluation.evaluation.utils import (
     xr_spearman_corr,
 )
 from ml_evaluation.transformations import spatial_dims
+
+# Reference index values with a magnitude below this are treated as zero when
+# dividing by them (relative bias, ratio): the result is NaN, not inf. Kept tiny
+# because indices are in physical units (e.g. pr in kg m-2 s-1, ~1e-5 per mm/day).
+_DIV_EPS = 1e-12
 
 
 # SPDX-FileCopyrightText: 2026 CORDEX
@@ -120,7 +125,8 @@ def bias_index(
     season : str | None, optional
         Season to filter before computing the index.
     relative : bool, default False
-        If True, return the relative bias.
+        If True, return the relative bias. It is NaN wherever
+        ``|x0 index| < 1e-12``, since it is undefined there.
     output_index : bool, default False
         If True, output indices too: bias, x0_index, x1_index
     x0_index_kwargs : Any
@@ -161,7 +167,8 @@ def bias_index(
     bias = x1_index - x0_index
 
     if relative:
-        bias = bias / x0_index
+        # Mask where the reference index is ~0 (e.g. a dry pixel): undefined
+        bias = (bias / x0_index).where(np.abs(x0_index) >= _DIV_EPS)
 
     if output_index:
         return bias, x0_index, x1_index
@@ -273,7 +280,7 @@ def ratio_index(
 
         - ``output_index=False`` (default): the ratio x1 / x0 of the selected
           index, as an xr.Dataset or xr.DataArray (the same type ``index_fn``
-          returns).
+          returns). NaN wherever ``|x0 index| < 1e-12`` (undefined).
         - ``output_index=True``: a 3-tuple ``(ratio, x0_index, x1_index)``,
           where ``ratio`` is as above and ``x0_index`` / ``x1_index`` are the
           index values computed for x0 and x1, each an xr.Dataset or
@@ -290,7 +297,8 @@ def ratio_index(
     x0_index = index_fn(x0, **x0_kwargs)
     x1_index = index_fn(x1, **x1_kwargs)
 
-    ratio = x1_index / x0_index
+    # Mask where the reference index is ~0 (e.g. a dry pixel): undefined
+    ratio = (x1_index / x0_index).where(np.abs(x0_index) >= _DIV_EPS)
 
     if output_index:
         return ratio, x0_index, x1_index
@@ -550,33 +558,57 @@ def bias_multivariable_correlation(
     return output_ds
 
 
+_PSD_FILL_OPTIONS = ("mean", "zero", "raise")
+
+
 def _psd_fields(
-    arr: np.ndarray, r: np.ndarray, nr: np.ndarray, nbins: int
+    arr: np.ndarray, r: np.ndarray, nr: np.ndarray, nbins: int, fill: str = "mean"
 ) -> np.ndarray:
-    """Radially averaged PSD of every 2D field in ``arr`` (shape ``(..., ny, nx)``)."""
+    """
+    Radially averaged PSD of every 2D field in ``arr`` (shape ``(..., ny, nx)``).
+
+    NaN are filled before the FFT with the field's own mean (``fill="mean"``),
+    which only alters the k=0 bin, or with 0.0 (``fill="zero"``), which is only
+    sensible where 0 is the natural background (e.g. precipitation): for a
+    variable like temperature in K it creates ~290 K cliffs at the mask edge
+    that swamp the high-wavenumber power.
+    """
     ny, nx = arr.shape[-2:]
     flat = arr.reshape(-1, ny, nx)
     out = np.empty((flat.shape[0], nbins), dtype=np.float64)
     for i, field in enumerate(flat):
-        field = np.nan_to_num(field, nan=0.0)  # 0 only sensible for precip
+        nan = np.isnan(field)
+        if nan.any():
+            if fill == "raise":
+                raise ValueError("NaN in field passed to psd with fill='raise'")
+            fill_value = np.nanmean(field) if fill == "mean" else 0.0
+            field = np.where(nan, fill_value, field)
         spec = fft.fftshift(fft.fft2(field))
         power = np.abs(spec) ** 2 / (ny * nx)  # standardise by grid size
         out[i] = (np.bincount(r, power.ravel(), minlength=len(nr)) / nr)[:nbins]
     return out.reshape(*arr.shape[:-2], nbins)
 
 
-def _psd_time_mean(da: xr.DataArray, norm_psd: bool, cutoff: bool) -> Any:
-    """
-    Time-mean radially averaged PSD of ``da``, lazily if ``da`` is Dask-backed.
+_PSD_METHODS = ("cordex", "wavenumber")
+_EARTH_RADIUS_KM = 6371.0
+# Horizontal dim pairs whose 1-D coords are (rotated) latitude/longitude in degrees
+_PSD_LATLON_DIMS = (("lat", "lon"), ("latitude", "longitude"), ("rlat", "rlon"))
+_M_UNITS = {"m", "metre", "meter", "metres", "meters"}
+_KM_UNITS = {"km", "kilometre", "kilometer", "kilometres", "kilometers"}
 
-    Assumes the last two dims are spatial and the third from last is time.
-    Returns the underlying (NumPy or Dask) array with dims
-    ``da.dims[:-3] + ("wavenumber",)``.
-    """
-    ydim, xdim = da.dims[-2:]
-    tdim = da.dims[-3]
-    ny, nx = da.sizes[ydim], da.sizes[xdim]
 
+class _PsdBins(NamedTuple):
+    """Radial binning of a (fftshift-ed) 2D spectrum."""
+
+    r: np.ndarray  # bin index of every pixel, flattened
+    nr: np.ndarray  # pixels per bin (>= 1)
+    nbins: int  # bins kept
+    wavenumber: np.ndarray | None  # bin wavenumbers (None for "cordex")
+    units: str | None  # unit of length the wavenumbers are per
+
+
+def _cordex_bins(ny: int, nx: int, cutoff: bool) -> _PsdBins:
+    """Original CORDEX binning: integer pixel distance from the array centre."""
     # Same radial binning as utils.radial_average, computed once
     y, x = np.indices((ny, nx))
     center = np.array([(x.max() - x.min()) / 2.0, (y.max() - y.min()) / 2.0])
@@ -588,15 +620,187 @@ def _psd_time_mean(da: xr.DataArray, norm_psd: bool, cutoff: bool) -> Any:
         max_ll = max(ny, nx)
         nmax = max_ll // 2 + 1 if max_ll % 2 == 1 else max_ll // 2
         nbins = min(nbins, nmax)
+    return _PsdBins(r, nr, nbins, None, None)
+
+
+def _wavenumber_bins(
+    ny: int, nx: int, dy: float, dx: float, cutoff: bool, units: str
+) -> _PsdBins:
+    """
+    Binning by true wavenumber ``|k| = hypot(ky, kx)``, from ``fftfreq``.
+
+    The bin width is the fundamental of the shorter side of the domain,
+    ``dk = 1 / min(ny * dy, nx * dx)``, so every bin has samples along both
+    axes. With ``cutoff`` the bins stop at the lower of the two Nyquist
+    wavenumbers, ``min(1 / (2 dy), 1 / (2 dx))``: for equal spacing that is
+    ``min(ny, nx) // 2 + 1`` bins.
+    """
+    ky = fft.fftfreq(ny, d=dy)
+    kx = fft.fftfreq(nx, d=dx)
+    dk = max(1.0 / (ny * dy), 1.0 / (nx * dx))
+    k = np.hypot(ky[:, None], kx[None, :])
+    # fftshift so the bin indices line up with the fftshift-ed spectrum
+    r = fft.fftshift(np.rint(k / dk).astype(np.int64)).ravel()
+    nr = np.maximum(np.bincount(r), 1)
+    nbins = len(nr)
+    if cutoff:
+        k_nyquist = min(1.0 / (2.0 * dy), 1.0 / (2.0 * dx))
+        nbins = min(nbins, int(np.floor(k_nyquist / dk + 1e-9)) + 1)
+    return _PsdBins(r, nr, nbins, np.arange(nbins) * dk, units)
+
+
+def _regular_spacing(coord: np.ndarray, name: str) -> float:
+    """Median absolute step of a 1-D coord; warns if it is not regular."""
+    steps = np.abs(np.diff(coord))
+    step = float(np.median(steps))
+    if not step > 0:
+        raise ValueError(f"Coordinate {name!r} has zero spacing")
+    if np.max(np.abs(steps - step)) > 0.01 * step:
+        warnings.warn(
+            f"Coordinate {name!r} is not regularly spaced; psd uses its median "
+            f"step ({step:g}).",
+            stacklevel=4,
+        )
+    return step
+
+
+def _haversine_km(
+    lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray
+) -> np.ndarray:
+    """Great-circle distance in km between points given in radians."""
+    a = (
+        np.sin((lat2 - lat1) / 2) ** 2
+        + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2
+    )
+    return 2 * _EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+
+
+def _grid_spacing(da: xr.DataArray, ydim: str, xdim: str) -> tuple[float, float, str]:
+    """
+    Physical grid spacing ``(dy, dx, units)`` of ``da``'s horizontal grid.
+
+    In order of preference:
+
+    1. 1-D (rotated) lat/lon coords in degrees: ``dy = R dlat`` and
+       ``dx = R dlon cos(lat)``. The true x spacing shrinks with latitude, but
+       a 2D FFT needs a single one, so the domain mean of ``cos(lat)`` is used
+       and a warning is raised if ``cos(lat)`` varies by more than 10 % over
+       the domain (e.g. a regular lat/lon grid spanning 35-70N). Rotated-pole
+       grids centred on the rotated equator are barely affected.
+    2. 1-D projected y/x coords with ``units`` of m or km.
+    3. 2-D auxiliary lat/lon coords over (y, x): mean great-circle distance
+       between neighbouring grid points along each axis.
+    4. Otherwise square cells of one grid cell (with a warning).
+    """
+    if (ydim, xdim) in _PSD_LATLON_DIMS and ydim in da.coords and xdim in da.coords:
+        lat = np.asarray(da[ydim], dtype=float)
+        lon = np.rad2deg(np.unwrap(np.deg2rad(np.asarray(da[xdim], dtype=float))))
+        coslat = np.cos(np.deg2rad(lat))
+        dy = _EARTH_RADIUS_KM * np.deg2rad(_regular_spacing(lat, ydim))
+        dx = _EARTH_RADIUS_KM * np.deg2rad(_regular_spacing(lon, xdim))
+        dx *= float(coslat.mean())
+        if coslat.min() < 0.9 * coslat.max():
+            warnings.warn(
+                f"The {xdim!r} spacing in km varies by "
+                f"{100 * (1 - coslat.min() / coslat.max()):.0f}% with latitude "
+                f"over the domain ({lat.min():g} to {lat.max():g}); psd uses "
+                "its domain mean. Consider regridding to an equal-distance "
+                "grid, or pass spacing=(dy, dx).",
+                stacklevel=3,
+            )
+        return dy, dx, "km"
+
+    units = [
+        str(da[d].attrs.get("units", "")).strip().lower() if d in da.coords else ""
+        for d in (ydim, xdim)
+    ]
+    if all(u in _M_UNITS | _KM_UNITS for u in units):
+        dy, dx = (
+            _regular_spacing(np.asarray(da[d], dtype=float), d)
+            * (1e-3 if u in _M_UNITS else 1.0)
+            for d, u in zip((ydim, xdim), units)
+        )
+        return dy, dx, "km"
+
+    for latn, lonn in (("lat", "lon"), ("latitude", "longitude")):
+        if (
+            latn in da.coords
+            and lonn in da.coords
+            and set(da[latn].dims) == {ydim, xdim}
+            and set(da[lonn].dims) == {ydim, xdim}
+        ):
+            lat = np.deg2rad(np.asarray(da[latn].transpose(ydim, xdim), dtype=float))
+            lon = np.deg2rad(np.asarray(da[lonn].transpose(ydim, xdim), dtype=float))
+            dy = float(np.nanmean(_haversine_km(lat[1:], lon[1:], lat[:-1], lon[:-1])))
+            dx = float(
+                np.nanmean(
+                    _haversine_km(lat[:, 1:], lon[:, 1:], lat[:, :-1], lon[:, :-1])
+                )
+            )
+            return dy, dx, "km"
+
+    warnings.warn(
+        f"No grid spacing found for ({ydim}, {xdim}) (no lat/lon coords, and "
+        "no y/x coords with units of m or km); psd assumes square cells and "
+        "gives wavenumbers in cycles per grid cell. Pass spacing=(dy, dx) to "
+        "set it.",
+        stacklevel=3,
+    )
+    return 1.0, 1.0, "grid cell"
+
+
+def _psd_bins(
+    da: xr.DataArray,
+    method: str,
+    cutoff: bool,
+    spacing: tuple[float, float] | None,
+) -> _PsdBins:
+    """Radial bins for ``da``'s horizontal grid with the chosen ``method``."""
+    ydim, xdim = spatial_dims(da)
+    ny, nx = da.sizes[ydim], da.sizes[xdim]
+    if method == "cordex":
+        return _cordex_bins(ny, nx, cutoff)
+    if spacing is not None:
+        dy, dx = (float(v) for v in spacing)
+        if not (dy > 0 and dx > 0):
+            raise ValueError(f"spacing must be positive, got {spacing}")
+        units = "km"
+    else:
+        dy, dx, units = _grid_spacing(da, ydim, xdim)
+    return _wavenumber_bins(ny, nx, dy, dx, cutoff, units)
+
+
+def _psd_time_mean(
+    da: xr.DataArray,
+    bins: _PsdBins,
+    norm_psd: bool,
+    time_dim: str = "time",
+    fill: str = "mean",
+) -> xr.DataArray:
+    """
+    Time-mean radially averaged PSD of ``da``, lazily if ``da`` is Dask-backed.
+
+    The horizontal dims are found by name (:func:`spatial_dims`) and time is
+    ``time_dim``, whatever their position. Returns a DataArray with the
+    remaining dims (e.g. ``member``) and their coords, plus a trailing
+    ``wavenumber`` dim (with ``wavenumber`` and ``wavelength`` coords if
+    ``bins`` carries physical wavenumbers).
+    """
+    ydim, xdim = spatial_dims(da)
+    if time_dim not in da.dims:
+        raise ValueError(f"Time dim {time_dim!r} not found in {da.dims}")
+    nbins = bins.nbins
 
     if da.chunks is not None:
         # FFT needs whole spatial fields in each chunk
-        da = da.chunk({ydim: -1, xdim: -1, tdim: "auto"})
+        da = da.chunk({ydim: -1, xdim: -1, time_dim: "auto"})
 
+    # apply_ufunc moves the core (spatial) dims to the end by name, so the
+    # input dim order does not matter.
     per_field = xr.apply_ufunc(
         _psd_fields,
         da,
-        kwargs={"r": r, "nr": nr, "nbins": nbins},
+        kwargs={"r": bins.r, "nr": bins.nr, "nbins": nbins, "fill": fill},
         input_core_dims=[[ydim, xdim]],
         output_core_dims=[["wavenumber"]],
         dask="parallelized",
@@ -607,7 +811,40 @@ def _psd_time_mean(da: xr.DataArray, norm_psd: bool, cutoff: bool) -> Any:
         # Normalise over wavenumbers so each field's spectrum sums to one
         per_field = per_field / per_field.sum("wavenumber")
 
-    return per_field.mean(tdim).transpose(..., "wavenumber").data
+    out = per_field.mean(time_dim).transpose(..., "wavenumber")
+    if bins.wavenumber is not None:
+        k = bins.wavenumber
+        wavelength = np.divide(1.0, k, out=np.full_like(k, np.inf), where=k > 0)
+        out = out.assign_coords(
+            wavenumber=("wavenumber", k, {"units": f"cycles per {bins.units}"}),
+            wavelength=("wavenumber", wavelength, {"units": bins.units}),
+        )
+    return out
+
+
+def _psd_common_mask(
+    x0_da: xr.DataArray, x1_da: xr.DataArray, time_dim: str
+) -> np.ndarray:
+    """
+    2D (y, x) mask of grid points that are NaN at any time in x0 OR x1.
+
+    Applying the same mask to both keeps a NaN present in only one dataset
+    from showing up as a spectral difference. Computed eagerly: it is small,
+    and leaving it lazy would make every chunk of the cube wait for a full
+    reduction, so Dask would hold the whole cube in memory.
+    """
+    masks = []
+    for da in (x0_da, x1_da):
+        ydim, xdim = spatial_dims(da)
+        if time_dim not in da.dims:
+            raise ValueError(f"Time dim {time_dim!r} not found in {da.dims}")
+        other = [d for d in da.dims if d not in (ydim, xdim)]
+        masks.append(np.asarray(da.isnull().any(other).transpose(ydim, xdim)))
+    if masks[0].shape != masks[1].shape:
+        raise ValueError(
+            f"x0 and x1 grids differ: {masks[0].shape} vs {masks[1].shape}"
+        )
+    return masks[0] | masks[1]
 
 
 # SPDX-FileCopyrightText: 2026 CORDEX
@@ -620,19 +857,26 @@ def psd(
     season: str | None = None,
     norm_psd: bool = False,
     cutoff: bool = True,
+    time_dim: str = "time",
+    fill: Literal["mean", "zero", "raise"] = "mean",
+    method: Literal["cordex", "wavenumber"] = "cordex",
+    spacing: tuple[float, float] | None = None,
 ) -> tuple[xr.Dataset, xr.Dataset]:
     """
     Compute the power spectral density for x0 and x1 datasets.
 
-    Performs a 2D FFT and radially averages to get the power spectral densities.
-    Assumes that lat and lon are the final 2 dimensions in the datasets.
+    Performs a 2D FFT of every field and radially averages it, then averages
+    the spectra over time. The horizontal dims are found by name (see
+    :func:`ml_evaluation.transformations.spatial_dims`) and time by
+    ``time_dim``, so the dim order does not matter: x1 may be
+    ``(member, time, lat, lon)`` or ``(time, member, lat, lon)``.
 
     Parameters
     ----------
     x0 : xr.Dataset
         Ground truth dataset.
     x1 : xr.Dataset
-        Predicted dataset.
+        Predicted dataset (may carry one extra dim, e.g. ``member``).
     var : str
         Variable name to analyse.
     season : str | None, optional
@@ -641,51 +885,93 @@ def psd(
         True => normalise psd so sums to one
     cutoff : bool
         True => ignore wavelengths that aren't fully resolved
+    time_dim : str, default "time"
+        Name of the time dimension averaged over.
+    fill : {"mean", "zero", "raise"}, default "mean"
+        How NaN grid points are filled before the FFT. A grid point that is
+        NaN at any time in x0 or x1 is first masked in both, so the two get
+        the same mask. "mean" fills with each field's mean (only changes the
+        k=0 bin); "zero" fills with 0.0, only sensible where 0 is the natural
+        background (e.g. precipitation), and gives spurious high-wavenumber
+        power at the mask edge otherwise (e.g. ~290 K steps for
+        temperature); "raise" raises ValueError if either dataset has NaN.
+    method : {"cordex", "wavenumber"}, default "cordex"
+        How the 2D spectrum is binned radially.
+
+        - "cordex": the original CORDEX code. Bins by integer pixel distance
+          from the array centre, and with ``cutoff`` keeps
+          ``max(ny, nx) // 2`` bins. On a rectangular grid the outer bins are
+          only partly sampled, and the same bin mixes different physical
+          scales along x and y. No wavenumber coord.
+        - "wavenumber": bins by true wavenumber ``hypot(ky, kx)`` from
+          ``fftfreq`` with the physical grid spacing, in bins one fundamental
+          of the shorter domain side wide. With ``cutoff`` it stops at the
+          lower Nyquist wavenumber (``min(ny, nx) // 2 + 1`` bins for equal
+          spacing). Adds ``wavenumber`` (cycles per km) and ``wavelength``
+          (km) coords. The spacing comes from the coords (see ``spacing``).
+    spacing : tuple of float, optional
+        ``(dy, dx)`` grid spacing in km for ``method="wavenumber"``. If None,
+        it is taken from the coords: (rotated) lat/lon in degrees (``dx`` at
+        the domain-mean ``cos(lat)``, with a warning if that varies by more
+        than 10 %), y/x in m or km, or 2-D lat/lon auxiliary coords; failing
+        those, square cells of one grid cell (with a warning). Taken from x0
+        and used for both datasets.
 
     Returns
     -------
     tuple of xr.Dataset
-        Power spectral densities for x0 and x1.
+        Power spectral densities for x0 and x1, with a ``wavenumber`` dim
+        plus any other non-time, non-horizontal dims (and their coords).
+
+    Raises
+    ------
+    ValueError
+        If x1 has more than one extra dim, ``time_dim`` is missing, ``fill``
+        or ``method`` is unknown, ``spacing`` is given with "cordex" or is
+        not positive, the grids differ, every grid point is masked, or
+        ``fill="raise"`` and there is NaN.
     """
-    # Spot member dimension name if exists
-    member_dim = None
-    x0_dims = set(x0.dims)
-    x1_dims = set(x1.dims)
-    extra_dim = x1_dims - x0_dims
+    if fill not in _PSD_FILL_OPTIONS:
+        raise ValueError(f"fill must be one of {_PSD_FILL_OPTIONS}, got {fill!r}")
+    if method not in _PSD_METHODS:
+        raise ValueError(f"method must be one of {_PSD_METHODS}, got {method!r}")
+    if spacing is not None and method != "wavenumber":
+        raise ValueError("spacing is only used with method='wavenumber'")
+
+    extra_dim = set(x1.dims) - set(x0.dims)
     if len(extra_dim) > 1:
         raise ValueError("Error: can't handle x1 with more than one extra dim than x0")
-    if len(extra_dim) == 1:
-        member_dim = str(next(iter(extra_dim)))
 
-    x0_filtered = filter_by_monthseason(x0, season)
-    x1_filtered = filter_by_monthseason(x1, season)
+    x0_da = filter_by_monthseason(x0, season)[var]
+    x1_da = filter_by_monthseason(x1, season)[var]
 
-    x0_da = x0_filtered[var]
-    x1_da = x1_filtered[var]
+    # Same NaN mask for x0 and x1 (static over time and members)
+    mask = _psd_common_mask(x0_da, x1_da, time_dim)
+    if mask.any():
+        if fill == "raise":
+            raise ValueError(
+                f"{int(mask.sum())} grid points are NaN in x0 or x1 and fill='raise'"
+            )
+        if mask.all():
+            raise ValueError("Every grid point is NaN in x0 or x1")
+        masked = []
+        for da in (x0_da, x1_da):
+            keep = xr.DataArray(~mask, dims=spatial_dims(da))
+            masked.append(da.where(keep))
+        x0_da, x1_da = masked
 
-    # Construct dims for psd output
-    x0_new_dims = list(x0_da.dims)[:-3] + ["wavenumber"]
-    x1_new_dims = list(x1_da.dims)[:-3] + ["wavenumber"]
+    # One binning, from x0's grid, for both (same shape checked by the mask)
+    bins = _psd_bins(x0_da, method, cutoff, spacing)
 
     # Lazy, chunk-wise computation: each task FFTs one 2D field at a time and
     # the time mean is a Dask reduction, so the full (time, lat, lon) cube is
     # never gathered on one worker nor held as complex FFT output in memory.
-    avg_psd_x0 = _psd_time_mean(x0_da, norm_psd=norm_psd, cutoff=cutoff)
-    avg_psd_x1 = _psd_time_mean(x1_da, norm_psd=norm_psd, cutoff=cutoff)
-
-    psd_x0_da = xr.DataArray(avg_psd_x0, dims=x0_new_dims, name="PSD_x0")
-    if member_dim is None:
-        psd_x1_da = xr.DataArray(avg_psd_x1, dims=x1_new_dims, name="PSD_x1")
-    else:
-        psd_x1_da = xr.DataArray(
-            avg_psd_x1,
-            dims=x1_new_dims,
-            coords={"member": x1.coords["member"]},
-            name="PSD_x1",
-        )
-
-    psd_x0_ds = xr.Dataset({var: psd_x0_da})
-    psd_x1_ds = xr.Dataset({var: psd_x1_da})
+    psd_x0_ds, psd_x1_ds = (
+        _psd_time_mean(
+            da, bins, norm_psd=norm_psd, time_dim=time_dim, fill=fill
+        ).to_dataset(name=var)
+        for da in (x0_da, x1_da)
+    )
 
     return psd_x0_ds, psd_x1_ds
 
@@ -1095,6 +1381,31 @@ def temporal_coherence(
 # SPDX-FileCopyrightText: 2026 Klima consulting
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 2.
+def _restore_output_coords(
+    out: xr.Dataset, source: xr.DataArray, output_dims: list[Hashable]
+) -> None:
+    """
+    Copy onto ``out`` every coordinate of ``source`` that lies on ``output_dims``.
+
+    This keeps dimension coordinates as well as auxiliary ones such as 2D
+    ``lat(y, x)`` / ``lon(y, x)`` on curvilinear grids and scalar coordinates,
+    and drops any coordinate that depends on a reduced dimension.
+
+    Parameters
+    ----------
+    out : xr.Dataset
+        Output dataset, modified in place.
+    source : xr.DataArray
+        Array whose coordinates are copied.
+    output_dims : list of Hashable
+        Dimensions kept in ``out``.
+    """
+    keep = set(output_dims)
+    for name, coord in source.coords.items():
+        if set(coord.dims) <= keep:
+            out.coords[name] = coord
+
+
 def _pdf_metric_from_counts(
     pfreq: np.ndarray,
     qfreq: np.ndarray,
@@ -1646,10 +1957,7 @@ def calc_pdf_metric_xr(
 
     dist_out_xr = xr.Dataset({var: (output_dims, dist_out)})
 
-    # Restore coordinates for all output dimensions
-    for d in output_dims:
-        if d in prediction_xr.coords:
-            dist_out_xr[d] = prediction_xr[d]
+    _restore_output_coords(dist_out_xr, prediction_xr, output_dims)
 
     return dist_out_xr
 
@@ -1773,10 +2081,7 @@ def _calc_pdf_metric_xr_dask(
 
     dist_out_xr = xr.Dataset({var: (output_dims, result.data)})
 
-    # Restore coordinates for all output dimensions
-    for d in output_dims:
-        if d in prediction_xr.coords:
-            dist_out_xr[d] = prediction_xr[d]
+    _restore_output_coords(dist_out_xr, prediction_xr, output_dims)
 
     return dist_out_xr
 
@@ -3496,10 +3801,7 @@ def calc_bivariate_pdf_metric_xr(
 
     dist_out_xr = xr.Dataset({out_name: (output_dims, dist_out)})
 
-    # Restore coordinates for all output dimensions
-    for d in output_dims:
-        if d in pred_ref.coords:
-            dist_out_xr[d] = pred_ref[d]
+    _restore_output_coords(dist_out_xr, pred_ref, output_dims)
 
     return dist_out_xr
 
@@ -3657,9 +3959,6 @@ def _calc_bivariate_pdf_metric_xr_dask(
 
     dist_out_xr = xr.Dataset({out_name: (output_dims, result.data)})
 
-    # Restore coordinates for all output dimensions
-    for d in output_dims:
-        if d in px.coords:
-            dist_out_xr[d] = px[d]
+    _restore_output_coords(dist_out_xr, px, output_dims)
 
     return dist_out_xr
