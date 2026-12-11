@@ -263,3 +263,78 @@ def test_season_quantile_members() -> None:
         ds.isel(member=0, drop=True), "tasmax", q=0.9, pool_dim="member"
     )
     assert dict(no_pool["tasmax"].sizes) == {"lat": 2, "lon": 2}
+
+
+def _lag1_reference(ds: xr.Dataset, var: str, month_mask) -> float:
+    """Lag-1 correlation using only pairs of consecutive calendar days."""
+    s = ds[var].to_series()
+    s = s[month_mask(s.index.month)]
+    idx = s.index
+    pairs = [
+        (s.iloc[i], s.iloc[i - 1])
+        for i in range(1, len(s))
+        if idx[i] - idx[i - 1] == pd.Timedelta(days=1)
+    ]
+    a, b = np.array(pairs).T
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+@pytest.fixture
+def daily_series() -> xr.Dataset:
+    """Daily random-walk-ish series starting mid-season (1 April)."""
+    times = pd.date_range("2000-04-01", "2003-12-31", freq="D")
+    rng = np.random.default_rng(0)
+    vals = np.cumsum(rng.normal(size=times.size)) * 0.1 + rng.normal(size=times.size)
+    return xr.Dataset({"tas": ("time", vals)}, coords={"time": times})
+
+
+@pytest.mark.parametrize(
+    "season, months",
+    [("MAM", [3, 4, 5]), ("DJF", [12, 1, 2]), ("JAN", [1]), ("APR", [4])],
+)
+def test_lag1_corr_season_boundaries(daily_series, season, months) -> None:
+    """Season/month filtering must not pair values across season gaps,
+    even when the data does not start on the season's first month."""
+    got = float(lag1_corr(daily_series, "tas", season=season)["tas"])
+    expected = _lag1_reference(daily_series, "tas", lambda m: np.isin(m, months))
+    assert got == pytest.approx(expected)
+
+
+def test_lag1_corr_time_gap(daily_series) -> None:
+    """Missing time steps must not create pairs more than one day apart."""
+    ds = daily_series.drop_sel(time=pd.date_range("2001-07-10", "2001-07-19"))
+    got = float(lag1_corr(ds, "tas")["tas"])
+    expected = _lag1_reference(ds, "tas", lambda m: np.ones(m.size, dtype=bool))
+    assert got == pytest.approx(expected)
+
+
+def test_lag1_corr_nan_values(daily_series) -> None:
+    """NaN values only remove the pairs they are part of."""
+    ds = daily_series.copy(deep=True)
+    ds["tas"][10:15] = np.nan
+    got = float(lag1_corr(ds, "tas")["tas"])
+    s = ds["tas"].to_series()
+    expected = s.corr(s.shift(1))
+    assert got == pytest.approx(expected)
+
+
+def test_lag1_corr_season_case_insensitive(daily_series) -> None:
+    """Lower-case season labels behave like upper-case ones."""
+    lower = lag1_corr(daily_series, "tas", season="djf")
+    upper = lag1_corr(daily_series, "tas", season="DJF")
+    xr.testing.assert_allclose(lower, upper)
+
+
+def test_filter_by_monthseason_labels(daily_series) -> None:
+    """Annual aliases and None skip filtering; unknown labels raise."""
+    from ml_evaluation.evaluation.utils import filter_by_monthseason
+
+    for label in (None, "ANN", "annual"):
+        assert (
+            filter_by_monthseason(daily_series, label).sizes["time"]
+            == (daily_series.sizes["time"])
+        )
+    jja = filter_by_monthseason(daily_series, " jja ")
+    assert set(np.unique(jja["time.month"])) == {6, 7, 8}
+    with pytest.raises(ValueError, match="Unrecognised season"):
+        filter_by_monthseason(daily_series, "summer")
