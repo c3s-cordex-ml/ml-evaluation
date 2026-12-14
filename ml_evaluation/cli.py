@@ -913,11 +913,13 @@ def benchmark(
     # -------------------
 
     click.echo("Computing Power Spectral Density (PSD)...")
-    psd_x0, psd_x1 = psd(x0_ds, x1_single, var=var, season=season)
+    psd_x0, psd_x1 = psd(
+        x0_ds, x1_single, var=var, season=season, fill="mean", method="cordex"
+    )
     click.echo("Computing Radially Averaged Log Spectral Distance (RALSD)...")
     ralsd_val = ralsd(psd_x0, psd_x1, var)
     # Alternative (paper): score per member, then mean over members
-    #   psd_x0, psd_x1 = psd(x0_ds, x1_ds, var=var, season=season)
+    #   psd_x0, psd_x1 = psd(x0_ds, x1_ds, var=var, season=season, fill="mean", method="cordex")
     #   ralsd_val = _mean_members(ralsd(psd_x0, psd_x1, var))
 
     # -------------------
