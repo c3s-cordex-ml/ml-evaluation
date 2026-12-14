@@ -617,7 +617,7 @@ def _cordex_bins(ny: int, nx: int, cutoff: bool) -> _PsdBins:
     nbins = len(nr)
     if cutoff:
         # Option to ignore wavelengths that aren't fully resolved
-        max_ll = max(ny, nx)
+        max_ll = min(ny, nx)
         nmax = max_ll // 2 + 1 if max_ll % 2 == 1 else max_ll // 2
         nbins = min(nbins, nmax)
     return _PsdBins(r, nr, nbins, None, None)
@@ -900,9 +900,8 @@ def psd(
 
         - "cordex": the original CORDEX code. Bins by integer pixel distance
           from the array centre, and with ``cutoff`` keeps
-          ``max(ny, nx) // 2`` bins. On a rectangular grid the outer bins are
-          only partly sampled, and the same bin mixes different physical
-          scales along x and y. No wavenumber coord.
+          ``min(ny, nx) // 2`` bins. On a rectangular grid the same bin mixes
+          different physical scales along x and y. No wavenumber coord.
         - "wavenumber": bins by true wavenumber ``hypot(ky, kx)`` from
           ``fftfreq`` with the physical grid spacing, in bins one fundamental
           of the shorter domain side wide. With ``cutoff`` it stops at the
@@ -1004,7 +1003,7 @@ def ralsd(psd_x0: xr.Dataset, psd_x1: xr.Dataset, var: str) -> xr.Dataset:
     # log_ratio = 10.0 * np.log10(np.maximum(ratio, 1e-30))
     # res = xr.Dataset({var: float(np.mean(log_ratio**2))})
 
-    # check update for enxemble also copes with single member
+    # check update for ensemble also copes with single member
     ratio = psd_x0[var] / psd_x1[var].clip(min=1e-30)
     log_ratio = 10.0 * np.log10(ratio.clip(min=1e-30))
     log_ratio_da = cast(xr.DataArray, log_ratio)
@@ -1378,9 +1377,6 @@ def temporal_coherence(
     return xr.Dataset({var: coh.rename("coherence")})
 
 
-# SPDX-FileCopyrightText: 2026 Klima consulting
-# SPDX-License-Identifier: MIT
-# Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 2.
 def _restore_output_coords(
     out: xr.Dataset, source: xr.DataArray, output_dims: list[Hashable]
 ) -> None:
@@ -1476,6 +1472,9 @@ def _pdf_metric_from_counts(
     raise ValueError(f"Error: typedistance not supported from counts: {typedistance}")
 
 
+# SPDX-FileCopyrightText: 2026 Klima consulting
+# SPDX-License-Identifier: MIT
+# Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 2.
 def calc_pdf_metric_nparray(
     arr0: np.ndarray,
     arr1: np.ndarray,
@@ -3188,9 +3187,6 @@ def make_mask(input, eThresh, relation="gt"):
     return comparison_map[relation](input, eThresh) & np.isfinite(input)
 
 
-# SPDX-FileCopyrightText: 2026 Klima consulting
-# SPDX-License-Identifier: MIT
-# Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 2.
 def _sfss2D_fields(prediction, target, eThresh, relation="gt", window=1):
     """
     SFSS of each 2-D field in numpy arrays shaped [..., lat, lon].
