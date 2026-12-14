@@ -5,10 +5,13 @@ from __future__ import annotations
 
 from datetime import datetime
 import pathlib
+import tomllib
 
 import numpy as np
 import pytest
 import xarray as xr
+
+import ml_evaluation
 
 from ml_evaluation.io import write_netcdf, write_zarr
 from ml_evaluation.metadata import (
@@ -68,6 +71,20 @@ def test_get_metric_metadata_core_metrics(
     assert meta.units == expected_units
 
 
+def test_package_version_matches_pyproject() -> None:
+    """
+    Verify ml_evaluation.__version__ matches the version declared in pyproject.toml.
+
+    Returns
+    -------
+    None
+    """
+    pyproject_path = pathlib.Path(__file__).resolve().parents[2] / "pyproject.toml"
+    with pyproject_path.open("rb") as f:
+        data = tomllib.load(f)
+    assert ml_evaluation.__version__ == str(data["project"]["version"])
+
+
 def test_build_global_attrs() -> None:
     """
     Verify build_global_attrs produces CF-1.8 metadata without title or history.
@@ -79,6 +96,7 @@ def test_build_global_attrs() -> None:
     attrs = build_global_attrs()
     assert attrs["Conventions"] == "CF-1.8"
     assert attrs["source"] == "ml-evaluation"
+    assert attrs["version"] == ml_evaluation.__version__
     assert "creation_date" in attrs
     datetime.strptime(attrs["creation_date"], "%Y-%m-%dT%H:%M:%SZ")
     assert "title" not in attrs
@@ -109,6 +127,7 @@ def test_apply_cf_metadata_dataset_and_coords() -> None:
 
     assert annotated.attrs["Conventions"] == "CF-1.8"
     assert annotated.attrs["source"] == "ml-evaluation"
+    assert annotated.attrs["version"] == ml_evaluation.__version__
     assert "creation_date" in annotated.attrs
     assert "title" not in annotated.attrs
     assert "history" not in annotated.attrs
@@ -154,6 +173,7 @@ def test_apply_cf_metadata_consolidated_scalar_diagnostics(
 
     loaded = xr.open_zarr(str(zarr_path))
     assert loaded.attrs["Conventions"] == "CF-1.8"
+    assert loaded.attrs["version"] == ml_evaluation.__version__
     assert "title" not in loaded.attrs
     assert "history" not in loaded.attrs
     assert "long_name" in loaded["value"].attrs
@@ -190,6 +210,7 @@ def test_write_netcdf_dask_preserves_coords_and_cf_attrs(
 
     loaded = xr.open_dataset(str(nc_path))
     assert loaded.attrs["Conventions"] == "CF-1.8"
+    assert loaded.attrs["version"] == ml_evaluation.__version__
     assert "title" not in loaded.attrs
     assert "history" not in loaded.attrs
     assert loaded.coords["lat"].attrs["custom_coord_attr"] == "keep_me"

@@ -9,13 +9,16 @@ This repository is structured as a standard Python package with self-contained e
 - `ml_evaluation/` - Core package containing the Python source code:
   - `chunking.py` - Optimisation of chunks if Dask parallel processing approach is used.
   - `cli.py` - Command-line interface definitions and logic using `click`.
-  - `io.py` - Dataset loading and Zarr-writing utilities, plus default Dask cluster parameters.
+  - `io.py` - Dataset loading and Zarr/NetCDF/JSON-writing utilities, plus default Dask cluster parameters.
+  - `metadata.py` - CF-1.8 metadata catalog and attribute injection (`apply_cf_metadata`) for variables, coordinates, and derived diagnostics.
   - `transformations.py` - Dimension alignment and threshold/unit conversion helpers shared across CLI workflows.
   - `evaluation/` - Core and extended evaluation indices and diagnostics.
-    - `indices.py` - Standard evaluation indices (e.g., mean, wet/dry day frequency).
-    - `diagnostics.py` - Standard performance diagnostics comparing predictions and reference data (e.g., bias, RMSE, correlation).
-    - `utils.py` - Additional functions used by diagnostics.py and indices.py.
-  - `viz/` - Core and extended visualisation tools.
+    - `indices.py` - Standard evaluation indices (e.g., mean, quantiles, extremes, spells, wet/dry day frequency).
+    - `diagnostics.py` - Standard performance diagnostics comparing predictions and reference data (e.g., bias, RMSE, correlation, PSD/RALSD, temporal PSD/coherence, PDF distances, CRPS, Brier score, SAL, SFSS).
+    - `signal.py` - Climate-change-signal computation helpers (`compute_signal`, `canonicalize_units`, `snap_grid`) comparing future and historical periods.
+    - `utils.py` - Additional functions used by `diagnostics.py` and `indices.py`.
+  - `viz/` - Visualisation tools for scorecards, time series, spatial maps, PDFs, and domains (see [ml_evaluation/viz/README.md](ml_evaluation/viz/README.md)).
+- `notebooks/` - Tutorial notebooks and example figures (e.g., CORDEX-BENCH Alps case study).
 - `environment.yaml` - Legacy Conda environment description.
 - `tests/` - Unit tests for testing the CLI, diagnostics, and indices.
 - `docs/` - Documentation source, including the `credits.md` page (support, contributors and third-party credits).
@@ -69,7 +72,7 @@ ______________________________________________________________________
 
 ## Setup & Installation
 
-You can set up and run this project using either **Conda** or **Pixi**.
+You can set up and run this project using either **Conda** or **Pixi** (requires Python `>=3.13`).
 
 ### Option A: Setup with Conda
 
@@ -156,35 +159,41 @@ ______________________________________________________________________
 
 ## Command Line Interface (CLI)
 
-The repository provides a `ml-eval` CLI executable through `click`. It supports several workflows that partition the diagnostics for ease of computation as summarised below. The diagnostics are applied to input NetCDF datasets (ground truth and prediction) that are assumed to contain a number of different variables. Output is stored as zarr files.
+The repository provides a `ml-eval` CLI executable through `click`. It supports several workflows that partition the diagnostics for ease of computation as summarised below. The diagnostics are applied to input NetCDF datasets (ground truth and prediction) that are assumed to contain a number of different variables. Most workflows write consolidated Zarr stores annotated with CF-1.8 metadata (`Conventions = "CF-1.8"`), with `benchmark` writing a JSON file and `cdquantiles` writing NetCDF threshold files.
 
-### 1. Fast-Track Workflow
+### 1. Fast-Track Workflow (`fast`)
 
-Computes **RMSE**, **RALSD** and also **Bias** for various indices, comparing predictions `x1` against reference `x0`.
+Computes **RMSE**, spatial **PSD/RALSD**, temporal **PSD/TLSD** (including normalised versions), and **Bias** for various indices, comparing predictions `x1` against reference `x0`.
 
-General: mean, P01, P99, lag-1 day auto-correlation, and average annual extrema.
+General: mean, P01, P99, daily std, lag-1 day auto-correlation, and average annual extrema (`max1day`, `min1day`).
 
-Precipitation specific: SDII, P98wet and R01 (average annual no. wet days wrt 1mm).
+Precipitation specific: SDII, P98wet, and R01 (average annual no. wet days wrt 1mm), plus their relative biases (`relbias_p98wet_field`, `relbias_sdii_field`, `relbias_rx1day_field`).
 
 ```bash
 ml-eval fast --x0 <ref.nc> --x1 <pred.nc> --var <variable> --output <prefix_or_dir> [--season <season>]
 ```
+
+Writes `metrics_fast_field.zarr`, `metrics_fast_float.zarr`, `metrics_fast_psd.zarr`, `metrics_fast_tpsd.zarr`, and (for `pr`) `metrics_fast_pr_field.zarr`.
 
 ### 2. Climate-Change-Signal Workflow (`signal`)
 
 Computes the change of each climatological index (mean/P01/P99 for non-precip variables; R01/SDII/RX1day for precip) between a historical and future period, for a single source (RCM-truth or a model). This workflow is source-agnostic and does not require ground truth - the signal *bias* between two sources (e.g. model vs. RCM-truth) is obtained downstream by comparing two `signal` output bundles.
 
 ```bash
-ml-eval signal --hist <hist.nc> --fut <fut.nc> --var <variable> --output <prefix_or_dir> [--season <season>]
+ml-eval signal --hist <hist.nc> --fut <fut.nc> --var <variable> --output <prefix_or_dir> [--season <season>] [--member-num <int>]
 ```
 
-### 3. Slow-Track Workflow
+Writes `metrics_signal_field.zarr`, `metrics_signal_series.zarr`, `metrics_signal_month.zarr` (always spanning all 12 months), and `metrics_signal_float.zarr`.
 
-Computes **distribution scores**, **Bias** for various additional indices (including variable specific), and **correlation** metrics for `x1` with respect to `x0`. This is the heavier counterpart to `fast`.
+### 3. Slow-Track Workflow (`slow`)
+
+Computes **distribution scores** (Wasserstein distance, FCSS, Perkins Skill Score, LHD, and histogram series), **Bias** for additional indices (interannual variability, P90, plus variable-specific indices for `pr`, `tasmax`, and `tasmin`), **temporal coherence**, and **correlation** metrics (Pearson and Spearman) for `x1` with respect to `x0`. This is the heavier counterpart to `fast`.
 
 ```bash
 ml-eval slow --x0 <ref.nc> --x1 <pred.nc> --var <variable> --output <prefix_or_dir> [--season <season>]
 ```
+
+Writes `metrics_slow_field.zarr`, `metrics_slow_series.zarr`, `metrics_slow_tcoh.zarr`, `metrics_slow_hist.zarr`, and variable-specific `metrics_slow_pr_field.zarr`, `metrics_slow_tasmax_field.zarr`, or `metrics_slow_tasmin_field.zarr`.
 
 ### 4. CORDEX-ML-Bench Workflow
 
@@ -223,23 +232,63 @@ The output JSON `attrs` record `n_members` (members in `x1`) and `members` (posi
 
 ### 5. Multi-Variate Workflow (`multivar`)
 
-Computes **correlation** (Pearson and Spearman's rank) between two variables for the reference and prediction datasets, along with their biases.
+Computes **correlation** (Pearson and Spearman's rank) and **bivariate PDF scores** (PSS and LHD) between two variables for the reference and prediction datasets, along with their biases. When evaluating `tasmax` and `tasmin`, it also computes the annual maximum diurnal temperature range (`maxdtr`).
 
 ```bash
-ml-eval multivar --x0 <ref.nc> --x1 <pred.nc> --var <variable> --var2 <second_variable> --output <prefix_or_dir> [--season <season>]
+ml-eval multivar --x0 <ref.nc> --x1 <pred.nc> --var <variable> --var2 <second_variable> [--x0-var2 <ref_var2.nc>] [--x1-var2 <pred_var2.nc>] --output <prefix_or_dir> [--season <season>]
 ```
+
+Writes `metrics_mv_field.zarr`, `metrics_mv_float.zarr`, and (when evaluating `tasmax` and `tasmin`) `metrics_dtr_field.zarr`.
 
 ### 6. Probabilistic Workflow (`prob`)
 
-Computes **CRPS**, **Brier Score**, and the **spread-error ratio** between `x0` and `x1`, evaluated across the full ensemble (no `--member-num` selection).
+Computes **CRPS**, **Brier Score** (`bs50p`), and the **spread-error ratio** (`se_ssrat`) between `x0` and `x1`, evaluated across the full ensemble (no `--member-num` selection). Optionally sweeps sub-ensemble sizes with `--n-members` (e.g. `'2,4,6,8,10'`), stacking results along an `n_members` dimension.
 
 ```bash
-ml-eval prob --x0 <ref.nc> --x1 <pred.nc> --var <variable> --output <prefix_or_dir> [--season <season>]
+ml-eval prob --x0 <ref.nc> --x1 <pred.nc> --var <variable> --output <prefix_or_dir> [--season <season>] [--n-members <sizes>]
 ```
+
+Writes `metrics_prob_field.zarr` and `metrics_prob_float.zarr`.
+
+### 7. Calendar-Day Quantiles (`cdquantiles`) and Extremes (`cdextremes`)
+
+`cdquantiles` computes the 90th and 10th calendar-day percentiles (`quantile_var90p.nc` and `quantile_var10p.nc`) from a reference (or prediction) NetCDF file, optionally pooling or separating ensemble members (`--member-dim`, `--pool-members`).
+
+```bash
+ml-eval cdquantiles --x0 <ref.nc> --var <variable> --output <prefix_or_dir> [--member-dim <name>] [--pool-members <bool>]
+```
+
+`cdextremes` uses those calendar-day threshold files to compute biases in exceedance frequencies (`freq90p`, `freq10p`), warm/cold spell duration indices (`WSDI90p`, `CSDI10p`), and maximum spell lengths (`spell90p`, `spell10p`), writing `metrics_cdextremes.zarr`.
+
+```bash
+ml-eval cdextremes --x0 <ref.nc> --x1 <pred.nc> --var <variable> --thresh-path-90p <q90.nc> --thresh-path-10p <q10.nc> [--thresh-path-pred-90p <pred_q90.nc>] [--thresh-path-pred-10p <pred_q10.nc>] --output <prefix_or_dir> [--season <season>]
+```
+
+### 8. Binary-Event Workflow (`binaryevents`)
+
+Computes daily **SAL** (Structure, Amplitude, Location) components and **Spatial Fractions Skill Score** (`sfss`) for precipitation (`--var pr`) comparing `x1` against `x0`, writing `metrics_binary_event_series.zarr`.
+
+```bash
+ml-eval binaryevents --x0 <ref.nc> --x1 <pred.nc> --var pr --output <prefix_or_dir> [--season <season>]
+```
+
+### Summary of CLI Outputs
+
+| Subcommand | Output files | Format |
+|---|---|---|
+| `fast` | `metrics_fast_field.zarr`, `metrics_fast_float.zarr`, `metrics_fast_psd.zarr`, `metrics_fast_tpsd.zarr`, `metrics_fast_pr_field.zarr` (`pr` only) | Zarr |
+| `signal` | `metrics_signal_field.zarr`, `metrics_signal_series.zarr`, `metrics_signal_month.zarr`, `metrics_signal_float.zarr` | Zarr |
+| `slow` | `metrics_slow_field.zarr`, `metrics_slow_series.zarr`, `metrics_slow_tcoh.zarr`, `metrics_slow_hist.zarr`, `metrics_slow_{pr,tasmax,tasmin}_field.zarr` | Zarr |
+| `benchmark` | `metrics_benchmark.json` | JSON |
+| `multivar` | `metrics_mv_field.zarr`, `metrics_mv_float.zarr`, `metrics_dtr_field.zarr` (`tasmax`/`tasmin` only) | Zarr |
+| `prob` | `metrics_prob_field.zarr`, `metrics_prob_float.zarr` | Zarr |
+| `cdquantiles` | `quantile_var90p.nc`, `quantile_var10p.nc` | NetCDF |
+| `cdextremes` | `metrics_cdextremes.zarr` | Zarr |
+| `binaryevents` | `metrics_binary_event_series.zarr` (`pr` only) | Zarr |
 
 ### Docker Integration (Kubernetes ready)
 
-You can run the CLI inside a Docker container without local dependencies. The container is configured with the Pixi environment loaded and the CLI set as the entrypoint.
+You can run the CLI inside a Docker container without local dependencies. The container is configured with the Pixi environment installed and `pixi run` set as the entrypoint.
 
 Build the image:
 
@@ -250,7 +299,7 @@ docker build -t ml-evaluation .
 Run the container:
 
 ```bash
-docker run --rm -v $(pwd):/data ml-evaluation fast --x0 /data/ref.nc --x1 /data/pred.nc --var tasmax --output /data/eval_out
+docker run --rm -v $(pwd):/data ml-evaluation ml-eval fast --x0 /data/ref.nc --x1 /data/pred.nc --var tasmax --output /data/eval_out
 ```
 
 ### Call the CLI directly as a module
@@ -272,7 +321,7 @@ These optional flags are shared across most `ml-eval` subcommands (see `--help` 
 --align-leap-days <bool>   # Align datasets to a standard calendar by filling missing leap days
 --member-num <int>         # Evaluate a single ensemble member (>=0, selected by position) or the
                             #   ensemble mean (-1 or omitted). Ignored with a warning if no member
-                            #   dimension is present. Not available on `prob`.
+                            #   dimension is present. Not available on `prob`, `benchmark`, or `cdquantiles`.
 --force-load <bool>        # Load data fully into memory up front (useful for quick tests on small data)
 --use-dask <bool>          # Use a Dask distributed client for parallel processing
 ```
@@ -281,7 +330,13 @@ ______________________________________________________________________
 
 ## Visualisation Tools
 
-Visualisation tools are being developed (ml_evaluation/viz/) to compare ML model performance using scorecards (hexagon plots and heat maps) and extended analysis figures (such as spatial maps of indices and the ML model bias). These use the output Zarr files from CLI such that the computation part of the assessment need only happen once.
+Visualisation tools are provided in [`ml_evaluation/viz/`](ml_evaluation/viz/README.md) to turn the Zarr stores written by `ml-eval` into publication-ready figures so the evaluation step only needs to run once:
+
+- **Scorecards (`plot_hexagon.py`, `plot_var_skill_scorecard.py`, `plot_multivar_signal_scorecard.py`, `plot_var_signal_scorecard.py`, `plot_multivar_probskill_scorecard.py`)**: Multivariate hexagon scorecards and per-variable heatmaps for skill, climate-change signal, and probabilistic ensemble metrics.
+- **Spatial & Event Maps (`plot_diagnostic_maps.py`)**: Per-variable and multivariate maps of skill indices, climate-change signals, biases, and single-date events (`plot_var_skill_maps`, `plot_multivar_skill_maps`, `plot_var_signal_maps`, `plot_multivar_signal_maps`, `plot_var_event_maps`, `plot_multivar_event_maps`).
+- **Time Series, PDFs & Domains (`plot_var_series.py`, `plot_var_pdf.py`, `plot_multivar_pdf.py`, `plot_domain.py`)**: Interannual signal/skill series, histogram overlays, and experiment domain outlines.
+
+See [`ml_evaluation/viz/README.md`](ml_evaluation/viz/README.md) for the full API and [`notebooks/`](notebooks/) for a complete worked example.
 
 ______________________________________________________________________
 
@@ -296,6 +351,8 @@ The project contains a set of pre-configured development tasks defined in `pixi.
 - **Build Docs**: `pixi run -e dev docs-build`
 - **Docker Build/Run**: `pixi run -e dev docker-build` and `pixi run -e dev docker-run`
 - **Bump Version**: `pixi run -e dev bumpversion-[major|minor|patch]`
+
+> **Versioning & Output Traceability:** `pyproject.toml` (`[project].version`) is the single source of truth for the package version (compatible with `pixi run bumpversion-{patch,minor,major}`) and is automatically recorded as the global `version` attribute in every generated Zarr and NetCDF output file.
 
 To run all quality assurance tasks at once:
 

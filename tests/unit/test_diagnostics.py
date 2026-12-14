@@ -301,6 +301,7 @@ def test_calc_pdf_metric_nparray_wdh_all_nan_pixel() -> None:
 
     res = calc_pdf_metric_nparray(arr0, arr1, typedistance="wdh", axis=0, nbins=20)
 
+    assert isinstance(res, np.ndarray)
     assert res.shape == (3, 4)
     assert np.isnan(res[0, 0])
     assert np.isnan(res[1, 1])
