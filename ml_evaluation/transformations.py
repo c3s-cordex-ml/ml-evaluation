@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import xarray as xr
 import pandas as pd
@@ -348,6 +350,58 @@ def snap_horizontal_coords(
     return other
 
 
+def _describe_dropped(name: str, keys: np.ndarray, common: np.ndarray) -> str | None:
+    """One warning line on the time steps of ``keys`` not in ``common``."""
+    dropped = np.setdiff1d(keys, common)
+    if dropped.size == 0:
+        return None
+    # ISO strings with 4-digit years sort chronologically
+    inside = dropped[(dropped > common[0]) & (dropped < common[-1])]
+    line = f"  {name}: dropped {dropped.size} of {keys.size} steps"
+    if inside.size:
+        examples = ", ".join(d[:10] for d in inside[:3])
+        line += f" ({inside.size} inside the common period, e.g. {examples})"
+    else:
+        line += " (all outside the common period)"
+    return line
+
+
+def _time_overlap_message(k0: np.ndarray, k1: np.ndarray, common: np.ndarray) -> str:
+    """Warning text for a partial overlap between the x0 and x1 time steps."""
+    lines = [
+        f"x0 and x1 time steps differ; evaluating on {common.size} common steps "
+        f"({common[0][:10]} to {common[-1][:10]})."
+    ]
+    for name, keys in (("x0", k0), ("x1", k1)):
+        line = _describe_dropped(name, keys, common)
+        if line:
+            lines.append(line)
+    dropped = np.concatenate([np.setdiff1d(k0, common), np.setdiff1d(k1, common)])
+    n_feb29 = sum(d[5:10] == "02-29" for d in dropped)
+    if n_feb29:
+        lines.append(
+            f"  {n_feb29} dropped steps are 29 Feb: x0 and x1 calendars may "
+            "differ; consider --align-leap-days."
+        )
+    return "\n".join(lines)
+
+
+def _no_overlap_message(k0: np.ndarray, k1: np.ndarray) -> str:
+    """Error text when x0 and x1 share no time step, with a time-of-day hint."""
+    msg = (
+        f"x0_ds ({k0[0][:10]} to {k0[-1][:10]}) and x1_ds "
+        f"({k1[0][:10]} to {k1[-1][:10]}) have no overlapping time steps."
+    )
+    days0 = np.unique([k[:10] for k in k0])
+    days1 = np.unique([k[:10] for k in k1])
+    if np.intersect1d(days0, days1).size:
+        msg += (
+            f" The dates overlap but the times of day differ (x0: {k0[0][11:]}, "
+            f"x1: {k1[0][11:]}); check the time-of-day convention."
+        )
+    return msg
+
+
 def align_time(x0_ds: xr.Dataset, x1_ds: xr.Dataset) -> tuple[xr.Dataset, xr.Dataset]:
     """
     Subset both datasets to their common time steps, whatever the time type.
@@ -356,6 +410,11 @@ def align_time(x0_ds: xr.Dataset, x1_ds: xr.Dataset) -> tuple[xr.Dataset, xr.Dat
     and a datetime64 axis can be intersected. When the two time indexes still
     differ in type or calendar afterwards, x1_ds is given x0_ds's time
     coordinate so that arithmetic between them aligns.
+
+    If either dataset loses time steps, a ``UserWarning`` reports how many
+    were dropped from each, the common period evaluated, whether dropped
+    steps fall inside that period (gaps) or outside it (different spans),
+    and flags dropped 29 Feb steps as a likely calendar mismatch.
 
     Parameters
     ----------
@@ -377,7 +436,9 @@ def align_time(x0_ds: xr.Dataset, x1_ds: xr.Dataset) -> tuple[xr.Dataset, xr.Dat
     k1 = x1_ds["time"].dt.strftime(fmt).values
     common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
     if common.size == 0:
-        raise ValueError("x0_ds and x1_ds have no overlapping time steps")
+        raise ValueError(_no_overlap_message(k0, k1))
+    if common.size < k0.size or common.size < k1.size:
+        warnings.warn(_time_overlap_message(k0, k1, common), UserWarning, stacklevel=2)
     if not np.array_equal(i0, np.arange(k0.size)):
         x0_ds = x0_ds.isel(time=i0)
     if not np.array_equal(i1, np.arange(k1.size)):

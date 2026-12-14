@@ -270,7 +270,8 @@ def test_align_dims_mixed_cftime_datetime64() -> None:
         times=xr.date_range("2040-02-28", periods=5, freq="D", use_cftime=False),
     )  # Feb 28, Feb 29, Mar 1, Mar 2, Mar 3
 
-    x0_aligned, x1_aligned, _ = align_dims(x0, x1)
+    with pytest.warns(UserWarning, match="time steps differ"):
+        x0_aligned, x1_aligned, _ = align_dims(x0, x1)
 
     expected = ["2040-02-28", "2040-03-01", "2040-03-02"]
     assert list(x0_aligned.time.dt.strftime("%Y-%m-%d").values) == expected
@@ -288,8 +289,86 @@ def test_align_dims_no_common_times_raises() -> None:
     x1 = _regular_ds(
         "lat", "lon", times=xr.date_range("2050-01-01", periods=5, freq="D")
     )
-    with pytest.raises(ValueError, match="no overlapping time steps"):
+    with pytest.raises(ValueError, match="no overlapping time steps") as excinfo:
         align_dims(x0, x1)
+    assert "times of day differ" not in str(excinfo.value)
+
+
+def test_align_time_no_overlap_hints_time_of_day() -> None:
+    """Same dates at different hours: the error points at the time-of-day convention."""
+    from ml_evaluation.transformations import align_time
+
+    x0 = _regular_ds("lat", "lon")  # 00:00
+    x1 = _regular_ds(
+        "lat",
+        "lon",
+        times=xr.date_range("2041-01-01T12:00", periods=5, freq="D"),
+    )
+    with pytest.raises(ValueError, match="times of day differ") as excinfo:
+        align_time(x0, x1)
+    assert "x0: 00:00:00, x1: 12:00:00" in str(excinfo.value)
+
+
+def test_align_time_identical_times_no_warning() -> None:
+    import warnings
+
+    from ml_evaluation.transformations import align_time
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        align_time(_regular_ds("lat", "lon"), _regular_ds("lat", "lon"))
+
+
+def test_align_time_partial_overlap_warning_contents() -> None:
+    """The warning reports counts, the common period, gaps vs span, and 29 Feb."""
+    from ml_evaluation.transformations import align_time
+
+    # x0: 2040-02-26 .. 2040-03-03 (7 steps, with 29 Feb)
+    x0 = _regular_ds(
+        "lat",
+        "lon",
+        times=xr.date_range("2040-02-26", periods=7, freq="D", use_cftime=False),
+    )
+    # x1: noleap 2040-02-27 .. 2040-03-05 (8 steps, no 29 Feb)
+    x1 = _regular_ds(
+        "lat",
+        "lon",
+        times=xr.date_range("2040-02-27", periods=8, freq="D", calendar="noleap"),
+    )
+
+    with pytest.warns(UserWarning) as record:
+        x0_aligned, x1_aligned = align_time(x0, x1)
+
+    msg = str(record[0].message)
+    assert "evaluating on 5 common steps (2040-02-27 to 2040-03-03)" in msg
+    # x0 loses 26 Feb (outside) and 29 Feb (a gap inside the common period)
+    assert (
+        "x0: dropped 2 of 7 steps (1 inside the common period, e.g. 2040-02-29)" in msg
+    )
+    # x1 only loses its tail (4, 5 and 6 Mar)
+    assert "x1: dropped 3 of 8 steps (all outside the common period)" in msg
+    assert "1 dropped steps are 29 Feb" in msg
+    assert "--align-leap-days" in msg
+    assert x0_aligned.sizes["time"] == x1_aligned.sizes["time"] == 5
+
+
+def test_align_time_span_mismatch_no_leap_hint() -> None:
+    """Different spans only: no gap or 29 Feb hint."""
+    from ml_evaluation.transformations import align_time
+
+    x0 = _regular_ds("lat", "lon")  # 2041-01-01 .. 01-05
+    x1 = _regular_ds(
+        "lat", "lon", times=xr.date_range("2041-01-03", periods=5, freq="D")
+    )
+    with pytest.warns(UserWarning) as record:
+        align_time(x0, x1)
+
+    msg = str(record[0].message)
+    assert "evaluating on 3 common steps (2041-01-03 to 2041-01-05)" in msg
+    assert "x0: dropped 2 of 5 steps (all outside the common period)" in msg
+    assert "x1: dropped 2 of 5 steps (all outside the common period)" in msg
+    assert "inside the common period" not in msg
+    assert "29 Feb" not in msg
 
 
 def test_snap_grid_snaps_transposed_2d_coords() -> None:
