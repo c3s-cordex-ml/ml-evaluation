@@ -1734,9 +1734,9 @@ def calc_pdf_metric_nparray(
             dist_out = np.zeros(np.prod(arr0.shape[1:]))
             arr0_flat_2d = arr0.reshape(arr0.shape[0], np.prod(arr0.shape[1:]))
             arr1_flat_2d = arr1.reshape(arr1.shape[0], np.prod(arr1.shape[1:]))
-            for ii in range(np.prod(arr0.shape[1:])):
-                dist_out[ii] = scipy_wasserstein_distance(
-                    arr0_flat_2d[:, ii], arr1_flat_2d[:, ii]
+            for jj in range(np.prod(arr0.shape[1:])):
+                dist_out[jj] = scipy_wasserstein_distance(
+                    arr0_flat_2d[:, jj], arr1_flat_2d[:, jj]
                 )
 
             dist_out = dist_out.reshape(arr0.shape[1:])

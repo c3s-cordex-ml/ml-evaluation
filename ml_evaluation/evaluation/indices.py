@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import TypeVar
 
 import numpy as np
 import xarray as xr
@@ -386,9 +387,10 @@ def ann_max_nday(
     return output
 
 
-def _mask_empty_periods(
-    result: xr.Dataset | xr.DataArray, data: xr.DataArray, freq: str
-) -> xr.Dataset | xr.DataArray:
+_XarrayT = TypeVar("_XarrayT", xr.Dataset, xr.DataArray)
+
+
+def _mask_empty_periods(result: _XarrayT, data: xr.DataArray, freq: str) -> _XarrayT:
     """
     Set periods with no valid input data to NaN.
 
