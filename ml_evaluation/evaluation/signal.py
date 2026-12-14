@@ -55,7 +55,7 @@ import xarray as xr
 from ml_evaluation.evaluation import indices
 from ml_evaluation.evaluation.utils import filter_by_monthseason
 from ml_evaluation.transformations import (
-    SPATIAL_DIM_CANDIDATES,
+    snap_horizontal_coords,
     spatial_dims_present,
 )
 
@@ -210,7 +210,7 @@ def canonicalize_units(ds: xr.Dataset, var: str) -> xr.Dataset:
 
 
 def snap_grid(ref: xr.Dataset, other: xr.Dataset) -> xr.Dataset:
-    """Snap ``other``'s lat/lon coords to ``ref``'s when they are close.
+    """Snap ``other``'s horizontal coords to ``ref``'s when they are close.
 
     Lets field arithmetic (delta_pred - delta_ref) proceed when the two sources
     share a grid up to floating-point noise.
@@ -225,18 +225,11 @@ def snap_grid(ref: xr.Dataset, other: xr.Dataset) -> xr.Dataset:
     Returns
     -------
     xr.Dataset
-        ``other`` with lat/lon aligned to ``ref`` where within tolerance.
+        ``other`` with horizontal coords (any convention, 1-D or 2-D, in
+        either dim order) aligned to ``ref`` where within tolerance;
+        mismatching coords are left as they are.
     """
-    for c in sorted({n for pair in SPATIAL_DIM_CANDIDATES for n in pair}):
-        if c in ref.coords and c in other.coords:
-            rv, ov = ref[c].values, other[c].values
-            if (
-                rv.shape == ov.shape
-                and not np.array_equal(rv, ov)
-                and np.allclose(rv, ov)
-            ):
-                other = other.assign_coords({c: ref[c]})
-    return other
+    return snap_horizontal_coords(ref, other, strict=False)
 
 
 def _drop_extra(da: xr.DataArray, keep: tuple[str, ...]) -> xr.DataArray:

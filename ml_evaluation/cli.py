@@ -438,10 +438,22 @@ def fast(
     # Compute PSD and RALSD including normalised version
     click.echo("Computing Power Spectral Density (PSD) (over lat, lon)...")
     psd_x0, psd_x1 = psd(
-        x0_ds, x1_ds, var=var, season=season, norm_psd=False, cutoff=True
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        norm_psd=False,
+        cutoff=True,
+        method="wavenumber",
     )
     psdnorm_x0, psdnorm_x1 = psd(
-        x0_ds, x1_ds, var=var, season=season, norm_psd=True, cutoff=True
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        norm_psd=True,
+        cutoff=True,
+        method="wavenumber",
     )
 
     click.echo("Computing Radially Averaged Log Spectral Distance (RALSD)...")
@@ -901,11 +913,13 @@ def benchmark(
     # -------------------
 
     click.echo("Computing Power Spectral Density (PSD)...")
-    psd_x0, psd_x1 = psd(x0_ds, x1_single, var=var, season=season)
+    psd_x0, psd_x1 = psd(
+        x0_ds, x1_single, var=var, season=season, fill="mean", method="cordex"
+    )
     click.echo("Computing Radially Averaged Log Spectral Distance (RALSD)...")
     ralsd_val = ralsd(psd_x0, psd_x1, var)
     # Alternative (paper): score per member, then mean over members
-    #   psd_x0, psd_x1 = psd(x0_ds, x1_ds, var=var, season=season)
+    #   psd_x0, psd_x1 = psd(x0_ds, x1_ds, var=var, season=season, fill="mean", method="cordex")
     #   ralsd_val = _mean_members(ralsd(psd_x0, psd_x1, var))
 
     # -------------------

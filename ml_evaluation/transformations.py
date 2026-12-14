@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import xarray as xr
 import pandas as pd
@@ -276,14 +278,193 @@ def standardize_precip_units(ds: xr.Dataset, var: str) -> xr.Dataset:
     return ds
 
 
+def snap_horizontal_coords(
+    ref: xr.Dataset, other: xr.Dataset, *, strict: bool = True
+) -> xr.Dataset:
+    """
+    Check that ``other``'s horizontal coords match ``ref``'s, snapping them if close.
+
+    Every name in :data:`SPATIAL_DIM_CANDIDATES` (lat/lon, latitude/longitude,
+    y/x, rlat/rlon) that is a coordinate of both datasets is compared, 1-D
+    dimension coordinates and 2-D auxiliary coordinates alike. Comparison is by
+    dimension name, so a coordinate stored as (x, y) in ``other`` and (y, x) in
+    ``ref`` is still compared, not skipped.
+
+    Parameters
+    ----------
+    ref : xr.Dataset
+        Reference dataset providing the target coordinates.
+    other : xr.Dataset
+        Dataset whose coordinates are checked and snapped to ``ref``'s.
+    strict : bool, default True
+        If True, raise on any mismatch (no shared horizontal coordinate,
+        different dims or shapes, values not within tolerance). If False,
+        skip mismatching coordinates and snap only those that are close.
+
+    Returns
+    -------
+    xr.Dataset
+        ``other`` with horizontal coords replaced by ``ref``'s where close.
+
+    Raises
+    ------
+    ValueError
+        If ``strict`` and the horizontal coordinates do not match.
+    """
+    names = [
+        c
+        for pair in SPATIAL_DIM_CANDIDATES
+        for c in pair
+        if c in ref.coords and c in other.coords
+    ]
+    if not names:
+        if strict:
+            raise ValueError(
+                "No shared horizontal coordinates between "
+                f"{list(ref.coords)} and {list(other.coords)}"
+            )
+        return other
+
+    for c in names:
+        r, o = ref[c], other[c]
+        if set(r.dims) != set(o.dims):
+            if strict:
+                raise ValueError(f"{c} coordinate dims differ: {r.dims} vs {o.dims}")
+            continue
+        o = o.transpose(*r.dims)
+        if r.shape != o.shape:
+            if strict:
+                raise ValueError(
+                    f"{c} coordinate shapes differ: {r.shape} vs {o.shape}"
+                )
+            continue
+        if np.array_equal(r.values, o.values):
+            continue
+        if not np.allclose(r.values, o.values, equal_nan=True):
+            if strict:
+                raise ValueError(f"{c} coordinates don't match")
+            continue
+        print(f"Warning: {c} coordinates close but needed aligning")
+        # xarray matches dims by name, so other's storage order is kept
+        other = other.assign_coords({c: r})
+    return other
+
+
+def _describe_dropped(name: str, keys: np.ndarray, common: np.ndarray) -> str | None:
+    """One warning line on the time steps of ``keys`` not in ``common``."""
+    dropped = np.setdiff1d(keys, common)
+    if dropped.size == 0:
+        return None
+    # ISO strings with 4-digit years sort chronologically
+    inside = dropped[(dropped > common[0]) & (dropped < common[-1])]
+    line = f"  {name}: dropped {dropped.size} of {keys.size} steps"
+    if inside.size:
+        examples = ", ".join(d[:10] for d in inside[:3])
+        line += f" ({inside.size} inside the common period, e.g. {examples})"
+    else:
+        line += " (all outside the common period)"
+    return line
+
+
+def _time_overlap_message(k0: np.ndarray, k1: np.ndarray, common: np.ndarray) -> str:
+    """Warning text for a partial overlap between the x0 and x1 time steps."""
+    lines = [
+        f"x0 and x1 time steps differ; evaluating on {common.size} common steps "
+        f"({common[0][:10]} to {common[-1][:10]})."
+    ]
+    for name, keys in (("x0", k0), ("x1", k1)):
+        line = _describe_dropped(name, keys, common)
+        if line:
+            lines.append(line)
+    dropped = np.concatenate([np.setdiff1d(k0, common), np.setdiff1d(k1, common)])
+    n_feb29 = sum(d[5:10] == "02-29" for d in dropped)
+    if n_feb29:
+        lines.append(
+            f"  {n_feb29} dropped steps are 29 Feb: x0 and x1 calendars may "
+            "differ; consider --align-leap-days."
+        )
+    return "\n".join(lines)
+
+
+def _no_overlap_message(k0: np.ndarray, k1: np.ndarray) -> str:
+    """Error text when x0 and x1 share no time step, with a time-of-day hint."""
+    msg = (
+        f"x0_ds ({k0[0][:10]} to {k0[-1][:10]}) and x1_ds "
+        f"({k1[0][:10]} to {k1[-1][:10]}) have no overlapping time steps."
+    )
+    days0 = np.unique([k[:10] for k in k0])
+    days1 = np.unique([k[:10] for k in k1])
+    if np.intersect1d(days0, days1).size:
+        msg += (
+            f" The dates overlap but the times of day differ (x0: {k0[0][11:]}, "
+            f"x1: {k1[0][11:]}); check the time-of-day convention."
+        )
+    return msg
+
+
+def align_time(x0_ds: xr.Dataset, x1_ds: xr.Dataset) -> tuple[xr.Dataset, xr.Dataset]:
+    """
+    Subset both datasets to their common time steps, whatever the time type.
+
+    Time steps are matched on their ISO timestamp string, so a cftime axis
+    and a datetime64 axis can be intersected. When the two time indexes still
+    differ in type or calendar afterwards, x1_ds is given x0_ds's time
+    coordinate so that arithmetic between them aligns.
+
+    If either dataset loses time steps, a ``UserWarning`` reports how many
+    were dropped from each, the common period evaluated, whether dropped
+    steps fall inside that period (gaps) or outside it (different spans),
+    and flags dropped 29 Feb steps as a likely calendar mismatch.
+
+    Parameters
+    ----------
+    x0_ds, x1_ds : xr.Dataset
+        Datasets with a ``time`` dimension.
+
+    Returns
+    -------
+    tuple of xr.Dataset
+        ``(x0_ds, x1_ds)`` restricted to their common time steps.
+
+    Raises
+    ------
+    ValueError
+        If the datasets share no time step.
+    """
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    k0 = x0_ds["time"].dt.strftime(fmt).values
+    k1 = x1_ds["time"].dt.strftime(fmt).values
+    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
+    if common.size == 0:
+        raise ValueError(_no_overlap_message(k0, k1))
+    if common.size < k0.size or common.size < k1.size:
+        warnings.warn(_time_overlap_message(k0, k1, common), UserWarning, stacklevel=2)
+    if not np.array_equal(i0, np.arange(k0.size)):
+        x0_ds = x0_ds.isel(time=i0)
+    if not np.array_equal(i1, np.arange(k1.size)):
+        x1_ds = x1_ds.isel(time=i1)
+    if (
+        type(x0_ds.indexes["time"]) is not type(x1_ds.indexes["time"])
+        or x0_ds["time"].dt.calendar != x1_ds["time"].dt.calendar
+    ):
+        print(
+            "Warning: time coordinate types/calendars differ; "
+            "using x0_ds's time coordinate"
+        )
+        x1_ds = x1_ds.assign_coords(time=x0_ds["time"])
+    return x0_ds, x1_ds
+
+
 def align_dims(x0_ds, x1_ds, member=None):
     """
-    Align x0_ds and x1_ds along lat/lon and time, and detect a member dimension.
+    Align x0_ds and x1_ds horizontally and in time, and detect a member dimension.
 
-    - Verifies lat/lon coordinates match (exactly or within tolerance), and
-      snaps x1_ds's coords to x0_ds's if they're only "close".
+    - Verifies the horizontal coordinates match (exactly or within tolerance),
+      whatever their naming convention (see :func:`snap_horizontal_coords`),
+      and snaps x1_ds's coords to x0_ds's if they're only "close".
     - Subsets both datasets to their common time steps, so the returned
-      datasets are time-aligned.
+      datasets are time-aligned, even if one uses cftime and the other
+      datetime64 (see :func:`align_time`).
     - Detects an extra "member"-like dimension in x1_ds relative to x0_ds
       and standardizes its coordinate/name to "member".
     - Optionally subsets x1_ds to a single member (by position), or
@@ -314,30 +495,13 @@ def align_dims(x0_ds, x1_ds, member=None):
         Name of the standardized member dimension in x1_ds, if any.
     """
 
-    # Check that lat and lon coords exactly match
-    x1_lat = x1_ds.lat.transpose(*x0_ds.lat.dims, missing_dims="ignore")
-    x1_lon = x1_ds.lon.transpose(*x0_ds.lon.dims, missing_dims="ignore")
-    CheckEqual = np.array_equal(x0_ds.lat.values, x1_lat.values) and np.array_equal(
-        x0_ds.lon.values, x1_lon.values
-    )
-    CheckClose = np.allclose(x0_ds.lat.values, x1_lat.values) and np.allclose(
-        x0_ds.lon.values, x1_lon.values
-    )
-    if not CheckEqual and not CheckClose:
-        raise ValueError("lat and/or lon coordinates don't match")
-    if not CheckEqual and CheckClose:
-        print("Warning: lat and/or lon coordinates close but needed aligning")
-        x1_ds = x1_ds.assign_coords(lat=x0_ds.lat, lon=x0_ds.lon)
+    # Check horizontal coords match (any naming convention, 1-D and 2-D),
+    # snapping x1_ds's to x0_ds's where they are only close
+    x1_ds = snap_horizontal_coords(x0_ds, x1_ds, strict=True)
 
     # Align time steps: subset both datasets to their common times
     if "time" in x0_ds.dims and "time" in x1_ds.dims:
-        common_times = np.intersect1d(x0_ds.time.values, x1_ds.time.values)
-        if common_times.size == 0:
-            raise ValueError("x0_ds and x1_ds have no overlapping time steps")
-        if not np.array_equal(x0_ds.time.values, common_times):
-            x0_ds = x0_ds.sel(time=common_times)
-        if not np.array_equal(x1_ds.time.values, common_times):
-            x1_ds = x1_ds.sel(time=common_times)
+        x0_ds, x1_ds = align_time(x0_ds, x1_ds)
 
     # Spot member dimension name if exists
     member_dim = None
