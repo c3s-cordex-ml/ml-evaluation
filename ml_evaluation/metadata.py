@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 import xarray as xr
 
+import ml_evaluation
+
 
 @dataclass(frozen=True)
 class MetricMetadata:
@@ -800,13 +802,14 @@ def build_global_attrs() -> dict[str, str]:
     Returns
     -------
     dict[str, str]
-        Global attributes including ``Conventions``, ``source``, and
-        ``creation_date`` in ISO 8601 UTC format.
+        Global attributes including ``Conventions``, ``source``, ``version``,
+        and ``creation_date`` in ISO 8601 UTC format.
     """
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "Conventions": "CF-1.8",
         "source": "ml-evaluation",
+        "version": ml_evaluation.__version__,
         "creation_date": timestamp,
     }
 
