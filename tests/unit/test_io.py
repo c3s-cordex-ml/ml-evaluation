@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+import warnings
 import pytest
 import numpy as np
 import xarray as xr
@@ -12,7 +13,7 @@ from ml_evaluation.io import load_dataset
 
 def test_load_dataset_no_align(tmp_path: pathlib.Path) -> None:
     """
-    Test loading a NetCDF dataset without calendar alignment.
+    Test loading a NetCDF dataset round-trips it unchanged.
 
     Parameters
     ----------
@@ -31,27 +32,12 @@ def test_load_dataset_no_align(tmp_path: pathlib.Path) -> None:
     file_path = tmp_path / "test.nc"
     ds.to_netcdf(file_path)
 
-    loaded = load_dataset(str(file_path), align_leap_days=None)
+    loaded = load_dataset(str(file_path))
     xr.testing.assert_identical(ds, loaded)
 
 
-def test_load_dataset_align_leap_days(tmp_path: pathlib.Path) -> None:
-    """
-    Test loading a NetCDF dataset with calendar alignment.
-
-    Converts a no-leap calendar dataset containing leap years to a
-    standard calendar by inserting and filling February 29th.
-
-    Parameters
-    ----------
-    tmp_path : pathlib.Path
-        Fixture providing a temporary directory.
-
-    Returns
-    -------
-    None
-    """
-    # 2020 is a leap year, noleap calendar does not have Feb 29th
+def test_load_dataset_keeps_calendar(tmp_path: pathlib.Path) -> None:
+    """Loading leaves a no-leap calendar as it is: no 29 February is added."""
     times = xr.date_range("2020-02-27", "2020-03-02", calendar="noleap", freq="D")
     ds = xr.Dataset(
         {"temp": (["time"], np.arange(len(times), dtype=float))},
@@ -60,18 +46,27 @@ def test_load_dataset_align_leap_days(tmp_path: pathlib.Path) -> None:
     file_path = tmp_path / "noleap.nc"
     ds.to_netcdf(file_path)
 
-    loaded = load_dataset(str(file_path), align_leap_days="fill")
+    loaded = load_dataset(str(file_path))
 
-    # The loaded dataset should now have a standard calendar with 5 timestamps (including Feb 29)
-    assert len(loaded.time) == 5
-    assert "2020-02-29" in loaded.time.dt.strftime("%Y-%m-%d").values
+    assert loaded.time.dt.calendar == "noleap"
+    assert loaded.sizes["time"] == 4
 
-    # Temp value for Feb 29 should be forward-filled from Feb 28
-    # Times index in noleap: 2020-02-27 (idx 0), 2020-02-28 (idx 1), 2020-03-01 (idx 2), 2020-03-02 (idx 3)
-    # The temperature on Feb 28 is 1.0. So Feb 29 should also be 1.0.
-    temp_values = loaded["temp"].values
-    expected = np.array([0.0, 1.0, 1.0, 2.0, 3.0])
-    np.testing.assert_array_equal(temp_values, expected)
+
+def test_load_dataset_relabels_missing_leap_days(tmp_path: pathlib.Path) -> None:
+    """A "standard" file whose 29 February was removed loads as noleap."""
+    times = xr.date_range("2020-02-27", "2020-03-02", freq="D", use_cftime=False)
+    times = times[~((times.month == 2) & (times.day == 29))]
+    ds = xr.Dataset(
+        {"temp": (["time"], np.arange(len(times), dtype=float))},
+        coords={"time": times},
+    )
+    file_path = tmp_path / "no_feb29.nc"
+    ds.to_netcdf(file_path)
+
+    loaded = load_dataset(str(file_path))
+
+    assert loaded.time.dt.calendar == "noleap"
+    np.testing.assert_array_equal(loaded.temp.values, ds.temp.values)
 
 
 def test_write_zarr(tmp_path: pathlib.Path) -> None:
@@ -304,3 +299,62 @@ def test_load_dataset_glob_2d_spatial_coords(tmp_path: pathlib.Path) -> None:
     assert loaded.indexes["time"].is_monotonic_increasing
     assert loaded["y"].dims == ("y", "x")
     np.testing.assert_array_equal(loaded["y"].values, lat2d)
+
+
+def _write_daily(path: pathlib.Path, start: str, end: str, calendar: str) -> None:
+    """Write a daily ``tas`` series from ``start`` to ``end`` in ``calendar``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    times = xr.date_range(start, end, freq="D", calendar=calendar, use_cftime=True)
+    xr.Dataset(
+        {"tas": (["time"], np.zeros(len(times)))}, coords={"time": times}
+    ).to_netcdf(path)
+
+
+@pytest.mark.parametrize(
+    ("calendar", "end"),
+    [("standard", "2081-12-31"), ("noleap", "2081-12-31"), ("360_day", "2081-12-30")],
+)
+def test_load_dataset_whole_years_no_warning(
+    tmp_path: pathlib.Path, calendar: str, end: str
+) -> None:
+    """Whole calendar years, in any calendar, raise no incomplete-year warning."""
+    _write_daily(tmp_path / "tas.nc", "2080-01-01", end, calendar)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        load_dataset(str(tmp_path / "tas.nc"))
+
+
+@pytest.mark.parametrize("calendar", ["standard", "360_day"])
+def test_load_dataset_warns_incomplete_years(
+    tmp_path: pathlib.Path, calendar: str
+) -> None:
+    """A series ending before the end of its last year is reported."""
+    _write_daily(tmp_path / "tas.nc", "2080-01-01", "2099-11-30", calendar)
+
+    with pytest.warns(UserWarning, match="incomplete calendar years") as record:
+        load_dataset(str(tmp_path / "tas.nc"))
+
+    message = str(record[0].message)
+    assert "2099 (2099-01-01 to 2099-11-30)" in message
+    assert "2080 (" not in message
+
+
+def test_load_dataset_warns_incomplete_first_year(tmp_path: pathlib.Path) -> None:
+    """A series starting after 1 January is reported for its first year."""
+    _write_daily(tmp_path / "tas.nc", "2080-03-01", "2081-12-31", "standard")
+
+    with pytest.warns(UserWarning, match=r"2080 \(2080-03-01 to 2080-12-31\)"):
+        load_dataset(str(tmp_path / "tas.nc"))
+
+
+def test_load_dataset_glob_whole_year_periods_no_warning(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Separate periods of whole years combined by a glob raise no warning."""
+    _write_daily(tmp_path / "a" / "tas.nc", "2041-01-01", "2041-12-31", "noleap")
+    _write_daily(tmp_path / "b" / "tas.nc", "2080-01-01", "2080-12-31", "noleap")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        load_dataset(str(tmp_path / "*" / "tas.nc"))

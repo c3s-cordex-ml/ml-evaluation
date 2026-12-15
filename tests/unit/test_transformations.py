@@ -6,52 +6,258 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import xarray as xr
-from ml_evaluation.transformations import align_calendar, standardize_precip_units
+from ml_evaluation.transformations import (
+    CALENDAR_DAYS_PER_YEAR,
+    align_calendar,
+    relabel_missing_leap_days,
+    standardize_precip_units,
+)
 
 
-def test_align_calendar_no_align() -> None:
-    """
-    Test align_calendar function when align_leap_days is None.
-
-    Returns
-    -------
-    None
-    """
-    times = xr.date_range("2020-02-27", "2020-03-02", calendar="standard", freq="D")
-    ds = xr.Dataset(
-        {"temp": (["time"], np.arange(len(times), dtype=float))},
-        coords={"time": times},
+def _daily_ds(start: str, end: str, calendar: str, **kwargs) -> xr.Dataset:
+    """Daily ``temp`` series whose values are the day of the month."""
+    times = xr.date_range(start, end, freq="D", calendar=calendar, **kwargs)
+    return xr.Dataset(
+        {"temp": (["time"], times.day.astype(float))}, coords={"time": times}
     )
-    aligned = align_calendar(ds, align_leap_days=None)
-    xr.testing.assert_identical(ds, aligned)
 
 
-def test_align_calendar_align_leap_days() -> None:
-    """
-    Test align_calendar function when align_leap_days is "fill".
+def _dates(ds: xr.Dataset) -> list[str]:
+    return list(ds.time.dt.strftime("%Y-%m-%d").values)
 
-    Converts a no-leap calendar dataset to a standard calendar and
-    verifies that February 29th is added and forward-filled.
 
-    Returns
-    -------
-    None
-    """
-    times = xr.date_range("2020-02-27", "2020-03-02", calendar="noleap", freq="D")
-    ds = xr.Dataset(
-        {"temp": (["time"], np.arange(len(times), dtype=float))},
-        coords={"time": times},
+@pytest.mark.parametrize(
+    ("cal_a", "cal_b", "target"),
+    [
+        ("standard", "noleap", "noleap"),
+        ("standard", "360_day", "360_day"),
+        ("noleap", "360_day", "360_day"),
+        ("all_leap", "standard", "standard"),
+    ],
+)
+@pytest.mark.parametrize("swap", [False, True])
+def test_align_calendar_converts_to_shortest(
+    cal_a: str, cal_b: str, target: str, swap: bool
+) -> None:
+    """Both datasets end up in the calendar with the fewest days per year."""
+    x0 = _daily_ds("2020-01-01", "2020-12-30", cal_a, use_cftime=True)
+    x1 = _daily_ds("2020-01-01", "2020-12-30", cal_b, use_cftime=True)
+    if swap:
+        x0, x1 = x1, x0
+
+    x0_aligned, x1_aligned = align_calendar(x0, x1)
+
+    # Converting to "standard" yields datetime64, reported as proleptic_gregorian
+    days = CALENDAR_DAYS_PER_YEAR[target]
+    assert CALENDAR_DAYS_PER_YEAR[x0_aligned.time.dt.calendar] == days
+    assert CALENDAR_DAYS_PER_YEAR[x1_aligned.time.dt.calendar] == days
+    # The dataset already in the target calendar is returned untouched
+    untouched = x0 if x0.time.dt.calendar == target else x1
+    result = x0_aligned if untouched is x0 else x1_aligned
+    xr.testing.assert_identical(result, untouched)
+
+
+def test_align_calendar_standard_to_noleap_drops_feb29() -> None:
+    """A datetime64 (standard) axis loses 29 Feb; other values stay on their date."""
+    x0 = _daily_ds("2020-02-27", "2020-03-02", "standard", use_cftime=False)
+    x1 = _daily_ds("2020-02-27", "2020-03-02", "noleap")
+
+    x0_aligned, _ = align_calendar(x0, x1)
+
+    expected = ["2020-02-27", "2020-02-28", "2020-03-01", "2020-03-02"]
+    assert _dates(x0_aligned) == expected
+    np.testing.assert_array_equal(x0_aligned.temp.values, [27.0, 28.0, 1.0, 2.0])
+
+
+@pytest.mark.parametrize(
+    ("calendar", "use_cftime", "n_days"),
+    [("standard", False, 366), ("noleap", True, 365)],
+)
+def test_align_calendar_daily_to_360_day_has_no_missing_days(
+    calendar: str, use_cftime: bool, n_days: int
+) -> None:
+    """Daily data converted to 360_day (align_on="year") fills every 360-day date."""
+    x0 = _daily_ds("2020-01-01", "2020-12-31", calendar, use_cftime=use_cftime)
+    x1 = _daily_ds("2020-01-01", "2020-12-30", "360_day")
+    assert x0.sizes["time"] == n_days
+
+    x0_aligned, _ = align_calendar(x0, x1)
+
+    assert x0_aligned.time.dt.calendar == "360_day"
+    assert _dates(x0_aligned) == _dates(x1)
+    # Days are dropped, never moved out of order or duplicated
+    assert np.all(np.diff(x0_aligned.time.dt.dayofyear.values) == 1)
+
+
+def test_align_calendar_warns_on_conversion() -> None:
+    """The conversion warning names the datasets, the method and paired tests."""
+    x0 = _daily_ds("2020-01-01", "2020-12-30", "360_day")
+    x1 = _daily_ds("2020-01-01", "2020-12-31", "noleap")
+
+    with pytest.warns(UserWarning) as record:
+        align_calendar(x0, x1)
+
+    assert len(record) == 1
+    msg = str(record[0].message)
+    assert "x1 was converted from the 'noleap' to the '360_day' calendar of x0" in msg
+    assert "align_on='year': 5 of 365 time steps dropped" in msg
+    assert "moved by up to 3 days" in msg
+    assert "paired tests" in msg and "may not be suitable" in msg
+
+
+def test_align_calendar_no_warning_without_conversion() -> None:
+    import warnings
+
+    x0 = _daily_ds("2020-02-27", "2020-03-02", "standard", use_cftime=True)
+    x1 = _daily_ds("2020-02-27", "2020-03-02", "standard", use_cftime=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        align_calendar(x0, x1)
+
+
+def test_align_calendar_monthly_to_360_day_keeps_dates() -> None:
+    """Monthly stamps keep their day and month (align_on="date")."""
+    times = xr.date_range("2020-01-01", periods=12, freq="MS", use_cftime=False)
+    x0 = xr.Dataset({"temp": (["time"], np.arange(12.0))}, coords={"time": times})
+    x1 = _daily_ds("2020-01-01", "2020-01-05", "360_day")
+
+    x0_aligned, _ = align_calendar(x0, x1)
+
+    assert x0_aligned.time.dt.calendar == "360_day"
+    assert _dates(x0_aligned) == [f"2020-{m:02d}-01" for m in range(1, 13)]
+
+
+@pytest.mark.parametrize(
+    ("cal_a", "cal_b"),
+    [("standard", "standard"), ("standard", "proleptic_gregorian")],
+)
+def test_align_calendar_same_length_unchanged(cal_a: str, cal_b: str) -> None:
+    """Calendars of equal length (incl. cftime vs datetime64) are not converted."""
+    x0 = _daily_ds("2020-02-27", "2020-03-02", cal_a, use_cftime=True)
+    x1 = _daily_ds("2020-02-27", "2020-03-02", cal_b, use_cftime=False)
+
+    x0_aligned, x1_aligned = align_calendar(x0, x1)
+
+    xr.testing.assert_identical(x0_aligned, x0)
+    xr.testing.assert_identical(x1_aligned, x1)
+
+
+def test_align_calendar_without_time_unchanged() -> None:
+    """Datasets without a time dimension (e.g. day-of-year thresholds) pass through."""
+    x0 = xr.Dataset({"q": (["dayofyear"], np.arange(366.0))})
+    x1 = _daily_ds("2020-01-01", "2020-01-05", "360_day")
+
+    x0_aligned, x1_aligned = align_calendar(x0, x1)
+
+    xr.testing.assert_identical(x0_aligned, x0)
+    xr.testing.assert_identical(x1_aligned, x1)
+
+
+def _drop_feb29(ds: xr.Dataset) -> xr.Dataset:
+    return ds.sel(time=~((ds.time.dt.month == 2) & (ds.time.dt.day == 29)))
+
+
+@pytest.mark.parametrize("calendar", ["standard", "gregorian", "julian"])
+@pytest.mark.parametrize("use_cftime", [False, True])
+def test_relabel_missing_leap_days_converts(calendar: str, use_cftime: bool) -> None:
+    """A leap-day calendar with 29 Feb removed becomes noleap, values unchanged."""
+    if calendar == "julian" and not use_cftime:
+        pytest.skip("datetime64 is always proleptic_gregorian")
+    ds = _drop_feb29(
+        _daily_ds("2020-02-27", "2020-03-02", calendar, use_cftime=use_cftime)
     )
-    aligned = align_calendar(ds, align_leap_days="fill")
 
-    # The aligned dataset should now have a standard calendar with 5 timestamps (including Feb 29)
-    assert len(aligned.time) == 5
-    assert "2020-02-29" in aligned.time.dt.strftime("%Y-%m-%d").values
+    relabelled = relabel_missing_leap_days(ds)
 
-    # Temp value for Feb 29 should be forward-filled from Feb 28
-    temp_values = aligned["temp"].values
-    expected = np.array([0.0, 1.0, 1.0, 2.0, 3.0])
-    np.testing.assert_array_equal(temp_values, expected)
+    assert relabelled.time.dt.calendar == "noleap"
+    assert _dates(relabelled) == _dates(ds)
+    np.testing.assert_array_equal(relabelled.temp.values, ds.temp.values)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "calendar", "drop"),
+    [
+        ("2020-02-27", "2020-03-02", "standard", False),  # 29 Feb present
+        ("2021-02-27", "2021-03-02", "standard", True),  # not a leap year
+        ("2020-03-01", "2020-03-05", "standard", True),  # 28 Feb not covered
+        ("2020-02-27", "2020-03-02", "noleap", False),  # already noleap
+        ("2020-02-27", "2020-03-02", "360_day", False),  # not a leap-day calendar
+    ],
+)
+def test_relabel_missing_leap_days_unchanged(
+    start: str, end: str, calendar: str, drop: bool
+) -> None:
+    ds = _daily_ds(start, end, calendar, use_cftime=True)
+    if drop:
+        ds = _drop_feb29(ds)
+    xr.testing.assert_identical(relabel_missing_leap_days(ds), ds)
+
+
+def test_relabel_missing_leap_days_mixed_years_unchanged() -> None:
+    """29 Feb present in one leap year but not another: not relabelled."""
+    ds = _daily_ds("2020-01-01", "2024-12-31", "standard", use_cftime=False)
+    ds = ds.sel(time=ds.time != np.datetime64("2024-02-29"))
+    xr.testing.assert_identical(relabel_missing_leap_days(ds), ds)
+
+
+def test_align_calendar_standard_without_feb29() -> None:
+    """A "standard" file with no 29 Feb is relabelled first, so no gap appears."""
+    x0 = _drop_feb29(_daily_ds("2020-02-27", "2020-03-02", "standard"))
+    x1 = _daily_ds("2020-02-27", "2020-03-02", "standard", use_cftime=False)
+
+    x0_aligned, x1_aligned = align_calendar(x0, x1)
+
+    assert x0_aligned.time.dt.calendar == x1_aligned.time.dt.calendar == "noleap"
+    assert _dates(x0_aligned) == _dates(x1_aligned)
+
+
+def test_align_dims_standard_vs_360_day() -> None:
+    """Whole years of standard and 360_day data align with no step dropped."""
+    from ml_evaluation.transformations import align_dims
+
+    x0 = _regular_ds(
+        "lat",
+        "lon",
+        times=xr.date_range("2040-01-01", "2041-12-31", freq="D", use_cftime=False),
+    )
+    x1 = _regular_ds(
+        "lat",
+        "lon",
+        times=xr.date_range("2040-01-01", "2041-12-30", freq="D", calendar="360_day"),
+    )
+
+    with pytest.warns(UserWarning) as record:
+        x0_aligned, x1_aligned, _ = align_dims(x0, x1)
+
+    # A single warning, about the conversion; no "time steps differ" part
+    assert len(record) == 1
+    msg = str(record[0].message)
+    assert "x0 was converted from the 'proleptic_gregorian' to the '360_day'" in msg
+    assert "align_on='year': 11 of 731 time steps dropped" in msg
+    assert "paired tests" in msg
+    assert "time steps differ" not in msg
+    assert x0_aligned.time.dt.calendar == x1_aligned.time.dt.calendar == "360_day"
+    assert x0_aligned.sizes["time"] == x1_aligned.sizes["time"] == 720
+    xr.testing.assert_identical(x1_aligned, x1)
+
+
+def test_align_time_feb29_outside_common_period_no_leap_hint() -> None:
+    """A 29 Feb lost only because the spans differ is not a calendar hint."""
+    from ml_evaluation.transformations import align_time
+
+    x0 = _regular_ds(
+        "lat",
+        "lon",
+        times=xr.date_range("2040-02-20", periods=5, freq="D", use_cftime=False),
+    )
+    x1 = _regular_ds(
+        "lat",
+        "lon",
+        times=xr.date_range("2040-02-20", "2040-03-01", freq="D", use_cftime=False),
+    )
+    with pytest.warns(UserWarning) as record:
+        align_time(x0, x1)
+    assert "29 Feb" not in str(record[0].message)
 
 
 def _precip_ds(values_mmday: np.ndarray, units: str | None, flux: bool) -> xr.Dataset:
@@ -270,8 +476,16 @@ def test_align_dims_mixed_cftime_datetime64() -> None:
         times=xr.date_range("2040-02-28", periods=5, freq="D", use_cftime=False),
     )  # Feb 28, Feb 29, Mar 1, Mar 2, Mar 3
 
-    with pytest.warns(UserWarning, match="time steps differ"):
+    with pytest.warns(UserWarning) as record:
         x0_aligned, x1_aligned, _ = align_dims(x0, x1)
+
+    # The calendar warning also lists the steps dropped afterwards
+    assert len(record) == 1
+    msg = str(record[0].message)
+    assert msg.startswith("x1 was converted from the 'proleptic_gregorian'")
+    assert "align_on='date': 1 of 5 time steps dropped" in msg
+    assert "paired tests" in msg
+    assert "time steps differ; evaluating on 3 common steps" in msg
 
     expected = ["2040-02-28", "2040-03-01", "2040-03-02"]
     assert list(x0_aligned.time.dt.strftime("%Y-%m-%d").values) == expected
@@ -348,7 +562,7 @@ def test_align_time_partial_overlap_warning_contents() -> None:
     # x1 only loses its tail (4, 5 and 6 Mar)
     assert "x1: dropped 3 of 8 steps (all outside the common period)" in msg
     assert "1 dropped steps are 29 Feb" in msg
-    assert "--align-leap-days" in msg
+    assert "one dataset may lack leap days" in msg
     assert x0_aligned.sizes["time"] == x1_aligned.sizes["time"] == 5
 
 

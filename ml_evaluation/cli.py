@@ -86,7 +86,6 @@ def _merge_var2(
     path: str,
     var: str,
     var2: str,
-    align_leap_days: str | None,
     use_dask: bool,
 ) -> xr.Dataset:
     """
@@ -102,8 +101,6 @@ def _merge_var2(
         Name of the first variable (kept from ``ds``).
     var2 : str
         Name of the second variable (taken from ``path``).
-    align_leap_days : str | None
-        Passed to ``load_dataset``.
     use_dask : bool
         Whether to load ``path`` with Dask chunking.
 
@@ -117,9 +114,7 @@ def _merge_var2(
     ValueError
         If the coordinates of the two files do not match exactly.
     """
-    ds2 = load_dataset(
-        path, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    ds2 = load_dataset(path, chunks="auto" if use_dask else None)
     return xr.merge(
         [ds[[var]], ds2[[var2]]],
         join="exact",
@@ -207,12 +202,6 @@ def main() -> None:
     help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Option to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--member-num",
     type=int,
     default=None,
@@ -236,7 +225,6 @@ def fast(
     var: str,
     output: str,
     season: str | None,
-    align_leap_days: str | None,
     member_num: int | None,
     force_load: bool,
     use_dask: bool,
@@ -259,8 +247,6 @@ def fast(
         Directory, file prefix, or final Zarr store path.
     season : str | None
         Optional season or month standard name.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     member_num : int | None
         Option to evaluate a single member or the ensemble mean.
         - member == -1 : compute the ensemble mean over all members.
@@ -283,14 +269,10 @@ def fast(
 
     click.echo(f"Running fast-track evaluation for variable '{var}'...")
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(
-        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
 
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(
-        x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
 
     x0_ds = x0_ds[[var]]
     x1_ds = x1_ds[[var]]
@@ -719,12 +701,6 @@ def fast(
     help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Options to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--max-members",
     type=click.IntRange(min=1),
     default=5,
@@ -752,7 +728,6 @@ def benchmark(
     var: str,
     output: str,
     season: str | None,
-    align_leap_days: str | None,
     max_members: int,
     force_load: bool,
     use_dask: bool,
@@ -773,8 +748,6 @@ def benchmark(
         Directory, file prefix, or final Zarr store path.
     season : str | None
         Optional season or month standard name.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     max_members : int
         Maximum number of ensemble members (randomly selected) used when x1 is
         an ensemble. Use 1 to evaluate a single random member.
@@ -808,13 +781,9 @@ def benchmark(
 
     click.echo(f"Running benchmark evaluation for variable '{var}'...")
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(
-        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )[[var]]
+    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)[[var]]
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(
-        x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )[[var]]
+    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)[[var]]
 
     # Ensemble size
     extra_dims = set(x1_ds.dims) - set(x0_ds.dims)
@@ -1066,12 +1035,6 @@ def benchmark(
     "(the month store always spans all 12 months).",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Option to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--member-num",
     type=int,
     default=None,
@@ -1095,7 +1058,6 @@ def signal(
     var: str,
     output: str,
     season: str | None,
-    align_leap_days: str | None,
     member_num: int | None,
     force_load: bool,
     use_dask: bool,
@@ -1125,8 +1087,6 @@ def signal(
         Directory, file prefix, or final Zarr store path.
     season : str | None
         Optional season/month for the field/series/float metrics.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     member_num : int | None
         Option to evaluate a single member or the ensemble mean of the source.
         - member == -1 : compute the ensemble mean over all members.
@@ -1151,13 +1111,9 @@ def signal(
     click.echo(f"Running climate-change-signal workflow for variable '{var}'...")
     chunks = "auto" if use_dask else None
     click.echo(f"Loading hist: {hist}")
-    hist_ds = canonicalize_units(
-        load_dataset(hist, align_leap_days=align_leap_days, chunks=chunks)[[var]], var
-    )
+    hist_ds = canonicalize_units(load_dataset(hist, chunks=chunks)[[var]], var)
     click.echo(f"Loading fut: {fut}")
-    fut_ds = canonicalize_units(
-        load_dataset(fut, align_leap_days=align_leap_days, chunks=chunks)[[var]], var
-    )
+    fut_ds = canonicalize_units(load_dataset(fut, chunks=chunks)[[var]], var)
     # Optionally reduce a member dimension (select one member); member == -1 or
     # None fall through to the ensemble mean taken inside compute_signal.
     hist_ds = _select_member(hist_ds, var, member_num)
@@ -1238,12 +1194,6 @@ def signal(
     help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Option to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--member-num",
     type=int,
     default=None,
@@ -1267,7 +1217,6 @@ def slow(
     var: str,
     output: str,
     season: str | None,
-    align_leap_days: str | None,
     member_num: int | None,
     force_load: bool,
     use_dask: bool,
@@ -1291,8 +1240,6 @@ def slow(
         Directory, file prefix, or final Zarr store path.
     season : str | None
         Optional season or month standard name.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     member_num : int | None
         Option to evaluate a single member or the ensemble mean.
         - member == -1 : compute the ensemble mean over all members.
@@ -1315,13 +1262,9 @@ def slow(
 
     click.echo(f"Running slow-track evaluation for variable '{var}'...")
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(
-        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(
-        x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
 
     x0_ds = x0_ds[[var]]
     x1_ds = x1_ds[[var]]
@@ -2092,12 +2035,6 @@ def slow(
     help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Option to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--member-num",
     type=int,
     default=None,
@@ -2124,7 +2061,6 @@ def multivar(
     var2: str,
     output: str,
     season: str | None,
-    align_leap_days: str | None,
     member_num: int | None,
     force_load: bool,
     use_dask: bool,
@@ -2155,8 +2091,6 @@ def multivar(
         Directory, file prefix, or final Zarr store path.
     season : str | None
         Optional season or month standard name.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     member_num : int | None
         Option to evaluate a single member or the ensemble mean.
         - member == -1 : compute the ensemble mean over all members.
@@ -2179,21 +2113,17 @@ def multivar(
 
     click.echo(f"Running multi-variate evaluation for variables '{var}', '{var2}'...")
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(
-        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(
-        x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
 
     # Optionally read var2 from separate files
     if x0_var2 is not None:
         click.echo(f"Loading reference for {var2}: {x0_var2}")
-        x0_ds = _merge_var2(x0_ds, x0_var2, var, var2, align_leap_days, use_dask)
+        x0_ds = _merge_var2(x0_ds, x0_var2, var, var2, use_dask)
     if x1_var2 is not None:
         click.echo(f"Loading prediction for {var2}: {x1_var2}")
-        x1_ds = _merge_var2(x1_ds, x1_var2, var, var2, align_leap_days, use_dask)
+        x1_ds = _merge_var2(x1_ds, x1_var2, var, var2, use_dask)
 
     # Keep only the two variables of interest (coords are retained)
     x0_ds = x0_ds[[var, var2]]
@@ -2607,12 +2537,6 @@ def _stack_over_n_members(bundles: list[dict], sizes: list[int]) -> dict:
     help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Option to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--n-members",
     type=str,
     default=None,
@@ -2638,7 +2562,6 @@ def prob(
     var: str,
     output: str,
     season: str | None,
-    align_leap_days: str | None,
     n_members: str | None,
     force_load: bool,
     use_dask: bool,
@@ -2661,8 +2584,6 @@ def prob(
         Directory, file prefix, or final Zarr store path.
     season : str | None
         Optional season or month standard name.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     n_members : str | None
         Option to score sub-ensembles: a comma-separated list of sizes (e.g.
         "2,4,6,8,10"), each scored on the first N members of x1 by position, so
@@ -2691,13 +2612,9 @@ def prob(
 
     click.echo(f"Running probabilistic evaluation for variable '{var}'...")
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(
-        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(
-        x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
 
     x0_ds = x0_ds[[var]]
     x1_ds = x1_ds[[var]]
@@ -2817,12 +2734,6 @@ def prob(
     "if False, compute a separate threshold per member.",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Option to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--force-load",
     type=bool,
     default=False,
@@ -2840,7 +2751,6 @@ def cdquantiles(
     output: str,
     member_dim: str | None,
     pool_members: bool,
-    align_leap_days: str | None,
     force_load: bool,
     use_dask: bool,
 ) -> None:
@@ -2865,8 +2775,6 @@ def cdquantiles(
         If True, pool all members into one threshold field; if False, compute
         one threshold field per member. Ignored when there is no "member"
         dimension.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     force_load : bool
         Option to load data into memory for quick testing of small datasets.
     use_dask : bool
@@ -2886,9 +2794,7 @@ def cdquantiles(
         f"Running calendar day extreme threshold computation for variable '{var}'..."
     )
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(
-        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
 
     x0_ds = x0_ds[[var]]
 
@@ -2981,12 +2887,6 @@ def cdquantiles(
     help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Option to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--member-num",
     type=int,
     default=None,
@@ -3014,7 +2914,6 @@ def cdextremes(
     thresh_path_pred_90p: str | None,
     thresh_path_pred_10p: str | None,
     season: str | None,
-    align_leap_days: str | None,
     member_num: int | None,
     force_load: bool,
     use_dask: bool,
@@ -3049,8 +2948,6 @@ def cdextremes(
         Separate file if use prediction based 10% threshold for prediction.
     season : str | None
         Optional season or month standard name.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     member_num : int | None
         Option to evaluate a single member or the ensemble mean.
         - member == -1 : compute the ensemble mean over all members.
@@ -3075,13 +2972,9 @@ def cdextremes(
         f"Running evaluation wrt calendar day thresholds for variable '{var}'..."
     )
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(
-        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(
-        x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
 
     x0_ds = x0_ds[[var]]
     x1_ds = x1_ds[[var]]
@@ -3369,12 +3262,6 @@ def cdextremes(
     help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
 )
 @click.option(
-    "--align-leap-days",
-    type=str,
-    default=None,
-    help="Option to align datasets to standard calendar by filling missing leap days.",
-)
-@click.option(
     "--member-num",
     type=int,
     default=None,
@@ -3398,7 +3285,6 @@ def binaryevents(
     var: str,
     output: str,
     season: str | None,
-    align_leap_days: str | None,
     member_num: int | None,
     force_load: bool,
     use_dask: bool,
@@ -3422,8 +3308,6 @@ def binaryevents(
         Directory, file prefix, or final Zarr store path.
     season : str | None
         Optional season or month standard name.
-    align_leap_days : str | None
-        Options to align datasets to standard calendar by filling missing leap days.
     member_num : int | None
         Option to evaluate a single member or the ensemble mean.
         - member == -1 : compute the ensemble mean over all members.
@@ -3448,13 +3332,9 @@ def binaryevents(
 
     click.echo(f"Running binary-event evaluation for variable '{var}'...")
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(
-        x0, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(
-        x1, align_leap_days=align_leap_days, chunks="auto" if use_dask else None
-    )
+    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
 
     x0_ds = x0_ds[[var]]
     x1_ds = x1_ds[[var]]
