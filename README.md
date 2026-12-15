@@ -9,8 +9,9 @@ This repository is structured as a standard Python package with self-contained e
 - `ml_evaluation/` - Core package containing the Python source code:
   - `chunking.py` - Optimisation of chunks if Dask parallel processing approach is used.
   - `cli.py` - Command-line interface definitions and logic using `click`.
-  - `io.py` - Dataset loading and Zarr/NetCDF/JSON-writing utilities, plus default Dask cluster parameters.
+  - `io.py` - Dataset loading and Zarr/NetCDF/JSON-writing utilities (with automatic `.sig` generation for Zarr/NetCDF outputs), plus default Dask cluster parameters.
   - `metadata.py` - CF-1.8 metadata catalog and attribute injection (`apply_cf_metadata`) for variables, coordinates, and derived diagnostics.
+  - `signature.py` - Deterministic streaming `HMAC-SHA256` signing (`sign_artifact`) and verification (`verify_artifact_signature`) for generated Zarr stores and NetCDF files.
   - `transformations.py` - Dimension alignment and threshold/unit conversion helpers shared across CLI workflows.
   - `evaluation/` - Core and extended evaluation indices and diagnostics.
     - `indices.py` - Standard evaluation indices (e.g., mean, quantiles, extremes, spells, wet/dry day frequency).
@@ -285,6 +286,24 @@ ml-eval binaryevents --x0 <ref.nc> --x1 <pred.nc> --var pr --output <prefix_or_d
 | `cdquantiles` | `quantile_var90p.nc`, `quantile_var10p.nc` | NetCDF |
 | `cdextremes` | `metrics_cdextremes.zarr` | Zarr |
 | `binaryevents` | `metrics_binary_event_series.zarr` (`pr` only) | Zarr |
+
+### Output Cryptographic Integrity (`.sig` Files)
+
+Every `.zarr` store and `.nc`/`.nc4` file written through `ml_evaluation.io.write_zarr` or `write_netcdf` automatically generates a sibling JSON signature file (`<output>.zarr.sig` or `<output>.nc.sig`) in the same directory using a zero-configuration, streaming `HMAC-SHA256` algorithm (`hmac-sha256-stream-v1`, 64 KiB chunks, constant O(1) memory):
+
+```json
+{
+  "version": "1.0",
+  "algorithm": "hmac-sha256-stream-v1",
+  "target": "metrics_fast_field.zarr",
+  "target_type": "zarr",
+  "signature": "<hmac-sha256-hexdigest>"
+}
+```
+
+- **Deterministic Zarr hashing:** Internal files of a `.zarr` store are traversed recursively in sorted relative POSIX path order (ignoring OS metadata files `.DS_Store`, `Thumbs.db`, and macOS AppleDouble `._*` files), feeding each relative path and file stream into `HMAC-SHA256` so signatures remain valid across `.zip`/`.tar.gz` compression and extraction.
+- **Scoreboard ingestion & publishing policy:** When packaging evaluation outputs for upload to the Scoreboard backend, include the companion `.sig` files alongside every `.zarr` store and `.nc` file without altering or renaming the artifacts. Archives missing one or more `.sig` files can still be uploaded **only in `DRAFT` mode** and **cannot be published** (to publish, re-run `ml-evaluation` to regenerate the `.zarr`/`.nc` outputs together with their `.sig` files). Any tampered, corrupted, or mismatched `.sig` file is always rejected.
+- **Local verification:** Use `ml_evaluation.signature.verify_artifact_signature(path)` to verify an artifact's integrity locally at any time.
 
 ### Docker Integration (Kubernetes ready)
 
