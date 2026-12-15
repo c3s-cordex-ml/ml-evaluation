@@ -41,6 +41,8 @@ from ml_evaluation.metadata import (
         ("targ_CSDI10p_field", "tasmin", "days"),
         ("sal_s_series", "pr", "1"),
         ("sfss_series", "pr", "1"),
+        ("rmse", "uas", "m s-1"),
+        ("bias", "vas", "m s-1"),
     ],
 )
 def test_get_metric_metadata_core_metrics(

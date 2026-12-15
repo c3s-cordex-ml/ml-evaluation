@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import glob
 import os
-import xarray as xr
-
+from pathlib import Path
 from typing import Any, Literal
 
+import xarray as xr
+
 from ml_evaluation.metadata import apply_cf_metadata
+from ml_evaluation.signature import sign_artifact
 from ml_evaluation.transformations import align_calendar
 
 dask_default_params: dict[str, Any] = dict(
@@ -197,7 +199,7 @@ def write_netcdf(
 
     Writes the provided dataset (or dictionary of diagnostics) to the
     designated file path in NetCDF format, with optimized chunks
-    and compression.
+    and compression, and generates a sibling ``.sig`` HMAC signature file.
 
     Parameters
     ----------
@@ -233,6 +235,7 @@ def write_netcdf(
         encoding["value"] = {"zlib": True, "complevel": 5, "chunksizes": chunks}
 
     ds.to_netcdf(path, encoding=encoding)
+    sign_artifact(Path(path))
 
 
 def write_zarr(
@@ -246,7 +249,7 @@ def write_zarr(
 
     Writes the provided dataset (or dictionary of diagnostics) to the
     designated file path in Zarr format, with optimized chunks
-    and compression.
+    and compression, and generates a sibling ``.sig`` HMAC signature file.
 
     Parameters
     ----------
@@ -287,6 +290,7 @@ def write_zarr(
         }
 
     ds.to_zarr(path, encoding=encoding, mode=mode)
+    sign_artifact(Path(path))
 
 
 def write_json(

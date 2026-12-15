@@ -98,6 +98,7 @@ def test_write_zarr(tmp_path: pathlib.Path) -> None:
 
     loaded = xr.open_zarr(str(file_path))
     xr.testing.assert_equal(ds, loaded)
+    assert (tmp_path / "test.zarr.sig").is_file()
     assert loaded.attrs["Conventions"] == "CF-1.8"
     assert loaded.attrs["source"] == "ml-evaluation"
     assert "title" not in loaded.attrs
@@ -156,6 +157,8 @@ def test_write_diagnostics_dict(tmp_path: pathlib.Path) -> None:
     ds_nc = xr.open_dataset(str(nc_path))
     assert "value" in ds_nc
     assert set(ds_nc["diagnostic"].values) == {"mean_bias", "rmsefld", "rmse"}
+    assert (tmp_path / "metrics.zarr.sig").is_file()
+    assert (tmp_path / "metrics.nc.sig").is_file()
 
 
 def test_write_json(tmp_path: pathlib.Path) -> None:

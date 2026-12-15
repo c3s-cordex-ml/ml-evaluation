@@ -89,6 +89,18 @@ VARIABLE_METADATA: dict[str, VariableMetadata] = {
         units="m s-1",
         cell_methods="time: mean",
     ),
+    "uas": VariableMetadata(
+        standard_name="eastward_wind",
+        long_name="Eastward Near-Surface Wind",
+        units="m s-1",
+        cell_methods="time: mean",
+    ),
+    "vas": VariableMetadata(
+        standard_name="northward_wind",
+        long_name="Northward Near-Surface Wind",
+        units="m s-1",
+        cell_methods="time: mean",
+    ),
     "hurs": VariableMetadata(
         standard_name="relative_humidity",
         long_name="Near-Surface Relative Humidity",
