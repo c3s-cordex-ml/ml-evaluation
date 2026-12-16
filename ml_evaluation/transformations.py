@@ -278,6 +278,57 @@ def standardize_precip_units(ds: xr.Dataset, var: str) -> xr.Dataset:
     return ds
 
 
+def _snap_single_horizontal_coord(
+    ref: xr.Dataset,
+    other: xr.Dataset,
+    coord_name: str,
+    *,
+    strict: bool,
+) -> xr.Dataset:
+    """
+    Validate and optionally snap one shared horizontal coordinate on ``other``.
+
+    Parameters
+    ----------
+    ref : xr.Dataset
+        Reference dataset providing the target coordinate values.
+    other : xr.Dataset
+        Dataset whose coordinate is validated and snapped if within tolerance.
+    coord_name : str
+        Name of the shared horizontal coordinate.
+    strict : bool
+        If True, raise ``ValueError`` on dim, shape, or value mismatches.
+
+    Returns
+    -------
+    xr.Dataset
+        Updated ``other`` dataset with ``coord_name`` snapped when needed.
+    """
+    r, o = ref[coord_name], other[coord_name]
+    if set(r.dims) != set(o.dims):
+        if strict:
+            raise ValueError(
+                f"{coord_name} coordinate dims differ: {r.dims} vs {o.dims}"
+            )
+        return other
+    o = o.transpose(*r.dims)
+    if r.shape != o.shape:
+        if strict:
+            raise ValueError(
+                f"{coord_name} coordinate shapes differ: {r.shape} vs {o.shape}"
+            )
+        return other
+    if np.array_equal(r.values, o.values):
+        return other
+    if not np.allclose(r.values, o.values, equal_nan=True):
+        if strict:
+            raise ValueError(f"{coord_name} coordinates don't match")
+        return other
+    print(f"Warning: {coord_name} coordinates close but needed aligning")
+    # xarray matches dims by name, so other's storage order is kept
+    return other.assign_coords({coord_name: r})
+
+
 def snap_horizontal_coords(
     ref: xr.Dataset, other: xr.Dataset, *, strict: bool = True
 ) -> xr.Dataset:
@@ -326,27 +377,7 @@ def snap_horizontal_coords(
         return other
 
     for c in names:
-        r, o = ref[c], other[c]
-        if set(r.dims) != set(o.dims):
-            if strict:
-                raise ValueError(f"{c} coordinate dims differ: {r.dims} vs {o.dims}")
-            continue
-        o = o.transpose(*r.dims)
-        if r.shape != o.shape:
-            if strict:
-                raise ValueError(
-                    f"{c} coordinate shapes differ: {r.shape} vs {o.shape}"
-                )
-            continue
-        if np.array_equal(r.values, o.values):
-            continue
-        if not np.allclose(r.values, o.values, equal_nan=True):
-            if strict:
-                raise ValueError(f"{c} coordinates don't match")
-            continue
-        print(f"Warning: {c} coordinates close but needed aligning")
-        # xarray matches dims by name, so other's storage order is kept
-        other = other.assign_coords({c: r})
+        other = _snap_single_horizontal_coord(ref, other, c, strict=strict)
     return other
 
 
@@ -455,7 +486,41 @@ def align_time(x0_ds: xr.Dataset, x1_ds: xr.Dataset) -> tuple[xr.Dataset, xr.Dat
     return x0_ds, x1_ds
 
 
-def align_dims(x0_ds, x1_ds, member=None):
+def _select_member_subset(x1_ds: xr.Dataset, member: int) -> xr.Dataset:
+    """
+    Subset ``x1_ds`` along its standardized ``member`` dimension.
+
+    Computes the ensemble mean when ``member == -1`` or selects a single
+    member by integer index, preserving ``member`` as a size-1 dimension.
+
+    Parameters
+    ----------
+    x1_ds : xr.Dataset
+        Dataset with a standardized ``member`` dimension.
+    member : int
+        Member index (``>= 0``) or ``-1`` for ensemble mean.
+
+    Returns
+    -------
+    xr.Dataset
+        Dataset subset along ``member`` with length 1.
+    """
+    if member == -1:
+        x1_ds = x1_ds.mean(dim="member", keep_attrs=True)
+        return x1_ds.expand_dims(member=["mean"])
+    n_members = x1_ds.sizes["member"]
+    if member < 0 or member >= n_members:
+        raise IndexError(
+            f"member index {member} out of bounds for dimension of size {n_members}"
+        )
+    return x1_ds.isel(member=[member])
+
+
+def align_dims(
+    x0_ds: xr.Dataset,
+    x1_ds: xr.Dataset,
+    member: int | None = None,
+) -> tuple[xr.Dataset, xr.Dataset, str | None]:
     """
     Align x0_ds and x1_ds horizontally and in time, and detect a member dimension.
 
@@ -494,45 +559,26 @@ def align_dims(x0_ds, x1_ds, member=None):
     member_dim : str or None
         Name of the standardized member dimension in x1_ds, if any.
     """
-
-    # Check horizontal coords match (any naming convention, 1-D and 2-D),
-    # snapping x1_ds's to x0_ds's where they are only close
     x1_ds = snap_horizontal_coords(x0_ds, x1_ds, strict=True)
 
-    # Align time steps: subset both datasets to their common times
     if "time" in x0_ds.dims and "time" in x1_ds.dims:
         x0_ds, x1_ds = align_time(x0_ds, x1_ds)
 
-    # Spot member dimension name if exists
-    member_dim = None
+    member_dim: str | None = None
     x0_dims = set(x0_ds.dims)
     x1_dims = set(x1_ds.dims)
     extra_dim = x1_dims - x0_dims
-    # if there is more than one extra dim, we cannot handle this case
     if len(extra_dim) > 1:
         raise ValueError(
             f"Error: can't handle x1 dims {x1_dims} with more than "
             f"one extra dim than x0 dims {x0_dims}"
         )
     if len(extra_dim) == 1:
-        member_dim = list(extra_dim)[0]
-        x1_ds = ensure_member_coords(x1_ds, dim=member_dim, new_name="member")
+        raw_member_dim = str(next(iter(extra_dim)))
+        x1_ds = ensure_member_coords(x1_ds, dim=raw_member_dim, new_name="member")
         member_dim = "member"
-
-        # Optionally select a single member, keeping "member" as a dimension
         if member is not None:
-            if member == -1:
-                # Ensemble mean, keeping "member" as a size-1 dimension
-                x1_ds = x1_ds.mean(dim="member", keep_attrs=True)
-                x1_ds = x1_ds.expand_dims(member=["mean"])
-            else:
-                n_members = x1_ds.sizes["member"]
-                if member < 0 or member >= n_members:
-                    raise IndexError(
-                        f"member index {member} out of bounds for dimension "
-                        f"of size {n_members}"
-                    )
-                x1_ds = x1_ds.isel(member=[member])
+            x1_ds = _select_member_subset(x1_ds, member)
     elif member is not None:
         print(
             "Warning: 'member' argument was given but x1_ds has no "

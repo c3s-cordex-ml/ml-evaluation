@@ -49,7 +49,9 @@ Example
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 import os
+from typing import Any
 
 import matplotlib
 
@@ -58,7 +60,7 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 
 from ml_evaluation.viz.plot_hexagon import metrics_dir, normalize_paths
-from ml_evaluation.viz.plot_multivar_pdf import HIST_STORE, plot_pdf_multi_model_Mvar
+from ml_evaluation.viz.plot_multivar_pdf import HIST_STORE, plot_pdf_multi_model_mvar
 
 TARGET_LABEL = "Ground truth"
 TARGET_COLOR = "black"
@@ -101,7 +103,7 @@ def _render(
     entries = [(reference, "TARG", target_label, TARGET_COLOR)]
     entries += [(m, "PRED", m, colors[m]) for m in models]
 
-    plot_pdf_multi_model_Mvar(
+    plot_pdf_multi_model_mvar(
         input_dir_list=[by_label[m] for m, *_ in entries],
         input_target_pred=[tp for _, tp, _, _ in entries],
         input_member=[member_num] * len(entries),
@@ -124,104 +126,148 @@ def _render(
     return path
 
 
-def plot_var_pdf(
-    paths,
-    out,
-    variables,
-    *,
-    season="annual",
-    member_num=0,
-    reference=None,
-    target_label=TARGET_LABEL,
-    colors=None,
-    combined=False,
-    filename=None,
-    incl_diag=None,
-    ymin=None,
-    log_scale=True,
-):
-    """Plot model-vs-target PDF histograms for an explicit set of paths.
+def _resolve_color_map(
+    by_label: dict[str, str],
+    colors: Mapping[str, Any] | Sequence[Any] | None,
+) -> dict[str, Any]:
+    """
+    Build and validate a ``{model_label: color}`` mapping for all models.
 
     Parameters
     ----------
-    paths : mapping or sequence
-        ``{label: path}`` (see ``plot_hexagon.normalize_paths``); ``path`` is the
-        model's base directory and one variable's histogram store is read from
-        ``<path>/<var>/metrics_slow_hist.zarr``. One entry = one line, in the
-        given order.
+    by_label : dict[str, str]
+        Ordered mapping of model labels to base directories.
+    colors : Mapping[str, Any] | Sequence[Any] | None
+        Explicit color mapping, ordered color sequence, or ``None`` for tab10 defaults.
+
+    Returns
+    -------
+    dict[str, Any]
+        Validated color mapping covering every key in ``by_label``.
+    """
+    if colors is None:
+        resolved: dict[str, Any] = dict(zip(by_label, _default_colors(len(by_label))))
+    elif isinstance(colors, Mapping):
+        resolved = dict(colors)
+    else:
+        resolved = dict(zip(by_label, colors))
+    missing = [m for m in by_label if m not in resolved]
+    if missing:
+        raise ValueError(f"no colour given for: {', '.join(missing)}")
+    return resolved
+
+
+def _resolve_pdf_filename(
+    group: list[str],
+    variables: list[str],
+    season: str,
+    filename: str | None,
+) -> str:
+    """
+    Compute the output PNG stem for a single-variable or combined PDF plot.
+
+    Parameters
+    ----------
+    group : list[str]
+        Variables included in the current figure.
+    variables : list[str]
+        All variables requested in the call.
+    season : str
+        Season label embedded in default filenames.
+    filename : str | None
+        Optional user-supplied filename stem override.
+
+    Returns
+    -------
+    str
+        Output filename stem without extension.
+    """
+    if len(group) != 1:
+        return filename or f"var_pdf_{len(group)}var_{season}"
+    if filename is None:
+        return f"var_pdf_{group[0]}_{season}"
+    return f"{filename}_{group[0]}" if len(variables) > 1 else filename
+
+
+def plot_var_pdf(
+    paths: Any,
+    out: str,
+    variables: Iterable[str],
+    *,
+    season: str = "annual",
+    member_num: int = 0,
+    reference: str | None = None,
+    target_label: str = TARGET_LABEL,
+    colors: Mapping[str, Any] | Sequence[Any] | None = None,
+    combined: bool = False,
+    filename: str | None = None,
+    incl_diag: str | None = None,
+    ymin: float | None = None,
+    log_scale: bool = True,
+) -> list[str]:
+    """
+    Plot model-vs-target PDF histograms for an explicit set of paths.
+
+    Parameters
+    ----------
+    paths : Any
+        ``{label: path}`` mapping or sequence (see ``plot_hexagon.normalize_paths``);
+        ``path`` is the model's base directory and one variable's histogram store is
+        read from ``<path>/<var>/metrics_slow_hist.zarr``.
     out : str
         Output directory for the PNGs.
-    variables : iterable of str
+    variables : Iterable[str]
         Variables to plot.
-    season : str
+    season : str, default "annual"
         Label only -- output file name.
-    member_num : int
-        Realisation whose histogram is plotted (``>= 0``). Default 0 -- the only
-        member of a deterministic model. The member mean is not supported: an
-        averaged histogram is not the histogram of any field.
-    reference : str, optional
-        Label (key of ``paths``) whose ``targ_hist_series`` is drawn as the
-        ground truth. Default: the first model that has the store.
-    target_label : str
+    member_num : int, default 0
+        Realisation whose histogram is plotted (``>= 0``).
+    reference : str | None, optional
+        Label (key of ``paths``) whose ``targ_hist_series`` is drawn as ground truth.
+    target_label : str, default TARGET_LABEL
         Legend entry for the ground-truth line.
-    colors : mapping or sequence, optional
-        ``{label: colour}`` or a list in ``paths`` order. Default: tab10.
+    colors : Mapping[str, Any] | Sequence[Any] | None, optional
+        ``{label: colour}`` or a sequence in ``paths`` order. Default: tab10.
     combined : bool, default False
-        False: one PNG per variable, skipping models without that variable.
-        True: one PNG with a panel per variable; only models that have every
-        variable are plotted.
-    filename : str, optional
-        Output file stem, without extension. Default
-        ``var_pdf_<var>_<season>`` (per variable) or
-        ``var_pdf_<n>var_<season>`` (combined). With ``combined=False`` and
-        several variables, ``_<var>`` is appended so files do not collide.
-    incl_diag : {"wdh", "fcss", "pss", "lhd"}, optional
-        Distribution-distance score to append to each model's legend entry;
-        also appended to the file name.
-    ymin : float, optional
+        False writes one PNG per variable; True writes one multi-panel PNG.
+    filename : str | None, optional
+        Output file stem, without extension.
+    incl_diag : str | None, optional
+        Distribution-distance score (``"wdh"``, ``"fcss"``, ``"pss"``, ``"lhd"``)
+        to append to each model's legend entry and filename.
+    ymin : float | None, optional
         Lower y-limit (useful with ``log_scale``).
     log_scale : bool, default True
         Log-scaled density axis.
 
     Returns
     -------
-    list of str
+    list[str]
         Paths of the PNGs written.
     """
     if member_num < 0:
         raise ValueError("member_num must be >= 0 for histograms.")
-    variables = list(variables)
-    if not variables:
+    var_list = list(variables)
+    if not var_list:
         raise ValueError("variables must name at least one variable.")
 
     by_label = normalize_paths(paths)
     if reference is not None and reference not in by_label:
         raise KeyError(f"reference {reference!r} is not a label of paths.")
 
-    if colors is None:
-        colors = _default_colors(len(by_label))
-    if not isinstance(colors, dict):
-        colors = dict(zip(by_label, colors))
-    missing = [m for m in by_label if m not in colors]
-    if missing:
-        raise ValueError(f"no colour given for: {', '.join(missing)}")
-
+    color_map = _resolve_color_map(by_label, colors)
     common = dict(
         target_label=target_label,
-        colors=colors,
+        colors=color_map,
         member_num=member_num,
         season=season,
         incl_diag=incl_diag,
         ymin=ymin,
         log_scale=log_scale,
     )
+    groups = [var_list] if combined else [[v] for v in var_list]
 
-    if combined:
-        groups = [variables]
-    else:
-        groups = [[v] for v in variables]
-
-    written = []
+    written: list[str] = []
     for group in groups:
         models = [m for m in by_label if all(_has_hist(by_label[m], v) for v in group)]
         tag = group[0] if len(group) == 1 else ", ".join(group)
@@ -233,16 +279,7 @@ def plot_var_pdf(
             print(f"[var-pdf] {tag}: reference {ref!r} has no {HIST_STORE} — skipping.")
             continue
 
-        if len(group) == 1:
-            if filename is None:
-                fname = f"var_pdf_{group[0]}_{season}"
-            elif len(variables) > 1:
-                fname = f"{filename}_{group[0]}"
-            else:
-                fname = filename
-        else:
-            fname = filename or f"var_pdf_{len(group)}var_{season}"
-
+        fname = _resolve_pdf_filename(group, var_list, season, filename)
         written.append(
             _render(by_label, models, group, out, fname, reference=ref, **common)
         )

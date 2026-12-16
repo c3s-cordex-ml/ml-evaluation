@@ -166,7 +166,7 @@ def test_sal_empty_field_gives_nan(field: str, fill: float) -> None:
     dims = ("time", "y", "x")
     target = xr.DataArray(rng.gamma(0.5, 4.0, (3, 20, 25)), dims=dims)
     prediction = xr.DataArray(rng.gamma(0.5, 4.0, (3, 20, 25)), dims=dims)
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         thr_quantile=0.95, thr_factor=1 / 15, minFac=0.0, lat_name="y", lon_name="x"
     )
     expected = compute_sal_xr(prediction, target, "pr", **kwargs)

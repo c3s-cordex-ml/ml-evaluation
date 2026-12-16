@@ -165,7 +165,11 @@ pf.plot_var_skill_maps(paths, out_dir, ["pr"], metric="mean", kind="relbias")
 
 """
 
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 import os
+from typing import Any
+
 import numpy as np
 import xarray as xr
 
@@ -185,111 +189,277 @@ from ml_evaluation.viz.plot_hexagon import (
     select_member,
 )
 
+_FAST_FIELD_STORE = "metrics_fast_field.zarr"
+_FAST_PR_FIELD_STORE = "metrics_fast_pr_field.zarr"
+_SLOW_FIELD_STORE = "metrics_slow_field.zarr"
+_SLOW_PR_FIELD_STORE = "metrics_slow_pr_field.zarr"
+_SLOW_TASMAX_FIELD_STORE = "metrics_slow_tasmax_field.zarr"
+_SLOW_TASMIN_FIELD_STORE = "metrics_slow_tasmin_field.zarr"
+_MV_FIELD_STORE = "metrics_mv_field.zarr"
+_UNIT_NO_DAYS = "no. days"
+_UNIT_CORRELATION = "correlation"
 
-# ----------------------------------------------------------------------------
-def plot_map_matrix_pcolormesh(
-    lon_list,
-    lat_list,
-    data_list,
-    ncols=1,
-    nrows=1,
-    vminmax=None,
-    filepath="filepath.png",
-    title_list=None,
-    cbartitle_list=None,
-    color_map_list=None,
-    FIGWIDTH=None,
-    FIGHEIGHT=None,
-    panel_size=4.0,
-    title_fs=None,
-    figtitle=None,
-    incl_corner_mean=True,
-):
+_EXAMPLE_MEAN_VMINMAX: dict[str, list[float]] = {
+    "pr": [0, 40],
+    "tas": [290, 305],
+    "tasmax": [290, 305],
+    "tasmin": [290, 305],
+    "uas": [-2, 2],
+    "vas": [-2, 2],
+    "psl": [1008, 1012],
+    "hurs": [70, 90],
+}
+
+
+def _is_panel_skipped(
+    index: int,
+    lon_list: Sequence[Any],
+    lat_list: Sequence[Any],
+    data_list: Sequence[Any],
+) -> bool:
     """
-    Plot a matrix of lat/lon gridded fields using pcolormesh on a
-    Cartopy PlateCarree projection.
-
-    Each element of the input lists corresponds to one panel in the
-    matrix, filled in order from left to right, then top to bottom
-    (row-major order), starting at the top-left axis. To skip a
-    panel (e.g. so rows can have different numbers of plots), set
-    the corresponding entry in `data_list` (and/or `lon_list`/
-    `lat_list`) to None - that grid cell's axis will be turned off
-    rather than plotted. Lists shorter than nrows*ncols are treated
-    as implicitly padded with None (i.e. trailing panels are skipped).
-
-    Copyright (c) 2026 Klima consulting
-    Author: Rosie Eade
+    Return True when panel ``index`` has no data or coordinates to plot.
 
     Parameters
     ----------
-    lon_list : list of array-like or None
-        Longitude arrays, one per panel (same length as data_list).
-        Use None for a panel to skip.
-    lat_list : list of array-like or None
-        Latitude arrays, one per panel (same length as data_list).
-        Use None for a panel to skip.
-    data_list : list of array-like or None
-        2D data arrays to plot, one per panel. Use None (or omit
-        by leaving the list shorter than nrows*ncols) to skip a
-        panel and turn off its axis.
-    ncols : int, optional
-        Number of columns in the subplot grid (default 1).
-    nrows : int, optional
-        Number of rows in the subplot grid (default 1).
-    vminmax : list of (float, float) or None, optional
-        Per-panel (vmin, vmax) colour scale limits. Must have at
-        least len(data_list) entries, otherwise it is ignored and
-        matplotlib's automatic scaling is used for every panel.
-        Entries for skipped panels are ignored.
-    filepath : str, optional
-        Path (including filename) the figure is saved to
-        (default "filepath.png").
-    title_list : list of str or None, optional
-        Per-panel axis titles. Must have at least len(data_list)
-        entries, otherwise ignored. Entries for skipped panels are
-        ignored.
-    cbartitle_list : list of str or None, optional
-        Per-panel colourbar labels. Must have at least
-        len(data_list) entries, otherwise ignored. Entries for
-        skipped panels are ignored.
-    color_map_list : list of matplotlib colormaps or None, optional
-        Per-panel colormap. Must have at least len(data_list)
-        entries, otherwise every panel defaults to 'RdBu_r'.
-    FIGWIDTH : float, optional
-        Figure width in inches. If None (default), it is computed
-        automatically from ncols, panel_size, and the mean lon/lat
-        aspect ratio across all (non-skipped) panels.
-    FIGHEIGHT : float, optional
-        Figure height in inches. If None (default), it is computed
-        automatically from nrows, panel_size, and the mean lon/lat
-        aspect ratio across all (non-skipped) panels.
-    panel_size : float, optional
-        Baseline size in inches used to scale each panel when
-        FIGWIDTH/FIGHEIGHT are auto-computed (default 4.0). Larger
-        values produce a larger overall figure for the same grid
-        shape and aspect ratio.
-    title_fs : int or float, optional
-        Font size for panel titles (default None, uses matplotlib's
-        default).
-    figtitle : str, optional
-        Overall figure suptitle (default None).
-    incl_corner_mean : bool, optional
-        If True, annotate each (non-skipped) panel with its data's
-        spatial mean (nanmean) in the top-right corner (default True).
+    index : int
+        Flat panel index.
+    lon_list : Sequence[Any]
+        Per-panel longitude arrays (or ``None``).
+    lat_list : Sequence[Any]
+        Per-panel latitude arrays (or ``None``).
+    data_list : Sequence[Any]
+        Per-panel 2D data arrays (or ``None``).
+
+    Returns
+    -------
+    bool
+        True if the panel should be skipped.
+    """
+    if index >= len(data_list):
+        return True
+    return (
+        data_list[index] is None or lon_list[index] is None or lat_list[index] is None
+    )
+
+
+def _compute_matrix_figsize(
+    lon_list: Sequence[Any],
+    lat_list: Sequence[Any],
+    data_list: Sequence[Any],
+    ncols: int,
+    nrows: int,
+    figwidth: float | None,
+    figheight: float | None,
+    panel_size: float,
+) -> tuple[float, float]:
+    """
+    Resolve ``(width, height)`` in inches for a pcolormesh map matrix.
+
+    Parameters
+    ----------
+    lon_list : Sequence[Any]
+        Per-panel longitude arrays.
+    lat_list : Sequence[Any]
+        Per-panel latitude arrays.
+    data_list : Sequence[Any]
+        Per-panel 2D data arrays.
+    ncols : int
+        Number of columns in the subplot grid.
+    nrows : int
+        Number of rows in the subplot grid.
+    figwidth : float | None
+        Explicit figure width override in inches, or ``None``.
+    figheight : float | None
+        Explicit figure height override in inches, or ``None``.
+    panel_size : float
+        Baseline size in inches per panel when auto-computing dimensions.
+
+    Returns
+    -------
+    tuple[float, float]
+        Resolved ``(width, height)`` in inches.
+    """
+    if figwidth is not None and figheight is not None:
+        return figwidth, figheight
+    aspect_ratios: list[float] = []
+    for i in range(len(data_list)):
+        if _is_panel_skipped(i, lon_list, lat_list, data_list):
+            continue
+        lon_span = float(np.nanmax(lon_list[i]) - np.nanmin(lon_list[i]))
+        lat_span = float(np.nanmax(lat_list[i]) - np.nanmin(lat_list[i]))
+        if lat_span > 0:
+            aspect_ratios.append(lon_span / lat_span)
+    mean_aspect = float(
+        np.clip(np.mean(aspect_ratios) if aspect_ratios else 1.0, 0.3, 3.0)
+    )
+    resolved_width = ncols * panel_size * mean_aspect if figwidth is None else figwidth
+    resolved_height = nrows * panel_size * 1.15 if figheight is None else figheight
+    return resolved_width, resolved_height
+
+
+def _valid_panel_seq(seq: Sequence[Any] | None, required: int) -> Sequence[Any] | None:
+    """
+    Return ``seq`` when it covers at least ``required`` panels, else ``None``.
+
+    Parameters
+    ----------
+    seq : Sequence[Any] | None
+        Optional per-panel metadata sequence.
+    required : int
+        Minimum number of entries needed.
+
+    Returns
+    -------
+    Sequence[Any] | None
+        ``seq`` if long enough, otherwise ``None``.
+    """
+    if seq is not None and len(seq) >= required:
+        return seq
+    return None
+
+
+def _draw_matrix_panel(
+    ax: Any,
+    lon: Any,
+    lat: Any,
+    data: Any,
+    vminmax_entry: Any,
+    color_map: Any,
+    title: str | None,
+    cbartitle: str | None,
+    title_fs: float | None,
+    incl_corner_mean: bool,
+) -> None:
+    """
+    Render a single PlateCarree pcolormesh panel with coastlines and colorbar.
+
+    Parameters
+    ----------
+    ax : Any
+        Cartopy GeoAxes for the panel.
+    lon : Any
+        Longitude coordinates for the panel.
+    lat : Any
+        Latitude coordinates for the panel.
+    data : Any
+        2D gridded field to render.
+    vminmax_entry : Any
+        Optional 2-element ``(vmin, vmax)`` sequence.
+    color_map : Any
+        Matplotlib colormap for ``pcolormesh``.
+    title : str | None
+        Optional panel title.
+    cbartitle : str | None
+        Optional horizontal colorbar label.
+    title_fs : float | None
+        Optional title font size.
+    incl_corner_mean : bool
+        If True, annotate the top-right corner with the spatial ``nanmean``.
 
     Returns
     -------
     None
-        The figure is saved to `filepath` and closed; nothing is
-        returned.
-
-    Raises
-    ------
-    ValueError
-        If lon_list, lat_list, and data_list are not all the same
-        length, or if that length exceeds ncols*nrows.
     """
+    ivmin, ivmax = (
+        (vminmax_entry[0], vminmax_entry[1])
+        if vminmax_entry is not None and len(vminmax_entry) == 2
+        else (None, None)
+    )
+    im_ax = ax.pcolormesh(
+        lon,
+        lat,
+        data,
+        vmin=ivmin,
+        vmax=ivmax,
+        cmap=color_map,
+        transform=ccrs.PlateCarree(),
+        shading="auto",
+    )
+    if title is not None:
+        ax.set_title(title, fontsize=title_fs)
+    if incl_corner_mean:
+        mean_val = np.nanmean(data)
+        ax.text(
+            0.98,
+            0.98,
+            f"{mean_val:.2f}",
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+            bbox=dict(boxstyle="round", facecolor="white", alpha=0.8),
+        )
+    ax.coastlines(resolution="50m")
+    ax.add_feature(cartopy.feature.BORDERS, linewidth=0.5)
+    cbar = plt.colorbar(im_ax, ax=ax, orientation="horizontal", pad=0.01)
+    if cbartitle is not None:
+        cbar.set_label(cbartitle)
+
+
+# ----------------------------------------------------------------------------
+def plot_map_matrix_pcolormesh(
+    lon_list: Sequence[Any],
+    lat_list: Sequence[Any],
+    data_list: Sequence[Any],
+    ncols: int = 1,
+    nrows: int = 1,
+    vminmax: Sequence[Any] | None = None,
+    filepath: str = "filepath.png",
+    title_list: Sequence[str | None] | None = None,
+    cbartitle_list: Sequence[str | None] | None = None,
+    color_map_list: Sequence[Any] | None = None,
+    panel_size: float = 4.0,
+    **kwargs: Any,
+) -> str:
+    """
+    Plot a matrix of lat/lon gridded fields using pcolormesh on PlateCarree.
+
+    Each element of the input lists corresponds to one panel in row-major order.
+    Setting an entry to ``None`` skips that cell and turns its axis off.
+
+    Parameters
+    ----------
+    lon_list : Sequence[Any]
+        Longitude arrays, one per panel (or ``None`` to skip).
+    lat_list : Sequence[Any]
+        Latitude arrays, one per panel (or ``None`` to skip).
+    data_list : Sequence[Any]
+        2D data arrays, one per panel (or ``None`` to skip).
+    ncols : int, default 1
+        Number of columns in the subplot grid.
+    nrows : int, default 1
+        Number of rows in the subplot grid.
+    vminmax : Sequence[Any] | None, optional
+        Per-panel ``(vmin, vmax)`` colour scale limits.
+    filepath : str, default "filepath.png"
+        Output PNG file path.
+    title_list : Sequence[str | None] | None, optional
+        Per-panel axis titles.
+    cbartitle_list : Sequence[str | None] | None, optional
+        Per-panel colourbar labels.
+    color_map_list : Sequence[Any] | None, optional
+        Per-panel matplotlib colormaps.
+    panel_size : float, default 4.0
+        Baseline size in inches used when figure dimensions are auto-computed.
+    **kwargs : Any
+        Optional display keywords: ``figwidth`` (or legacy ``FIGWIDTH``),
+        ``figheight`` (or legacy ``FIGHEIGHT``), ``title_fs``, ``figtitle``,
+        and ``incl_corner_mean`` (default True).
+
+    Returns
+    -------
+    str
+        Path to the saved PNG file.
+    """
+    figwidth: float | None = kwargs.pop("figwidth", kwargs.pop("FIGWIDTH", None))
+    figheight: float | None = kwargs.pop("figheight", kwargs.pop("FIGHEIGHT", None))
+    title_fs: float | None = kwargs.pop("title_fs", None)
+    figtitle: str | None = kwargs.pop("figtitle", None)
+    incl_corner_mean: bool = bool(kwargs.pop("incl_corner_mean", True))
+    if kwargs:
+        raise TypeError(
+            f"plot_map_matrix_pcolormesh() got unexpected keyword arguments: {sorted(kwargs)}"
+        )
 
     len_data_list = len(data_list)
     if len(lon_list) != len_data_list or len(lat_list) != len_data_list:
@@ -297,116 +467,45 @@ def plot_map_matrix_pcolormesh(
     if len_data_list > ncols * nrows:
         raise ValueError("Input lists must have length <= ncols*nrows.")
 
-    # A panel is skipped if its data entry (or lon/lat) is None
-    def _is_skipped(i):
-        if i >= len_data_list:
-            return True
-        return data_list[i] is None or lon_list[i] is None or lat_list[i] is None
-
-    # Auto-compute a "nice" figure size if not explicitly given, based on
-    # the grid shape (nrows x ncols) and the average geographic aspect
-    # ratio (lon span / lat span) of the non-skipped panels, so panels
-    # aren't stretched or squashed relative to their real-world proportions.
-    if FIGWIDTH is None or FIGHEIGHT is None:
-        aspect_ratios = []
-        for i in range(len_data_list):
-            if _is_skipped(i):
-                continue
-            lon, lat = lon_list[i], lat_list[i]
-            lon_span = np.nanmax(lon) - np.nanmin(lon)
-            lat_span = np.nanmax(lat) - np.nanmin(lat)
-            if lat_span > 0:
-                aspect_ratios.append(lon_span / lat_span)
-        mean_aspect = np.mean(aspect_ratios) if aspect_ratios else 1.0
-        # Clip to avoid pathologically thin/wide panels dominating the layout
-        mean_aspect = np.clip(mean_aspect, 0.3, 3.0)
-
-        if FIGWIDTH is None:
-            FIGWIDTH = ncols * panel_size * mean_aspect
-        if FIGHEIGHT is None:
-            # Extra headroom per row for title + horizontal colorbar
-            FIGHEIGHT = nrows * panel_size * 1.15
-
-    # Set up figure
+    resolved_w, resolved_h = _compute_matrix_figsize(
+        lon_list, lat_list, data_list, ncols, nrows, figwidth, figheight, panel_size
+    )
     fig, axes = plt.subplots(
         nrows,
         ncols,
-        figsize=(FIGWIDTH, FIGHEIGHT),
+        figsize=(resolved_w, resolved_h),
         subplot_kw={"projection": ccrs.PlateCarree()},
         constrained_layout=True,
         squeeze=False,
     )
 
-    # Only use optional per-panel lists if they cover every panel
-    if vminmax and len(vminmax) < len_data_list:
-        vminmax = None
-    if title_list and len(title_list) < len_data_list:
-        title_list = None
-    if cbartitle_list and len(cbartitle_list) < len_data_list:
-        cbartitle_list = None
-    if color_map_list and len(color_map_list) < len_data_list:
-        color_map_list = [plt.get_cmap("hot_r")] * len_data_list
+    valid_vminmax = _valid_panel_seq(vminmax, len_data_list)
+    valid_titles = _valid_panel_seq(title_list, len_data_list)
+    valid_cbars = _valid_panel_seq(cbartitle_list, len_data_list)
+    resolved_cmaps: Sequence[Any] = (
+        _valid_panel_seq(color_map_list, len_data_list)
+        or [plt.get_cmap("hot_r")] * len_data_list
+    )
 
-    icount = 0
-    total_panels = nrows * ncols
-    for iiR in range(nrows):
-        for iiC in range(ncols):
-            ax = axes[iiR, iiC]
+    for panel_idx, ax in enumerate(axes.flat):
+        if _is_panel_skipped(panel_idx, lon_list, lat_list, data_list):
+            ax.axis("off")
+            continue
+        _draw_matrix_panel(
+            ax,
+            lon_list[panel_idx],
+            lat_list[panel_idx],
+            data_list[panel_idx],
+            valid_vminmax[panel_idx] if valid_vminmax is not None else None,
+            resolved_cmaps[panel_idx],
+            valid_titles[panel_idx] if valid_titles is not None else None,
+            valid_cbars[panel_idx] if valid_cbars is not None else None,
+            title_fs,
+            incl_corner_mean,
+        )
 
-            if _is_skipped(icount):
-                ax.axis("off")
-                icount += 1
-                continue
-
-            ivmin, ivmax = None, None
-            if vminmax:
-                if len(vminmax[icount]) == 2:
-                    ivmin, ivmax = vminmax[icount]
-                else:
-                    ivmin, ivmax = None, None
-
-            color_map = color_map_list[icount]
-
-            im_ax = ax.pcolormesh(
-                lon_list[icount],
-                lat_list[icount],
-                data_list[icount],
-                vmin=ivmin,
-                vmax=ivmax,
-                cmap=color_map,
-                transform=ccrs.PlateCarree(),
-                shading="auto",
-            )
-
-            if title_list:
-                ax.set_title(title_list[icount], fontsize=title_fs)
-
-            if incl_corner_mean:
-                mean_val = np.nanmean(data_list[icount])
-                ax.text(
-                    0.98,
-                    0.98,
-                    f"{mean_val:.2f}",
-                    transform=ax.transAxes,
-                    ha="right",
-                    va="top",
-                    bbox=dict(boxstyle="round", facecolor="white", alpha=0.8),
-                )
-
-            # Geographic features
-            ax.coastlines(resolution="50m")  # '10m' for more detail
-            ax.add_feature(cartopy.feature.BORDERS, linewidth=0.5)
-
-            cbar = plt.colorbar(im_ax, ax=ax, orientation="horizontal", pad=0.01)
-            if cbartitle_list:
-                cbar.set_label(cbartitle_list[icount])
-
-            icount += 1
-
-        if icount >= total_panels:
-            break
-
-    fig.suptitle(figtitle)
+    if figtitle is not None:
+        fig.suptitle(figtitle)
     print(filepath)
     plt.savefig(filepath, dpi=150, bbox_inches="tight")
     plt.close()
@@ -456,225 +555,170 @@ def check_latlon_field(ds, latlon_dims):
         raise ValueError(msg)
 
 
-# ----------------------------------------------------------------------------
-def get_units_scale(ds, var, is_zarr=False):
+def _resolve_pr_scale(data: xr.DataArray, units: str | None) -> float:
     """
-    Work out a multiplicative scale factor to convert a variable to
-    a standard "nice for plotting" unit (e.g. mm/day, m/s, hPa),
-    based on the variable name and its declared units attribute.
-
-    Handles two dataset layouts:
-    - NetCDF-style (`is_zarr=False`, default): the field of interest
-      is `ds[var]` and its "units" attribute lives there.
-    - Validation-package Zarr diagnostics (`is_zarr=True`): the
-      field of interest is held in a generic "value" DataArray
-      (`ds['value']`), with `var` only naming what it represents
-      (not an actual key in `ds`).
-
-    If units are missing or unrecognised, a sensible default is
-    assumed and a warning is printed.
+    Determine the multiplicative factor to convert precipitation to ``mm/day``.
 
     Parameters
     ----------
-    ds : xarray.Dataset
-        Dataset containing the field to inspect - either directly
-        under `var` (`is_zarr=False`) or under `'value'`
-        (`is_zarr=True`).
-    var : str
-        Variable name the data represents. Recognised names: "pr"
-        (-> mm/day), "uas"/"vas" (-> m/s), "psl" (-> hPa). Any
-        other name is passed through unscaled (scale=1.0).
-    is_zarr : bool, optional
-        Set True if `ds` is a validation-package Zarr diagnostics
-        dataset (field stored under `ds['value']`) rather than a
-        regular NetCDF-style dataset (field stored under `ds[var]`)
-        (default False).
+    data : xr.DataArray
+        Precipitation data array used for heuristic fallback when units are missing.
+    units : str | None
+        Declared units attribute string, if any.
 
     Returns
     -------
-    scale : float
-        Multiplicative factor to apply to the raw data to convert
-        it to the standard unit.
-    units : str or None
-        The units string read from the field's "units" attribute
-        (may be None if not present).
+    float
+        Scale factor (``86400.0`` or ``1.0``).
     """
-    data = ds["value"] if is_zarr else ds[var]
+    if units in {
+        "kg m-2 s-1",
+        "kg/m2/s",
+        "kg m^-2 s^-1",
+        "kg.m-2.s-1",
+        "kg m**-2 s**-1",
+    }:
+        return 86400.0
+    if units in {"mm/day", "mm day-1", "mm d-1", "mm.day-1"}:
+        return 1.0
+    if data.max() > 1:
+        print(
+            f"WARNING: pr has units = {units}, i.e. unknown or missing: assume mm/day"
+        )
+        return 1.0
+    print(
+        f"WARNING: pr has units = {units}, i.e. unknown or missing: "
+        "assume kg/m2/s so convert to mm/day"
+    )
+    return 86400.0
 
-    scale = 1.0
-    units = data.attrs.get("units")
-    if var == "pr":
-        # Convert to mm/day where necessary.
-        # Units may differ between datasets and may not be specified.
-        if units in [
-            "kg m-2 s-1",
-            "kg/m2/s",
-            "kg m^-2 s^-1",
-            "kg.m-2.s-1",
-            "kg m**-2 s**-1",
-        ]:
-            scale = 86400.0
-        elif units in ["mm/day", "mm day-1", "mm d-1", "mm.day-1"]:
-            scale = 1.0
-        elif data.max() > 1:
-            scale = 1.0
-            print(
-                f"WARNING: {var} has units = {units}, i.e. unknown or missing: assume mm/day"
-            )
-        else:
-            scale = 86400.0
-            print(
-                f"WARNING: {var} has units = {units}, i.e. unknown or missing: assume kg/m2/s so convert to mm/day"
-            )
-        units = "mm/day"
 
-    if var == "uas" or var == "vas":
-        units = "m/s"
-        if units not in ["m/s", "m s-1", "m.s-1"]:
-            print(
-                f"WARNING: {var} has units = {units}, i.e. unknown or missing: assume m/s"
-            )
+def _resolve_psl_scale(data: xr.DataArray, units: str | None) -> float:
+    """
+    Determine the multiplicative factor to convert sea-level pressure to ``hPa``.
 
-    if var == "psl":
-        # Convert to hPa where necessary
-        if units in ["Pa"]:
-            scale = 1 / 100.0
-        elif units in ["hPa"]:
-            scale = 1.0
-        elif data.max() < 5000:
-            scale = 1.0
-            print(
-                f"WARNING: {var} has units = {units}, i.e. unknown or missing: assume hPa"
-            )
-        else:
-            scale = 1 / 100.0
-            print(
-                f"WARNING: {var} has units = {units}, i.e. unknown or missing: assume Pa so convert to hPa"
-            )
-        units = "hPa"
+    Parameters
+    ----------
+    data : xr.DataArray
+        Pressure data array used for heuristic fallback when units are missing.
+    units : str | None
+        Declared units attribute string, if any.
 
-    return scale, units
+    Returns
+    -------
+    float
+        Scale factor (``0.01`` or ``1.0``).
+    """
+    if units == "Pa":
+        return 1.0 / 100.0
+    if units == "hPa":
+        return 1.0
+    if data.max() < 5000:
+        print(f"WARNING: psl has units = {units}, i.e. unknown or missing: assume hPa")
+        return 1.0
+    print(
+        f"WARNING: psl has units = {units}, i.e. unknown or missing: "
+        "assume Pa so convert to hPa"
+    )
+    return 1.0 / 100.0
 
 
 # ----------------------------------------------------------------------------
-def get_example_color_scales(variable_name, metric_name, units=None, period=None):
+def get_units_scale(
+    ds: xr.Dataset,
+    var: str,
+    is_zarr: bool = False,
+) -> tuple[float, str | None]:
     """
-    Look up example colour bar scales and colormaps for a given
-    variable/metric combination.
+    Work out a multiplicative scale factor to convert a variable to display units.
 
-    This only contains a handful of pre-populated examples of how
-    scales may be stored - add entries and adjust ranges for your
-    own plot cases.
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Dataset containing the field under ``var`` (NetCDF) or ``"value"`` (Zarr).
+    var : str
+        Variable name (``"pr"``, ``"uas"``, ``"vas"``, ``"psl"``, or others).
+    is_zarr : bool, default False
+        Set True when reading a Zarr diagnostics store whose array is ``ds["value"]``.
+
+    Returns
+    -------
+    tuple[float, str | None]
+        Multiplicative scale factor and normalised display units string.
+    """
+    data = ds["value"] if is_zarr else ds[var]
+    units: str | None = data.attrs.get("units")
+    if var == "pr":
+        return _resolve_pr_scale(data, units), "mm/day"
+    if var in {"uas", "vas"}:
+        if units not in {"m/s", "m s-1", "m.s-1"}:
+            print(
+                f"WARNING: {var} has units = {units}, i.e. unknown or missing: assume m/s"
+            )
+        return 1.0, "m/s"
+    if var == "psl":
+        return _resolve_psl_scale(data, units), "hPa"
+    return 1.0, units
+
+
+# ----------------------------------------------------------------------------
+def get_example_color_scales(
+    variable_name: str,
+    metric_name: str,
+) -> tuple[list[float | None], str, list[float | None], str]:
+    """
+    Look up example colour bar scales and colormaps for a variable/metric pair.
+
+    Assumes standard display units (precipitation in mm/day, temperature in K,
+    winds in m/s, pressure in hPa, relative humidity in %).
 
     Parameters
     ----------
     variable_name : str
-        Name of the variable being plotted, e.g. "pr", "tas",
-        "psl". Used with `metric_name` to look up a colour range.
+        Name of the variable being plotted, e.g. ``"pr"``, ``"tas"``, ``"psl"``.
     metric_name : str
-        Which diagnostic the scale is for, e.g. "mean", "acorr",
-        "mv_pcorr", "mv_scorr". Used with `variable_name` to look
-        up a colour range.
-    units : str or None, optional
-        Not currently used. Reserved for a possible future need to
-        vary the scale by units, e.g. hPa vs Pa (default None).
-    period : str or None, optional
-        Not currently used. Reserved for a possible future need to
-        have different scales for e.g. historical vs future periods
-        (default None).
+        Diagnostic key, e.g. ``"mean"``, ``"acorr"``, ``"mv_pcorr"``, ``"mv_scorr"``.
 
     Returns
     -------
-    vminmax : list of (float or None)
-        [vmin, vmax] colour scale limits for the main (truth/
-        prediction) field. [None, None] if no specific range is
-        defined for this `variable_name`/`metric_name` combination.
-    cmap_name : str
-        Name of the matplotlib colormap for the main field, e.g.
-        'hot_r', 'PiYG_r' (default 'hot_r').
-    vminmax_bias : list of (float or None)
-        [vmin, vmax] colour scale limits for the bias field.
-        [None, None] if no specific range is defined.
-    cmap_name_bias : str
-        Name of the matplotlib colormap for the bias field
-        (default 'hot_r').
-
-    Notes
-    -----
-    Assumes standard units: precipitation in mm/day, temperature in
-    K, winds in m/s, pressure in hPa, relative humidity in %. The
-    set of populated (metric_name, variable_name) combinations is
-    illustrative only, not exhaustive.
+    tuple[list[float | None], str, list[float | None], str]
+        ``(vminmax, cmap_name, vminmax_bias, cmap_name_bias)``.
     """
-
-    manually_defined = False
-    vminmax = [None, None]
-    vminmax_bias = [None, None]
-    cmap_name = "hot_r"
-    # A bias/relbias field straddles zero, so its default colormap is diverging
-    # with white in the middle -- brown-blue-green for precipitation (the CORDEX
-    # convention: brown = too dry), blue-red for everything else. Paired with the
-    # symmetric range resolve_styles derives, white sits exactly on zero.
     cmap_name_bias = "BrBG" if variable_name == "pr" else "RdBu_r"
-
-    if metric_name in ["mean"]:
-        cmap_name = "hot_r"
-        if variable_name in ["pr"]:
-            vminmax = [0, 40]
-            manually_defined = True
-        if variable_name in ["tas", "tasmax", "tasmin"]:
-            vminmax = [290, 305]
-            manually_defined = True
-        if variable_name in ["uas", "vas"]:
-            vminmax = [-2, 2]
-            manually_defined = True
-        if variable_name in ["psl"]:
-            vminmax = [1008, 1012]
-            manually_defined = True
-        if variable_name in ["hurs"]:
-            vminmax = [70, 90]
-            manually_defined = True
-
-    if metric_name in ["acorr"]:
-        if variable_name in ["pr"]:
-            vminmax = [0, 0.6]
-            vminmax_bias = [-0.3, 0.3]
-            manually_defined = True
-            cmap_name = "hot_r"
-            cmap_name_bias = "PiYG_r"
-
-    if metric_name in ["mv_pcorr", "mv_scorr"]:
-        if variable_name in ["pr"]:
-            vminmax = [-0.9, 0.9]
-            vminmax_bias = [-0.06, 0.06]
-            manually_defined = True
-            cmap_name = "PiYG_r"
-            cmap_name_bias = "PiYG_r"
-
-    if not manually_defined:
-        print(
-            "WARNING: color scales not set by get_example_color_scales() so may not match."
+    if metric_name == "mean" and variable_name in _EXAMPLE_MEAN_VMINMAX:
+        return (
+            list(_EXAMPLE_MEAN_VMINMAX[variable_name]),
+            "hot_r",
+            [None, None],
+            cmap_name_bias,
         )
+    if metric_name == "acorr" and variable_name == "pr":
+        return [0, 0.6], "hot_r", [-0.3, 0.3], "PiYG_r"
+    if metric_name in {"mv_pcorr", "mv_scorr"} and variable_name == "pr":
+        return [-0.9, 0.9], "PiYG_r", [-0.06, 0.06], "PiYG_r"
 
-    return vminmax, cmap_name, vminmax_bias, cmap_name_bias
+    print(
+        "WARNING: color scales not set by get_example_color_scales() so may not match."
+    )
+    return [None, None], "hot_r", [None, None], cmap_name_bias
 
 
 # ----------------------------------------------------------------------------
 # Plotting metadata per diagnostic metric, keyed by metric name:
-#   (title_name, units, VariableUnits, zarr_name, var_specific)
+#   (title_name, units, variable_units, zarr_name, var_specific)
 # Module level so the catalogue can be introspected -- see `skill_map_indices`.
 METRIC_INFO = {
     # fast (basic) track metrics
-    "mean": ("Climatology mean", "", True, "metrics_fast_field.zarr", None),
-    "p99": ("99% Quantile", "", True, "metrics_fast_field.zarr", None),
-    "p1": ("1% Quantile", "", True, "metrics_fast_field.zarr", None),
-    "max1day": ("Mean of max1day", "", True, "metrics_fast_field.zarr", None),
-    "min1day": ("Mean of min1day", "", True, "metrics_fast_field.zarr", None),
+    "mean": ("Climatology mean", "", True, _FAST_FIELD_STORE, None),
+    "p99": ("99% Quantile", "", True, _FAST_FIELD_STORE, None),
+    "p1": ("1% Quantile", "", True, _FAST_FIELD_STORE, None),
+    "max1day": ("Mean of max1day", "", True, _FAST_FIELD_STORE, None),
+    "min1day": ("Mean of min1day", "", True, _FAST_FIELD_STORE, None),
     "acorr": (
         "Auto-correlation",
-        "correlation",
+        _UNIT_CORRELATION,
         False,
-        "metrics_fast_field.zarr",
+        _FAST_FIELD_STORE,
         None,
     ),
     # pr: fast (basic) track metrics
@@ -682,144 +726,117 @@ METRIC_INFO = {
         "98% Quantile (wet days)",
         "",
         True,
-        "metrics_fast_pr_field.zarr",
+        _FAST_PR_FIELD_STORE,
         "pr",
     ),
     "sdii": (
         "Simple Daily Intensity Index",
         "",
         True,
-        "metrics_fast_pr_field.zarr",
+        _FAST_PR_FIELD_STORE,
         "pr",
     ),
-    "r1": ("Mean of r1", "no. days", False, "metrics_fast_pr_field.zarr", "pr"),
+    "r1": ("Mean of r1", _UNIT_NO_DAYS, False, _FAST_PR_FIELD_STORE, "pr"),
     # slow (extended) track metrics
     "annstd": (
         "Annual standard deviation",
         "",
         True,
-        "metrics_slow_field.zarr",
+        _SLOW_FIELD_STORE,
         None,
     ),
-    "p90": ("90% Quantile", "", True, "metrics_slow_field.zarr", None),
+    "p90": ("90% Quantile", "", True, _SLOW_FIELD_STORE, None),
     # pr: slow (extended) track metrics
     "p90wet": (
         "90% Quantile (wet days)",
         "",
         True,
-        "metrics_slow_pr_field.zarr",
+        _SLOW_PR_FIELD_STORE,
         "pr",
     ),
-    "r10": ("Mean of r10", "no. days", False, "metrics_slow_pr_field.zarr", "pr"),
-    "cdd": ("Mean of cdd", "no. days", False, "metrics_slow_pr_field.zarr", "pr"),
-    "cwd": ("Mean of cwd", "no. days", False, "metrics_slow_pr_field.zarr", "pr"),
+    "r10": ("Mean of r10", _UNIT_NO_DAYS, False, _SLOW_PR_FIELD_STORE, "pr"),
+    "cdd": ("Mean of cdd", _UNIT_NO_DAYS, False, _SLOW_PR_FIELD_STORE, "pr"),
+    "cwd": ("Mean of cwd", _UNIT_NO_DAYS, False, _SLOW_PR_FIELD_STORE, "pr"),
     # tasmax: slow (extended) track metrics
     "su": (
         "Mean no. Summer days",
-        "no. days",
+        _UNIT_NO_DAYS,
         False,
-        "metrics_slow_tasmax_field.zarr",
+        _SLOW_TASMAX_FIELD_STORE,
         "tasmax",
     ),
     "hot": (
         "Mean no. Hot days",
-        "no. days",
+        _UNIT_NO_DAYS,
         False,
-        "metrics_slow_tasmax_field.zarr",
+        _SLOW_TASMAX_FIELD_STORE,
         "tasmax",
     ),
     "ice": (
         "Mean no. Ice days",
-        "no. days",
+        _UNIT_NO_DAYS,
         False,
-        "metrics_slow_tasmax_field.zarr",
+        _SLOW_TASMAX_FIELD_STORE,
         "tasmax",
     ),
     # tasmin: slow (extended) track metrics
     "tropnight": (
         "Mean no. Tropical nights",
-        "no. days",
+        _UNIT_NO_DAYS,
         False,
-        "metrics_slow_tasmin_field.zarr",
+        _SLOW_TASMIN_FIELD_STORE,
         "tasmin",
     ),
     "frost": (
         "Mean no. Frost days",
-        "no. days",
+        _UNIT_NO_DAYS,
         False,
-        "metrics_slow_tasmin_field.zarr",
+        _SLOW_TASMIN_FIELD_STORE,
         "tasmin",
     ),
     # multivariate metrics
     "mv_pcorr": (
         "MV Pearson correlation",
-        "correlation",
+        _UNIT_CORRELATION,
         False,
-        "metrics_mv_field.zarr",
+        _MV_FIELD_STORE,
         None,
     ),
     "mv_scorr": (
         "MV Spearman correlation",
-        "correlation",
+        _UNIT_CORRELATION,
         False,
-        "metrics_mv_field.zarr",
+        _MV_FIELD_STORE,
         None,
     ),
 }
 
 
 # ----------------------------------------------------------------------------
-def get_variable_info(metric_name):
+def get_variable_info(
+    metric_name: str,
+) -> tuple[str, str, bool, str, str | None]:
     """
     Look up default plotting metadata for a given diagnostic metric.
-
-    Provides the title text, units, and the name of the Zarr file
-    the metric is stored in, along with flags describing how the
-    metric relates to variables.
 
     Parameters
     ----------
     metric_name : str
-        Name of the diagnostic metric, e.g. "mean", "p99", "acorr",
-        "p98wet", "mv_pcorr". See the `METRIC_INFO` dict in this
-        function for the full list of recognised names.
+        Name of the diagnostic metric in ``METRIC_INFO``.
 
     Returns
     -------
-    title_name : str
-        Default title text describing the metric, e.g.
-        "Climatology mean".
-    units : str
-        Default units string for the metric. Empty string if the
-        units instead depend on the underlying variable (see
-        `VariableUnits`).
-    VariableUnits : bool
-        True if the metric's units depend on the prediction
-        variable, in which case `units` should be filled in via
-        `get_units_scale` instead. False if `units` is definitive.
-    zarr_name : str
-        Filename of the Zarr diagnostics file this metric is stored
-        in, e.g. "metrics_fast_field.zarr".
-    var_specific : str or None
-        If not None, the single variable name this metric applies
-        to (e.g. "pr" for "p98wet"); the metric should not be used
-        with any other variable. None if the metric applies to any
-        variable.
-
-    Raises
-    ------
-    ValueError
-        If `metric_name` is not a recognised key in `METRIC_INFO`.
+    tuple[str, str, bool, str, str | None]
+        ``(title_name, units, variable_units, zarr_name, var_specific)``.
     """
-
     try:
-        title_name, units, VariableUnits, zarr_name, var_specific = METRIC_INFO[
+        title_name, units, variable_units, zarr_name, var_specific = METRIC_INFO[
             metric_name
         ]
     except KeyError:
-        raise ValueError(f"Unknown metric_name: {metric_name!r}")
+        raise ValueError(f"Unknown metric_name: {metric_name!r}") from None
 
-    return title_name, units, VariableUnits, zarr_name, var_specific
+    return title_name, units, variable_units, zarr_name, var_specific
 
 
 # ----------------------------------------------------------------------------
@@ -973,66 +990,124 @@ def plot_coords(ds, da, dims):
 PANEL_KINDS = ("raw", "bias", "relbias")
 
 
+def _compute_relbias_field(
+    raw: np.ndarray | None,
+    targ: np.ndarray | None,
+) -> np.ndarray | None:
+    """
+    Compute percentage relative bias ``100 * (raw - targ) / targ``, masking near-zero truth.
+
+    Parameters
+    ----------
+    raw : np.ndarray | None
+        Model field array.
+    targ : np.ndarray | None
+        Reference truth field array.
+
+    Returns
+    -------
+    np.ndarray | None
+        Relative bias field in percent, or ``None`` if either input is ``None``.
+    """
+    if targ is None or raw is None:
+        return None
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = 100.0 * (raw - targ) / targ
+    return np.where(np.abs(targ) < 1e-12, np.nan, rel)
+
+
+def _extract_skill_map_fields(
+    ds: xr.Dataset,
+    metric: str,
+    wanted: set[str],
+    member_dim: str | None,
+    member_num: int,
+    latlon_dims: tuple[str, str] | None,
+    scale: float,
+) -> tuple[dict[str, np.ndarray | None], tuple[str, str] | None, xr.DataArray | None]:
+    """
+    Extract and scale requested 2D diagnostic fields from an opened Zarr dataset.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Opened Zarr diagnostics dataset.
+    metric : str
+        Metric key.
+    wanted : set[str]
+        Subset of ``{"targ", "raw", "bias"}`` to read.
+    member_dim : str | None
+        Ensemble dimension name, or ``None``.
+    member_num : int
+        Member index (``>= 0``) or negative for ensemble mean.
+    latlon_dims : tuple[str, str] | None
+        Optional explicit horizontal dimension pair.
+    scale : float
+        Multiplicative unit scale factor.
+
+    Returns
+    -------
+    tuple[dict[str, np.ndarray | None], tuple[str, str] | None, xr.DataArray | None]
+        Extracted fields mapping, resolved horizontal dims, and a reference DataArray.
+    """
+    diag_of = {"targ": "targ", "raw": "pred", "bias": "bias"}
+    fields: dict[str, np.ndarray | None] = {}
+    dims: tuple[str, str] | None = None
+    ref_da: xr.DataArray | None = None
+    for kind in ("targ", "raw", "bias"):
+        if kind not in wanted:
+            continue
+        try:
+            da = ds["value"].sel(diagnostic=f"{diag_of[kind]}_{metric}_field").load()
+        except KeyError:
+            fields[kind] = None
+            continue
+        da = select_member(da, member_dim, 0 if kind == "targ" else member_num)
+        if dims is None:
+            dims, ref_da = horizontal_dims(da, latlon_dims), da
+        check_latlon_field(da, list(dims))
+        fields[kind] = da.values * scale
+    return fields, dims, ref_da
+
+
 def read_skill_map_metrics(
-    metrics_dir,
-    var,
-    metric="mean",
+    metrics_dir: str,
+    var: str,
+    metric: str = "mean",
     *,
-    kinds=("targ", "raw", "bias"),
-    member_dim="member",
-    member_num=0,
-    latlon_dims=None,
-):
-    """Map fields of one diagnostic for one variable, from one metrics directory.
+    kinds: Sequence[str] = ("targ", "raw", "bias"),
+    member_dim: str | None = "member",
+    member_num: int = 0,
+    latlon_dims: tuple[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """
+    Read map fields of one diagnostic for one variable from a metrics directory.
 
-    ``metrics_dir`` holds the ``metrics_*.zarr`` stores written by a single
-    ``ml-eval`` call; the store a metric lives in is looked up in
-    :data:`METRIC_INFO`. Depends only on ml-eval's output format -- no
-    directory-layout assumptions, so it is reusable from any project's own
-    plotting code (as ``read_var_skill_metrics`` and ``read_series`` are).
-
-    The truth field is always read at member 0; ``member_num`` applies to the
-    model fields only, matching how the target is stored with a length-1 member
-    dimension for consistency across submissions.
+    The truth field is always read at member 0; ``member_num`` applies to model
+    fields only.
 
     Parameters
     ----------
     metrics_dir : str
         Directory holding the zarr stores (e.g. ``<path>/<var>``).
     var : str
-        Variable the metrics describe -- used for the units, the colour scales
-        and the variable-specific check.
-    metric : str
-        Metric key; see :func:`skill_map_indices` for the catalogue.
-    kinds : tuple of str
-        Which fields to read: ``"targ"`` (the truth) and any of
-        :data:`PANEL_KINDS`. ``"relbias"`` is derived as
-        ``100 * (raw - targ) / targ``, masked where the truth is ~0, so it is
-        available for every metric rather than only the few ml-eval stores it
-        for.
-    member_dim : str or None
-        Name of the ensemble dimension, or None if there is none.
-    member_num : int
-        Member to plot: ``>= 0`` selects that member, ``< 0`` the mean over
-        members.
-    latlon_dims : tuple of str, optional
-        The two horizontal dimension names. None (default) reads them off the
-        data, so ``(lat, lon)`` and a curvilinear ``(y, x)`` both work.
+        Variable the metrics describe.
+    metric : str, default "mean"
+        Metric key; see :func:`skill_map_indices`.
+    kinds : Sequence[str], default ("targ", "raw", "bias")
+        Which fields to read (``"targ"`` and/or entries of ``PANEL_KINDS``).
+    member_dim : str | None, default "member"
+        Name of the ensemble dimension, or ``None``.
+    member_num : int, default 0
+        Member index (``>= 0``) or negative for ensemble mean.
+    latlon_dims : tuple[str, str] | None, optional
+        Optional explicit horizontal dimension pair.
 
     Returns
     -------
-    dict or None
-        ``None`` when the store is missing. Otherwise a dict holding the scaled
-        2-D fields under ``"fields"`` (``{kind: ndarray}``, a kind absent from
-        the store maps to None), the ``"lat"``/``"lon"`` arrays, and the display
-        metadata ``"units"``, ``"title"``, ``"vminmax"``, ``"cmap"``,
-        ``"vminmax_bias"``, ``"cmap_bias"``.
-
-    Raises
-    ------
-    ValueError
-        If ``metric`` is unknown, if it belongs to a different variable, or if a
-        field does not reduce to the expected lat/lon dims.
+    dict[str, Any] | None
+        Bundle dict holding scaled 2D fields, coordinates, and display metadata,
+        or ``None`` when the store or fields are missing.
     """
     title_name, units, variable_units, zarr_name, var_specific = get_variable_info(
         metric
@@ -1053,59 +1128,38 @@ def read_skill_map_metrics(
         return None
     ds = xr.open_zarr(store)
 
-    scale = 1
+    scale: float = 1.0
+    resolved_units: str | None = units
     if variable_units:
-        scale, units = get_units_scale(ds, var, is_zarr=True)
+        scale, resolved_units = get_units_scale(ds, var, is_zarr=True)
 
     vminmax, cmap_name, vminmax_bias, cmap_name_bias = get_example_color_scales(
         var, metric
     )
 
-    # relbias needs the truth and the prediction, whether or not they are drawn.
     wanted = set(kinds)
     if "relbias" in wanted:
         wanted |= {"targ", "raw"}
 
-    # kind -> the diagnostic ml-eval stores it under ("relbias" is derived below)
-    diag_of = {"targ": "targ", "raw": "pred", "bias": "bias"}
-
-    fields = {}
-    dims, ref_da = None, None
-    for kind in ("targ", "raw", "bias"):
-        if kind not in wanted:
-            continue
-        try:
-            da = ds["value"].sel(diagnostic=f"{diag_of[kind]}_{metric}_field").load()
-        except KeyError:
-            fields[kind] = None
-            continue
-        # The target carries a length-1 member dim for consistency: always m0.
-        da = select_member(da, member_dim, 0 if kind == "targ" else member_num)
-        if dims is None:
-            dims, ref_da = horizontal_dims(da, latlon_dims), da
-        check_latlon_field(da, list(dims))
-        fields[kind] = da.values * scale
+    fields, dims, ref_da = _extract_skill_map_fields(
+        ds, metric, wanted, member_dim, member_num, latlon_dims, scale
+    )
     if dims is None:
         return None
 
     if "relbias" in kinds:
-        targ, raw = fields.get("targ"), fields.get("raw")
-        if targ is None or raw is None:
-            fields["relbias"] = None
-        else:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                rel = 100.0 * (raw - targ) / targ
-            fields["relbias"] = np.where(np.abs(targ) < 1e-12, np.nan, rel)
+        fields["relbias"] = _compute_relbias_field(
+            fields.get("raw"), fields.get("targ")
+        )
 
-    # drop the helpers the caller did not ask to draw
-    fields = {k: v for k, v in fields.items() if k in kinds}
+    filtered_fields = {k: v for k, v in fields.items() if k in kinds}
     lat, lon = plot_coords(ds, ref_da, dims)
 
     return {
-        "fields": fields,
+        "fields": filtered_fields,
         "lat": lat,
         "lon": lon,
-        "units": units,
+        "units": resolved_units,
         "title": title_name,
         "vminmax": vminmax,
         "cmap": cmap_name,
@@ -1145,97 +1199,115 @@ def _pick(override, var):
     return override
 
 
-def resolve_styles(
-    bundles,
-    var,
-    kind,
-    *,
-    vminmax=None,
-    vminmax_bias=None,
-    cmap=None,
-    cmap_bias=None,
-    raw_symmetric=False,
-):
-    """Colour scales for one variable's panels, by explicit precedence.
-
-    For each of the two panel families -- the field itself and, when ``kind`` is
-    not ``"raw"``, the error -- the range is taken from the first of:
-
-    1. the caller's ``vminmax`` / ``vminmax_bias`` (a ``[vmin, vmax]`` pair, or a
-       ``{var: pair}`` mapping when a figure spans several variables). The string
-       ``"auto"`` means "skip the catalogue and go straight to step 3" -- useful
-       when a catalogue entry is pinned for a different domain than yours;
-    2. :func:`get_example_color_scales`, whichever entries it pins;
-    3. a range derived from the plotted data, shared by every panel of this
-       variable (symmetric about zero for the error panels).
-
-    Rule 3 is what keeps two models comparable when the catalogue has no entry:
-    without it matplotlib autoscales each panel separately and equal-looking
-    maps can differ by a factor.
+def _resolve_color_range(
+    override: Any,
+    var: str,
+    catalogue_range: Any,
+    fields: Sequence[Any],
+    symmetric: bool,
+) -> Any:
+    """
+    Resolve ``[vmin, vmax]`` using override > catalogue > shared data range precedence.
 
     Parameters
     ----------
-    bundles : iterable of dict
-        The :func:`read_skill_map_metrics` bundles drawn for this variable (the truth
-        and every model).
+    override : Any
+        Caller override (pair, ``"auto"``, per-variable dict, or ``None``).
     var : str
-        Variable being styled -- selects the per-variable slice of an override.
-    kind : {"raw", "bias", "relbias"}
-        Which error family, if any, the model panels show.
-    vminmax, vminmax_bias : list, "auto", or mapping, optional
-        Explicit ranges for the field and the error panels; ``"auto"`` forces
-        the data-derived range even when the catalogue has an entry.
-    cmap, cmap_bias : str or mapping, optional
-        Explicit colormaps for the same two families.
-    raw_symmetric : bool
-        Centre a derived field range on zero. The skill maps plot a field
-        (False); the signal maps plot a *change*, which straddles zero exactly
-        as an error does (True).
+        Variable name for per-variable overrides.
+    catalogue_range : Any
+        Fallback range from the catalogue.
+    fields : Sequence[Any]
+        Plotted fields used to compute a shared data range when unpinned.
+    symmetric : bool
+        If True, centre a data-derived range symmetrically around zero.
 
     Returns
     -------
-    dict
-        ``{"raw": (cmap, vminmax, units), <kind>: (cmap, vminmax, units)}``,
-        ready for :func:`_panel`. ``"targ"`` is an alias of ``"raw"``.
+    Any
+        Resolved ``[vmin, vmax]`` range.
     """
-    bundles = [b for b in bundles if b is not None]
-    if not bundles:
-        return {}
-    first = bundles[0]
-
-    # --- the field itself (truth and, unless kind replaces them, the models) --
-    rng = _pick(vminmax, var)
+    rng = _pick(override, var)
     if rng == "auto":
-        rng = None  # skip the catalogue, fall through to the data
+        rng = None
     elif not _is_set(rng):
-        rng = first["vminmax"]
+        rng = catalogue_range
     if not _is_set(rng):
-        rng = _shared_range(
-            [b["fields"].get(k) for b in bundles for k in ("targ", "raw")],
-            symmetric=raw_symmetric,
-        )
+        return _shared_range(fields, symmetric=symmetric)
+    return rng
+
+
+def resolve_styles(
+    bundles: Iterable[dict[str, Any] | None],
+    var: str,
+    kind: str,
+    *,
+    vminmax: Any = None,
+    vminmax_bias: Any = None,
+    cmap: Any = None,
+    cmap_bias: Any = None,
+    raw_symmetric: bool = False,
+) -> dict[str, tuple[Any, Any, Any]]:
+    """
+    Resolve colour scales and colormaps for one variable's panels.
+
+    Applies explicit precedence: caller override > catalogue > shared data range.
+
+    Parameters
+    ----------
+    bundles : Iterable[dict[str, Any] | None]
+        Metric bundles drawn for this variable.
+    var : str
+        Variable name.
+    kind : str
+        Model panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+    vminmax : Any, optional
+        Explicit range override (or ``"auto"``) for raw/truth panels.
+    vminmax_bias : Any, optional
+        Explicit range override (or ``"auto"``) for error panels.
+    cmap : Any, optional
+        Explicit colormap override for raw/truth panels.
+    cmap_bias : Any, optional
+        Explicit colormap override for error panels.
+    raw_symmetric : bool, default False
+        Centre data-derived raw ranges on zero (used for signal maps).
+
+    Returns
+    -------
+    dict[str, tuple[Any, Any, Any]]
+        Mapping of panel kind to ``(colormap, vminmax, units)``.
+    """
+    valid_bundles = [b for b in bundles if b is not None]
+    if not valid_bundles:
+        return {}
+    first = valid_bundles[0]
+
+    raw_rng = _resolve_color_range(
+        vminmax,
+        var,
+        first["vminmax"],
+        [b["fields"].get(k) for b in valid_bundles for k in ("targ", "raw")],
+        symmetric=raw_symmetric,
+    )
     raw_style = (
         plt.get_cmap(_pick(cmap, var) or first["cmap"]),
-        rng,
+        raw_rng,
         first["units"],
     )
-    styles = {"raw": raw_style, "targ": raw_style}
+    styles: dict[str, tuple[Any, Any, Any]] = {"raw": raw_style, "targ": raw_style}
 
-    # --- the error panels ----------------------------------------------------
     if kind != "raw":
-        rng = _pick(vminmax_bias, var)
-        if rng == "auto":
-            rng = None  # skip the catalogue, fall through to the data
-        elif not _is_set(rng):
-            # a percentage has nothing to do with the stored (unit-ful) range
-            rng = [None, None] if kind == "relbias" else first["vminmax_bias"]
-        if not _is_set(rng):
-            rng = _shared_range(
-                [b["fields"].get(kind) for b in bundles], symmetric=True
-            )
+        cat_bias = [None, None] if kind == "relbias" else first["vminmax_bias"]
+        bias_rng = _resolve_color_range(
+            vminmax_bias,
+            var,
+            cat_bias,
+            [b["fields"].get(kind) for b in valid_bundles],
+            symmetric=True,
+        )
         styles[kind] = (
             plt.get_cmap(_pick(cmap_bias, var) or first["cmap_bias"]),
-            rng,
+            bias_rng,
             "%" if kind == "relbias" else first["units"],
         )
     return styles
@@ -1286,8 +1358,8 @@ def _draw(panels, out_dir, filename, figtitle, ncols, nrows, panel_size=2.6):
         title_list=[p[3] for p in panels],
         cbartitle_list=[p[4] for p in panels],
         color_map_list=[p[5] for p in panels],
-        FIGWIDTH=None,
-        FIGHEIGHT=None,
+        figwidth=None,
+        figheight=None,
         panel_size=panel_size,
         title_fs=None,
         figtitle=figtitle,
@@ -1307,220 +1379,243 @@ def _figure_title(title, name, metric_title, kind, season, experiment_info):
     return title
 
 
-def render_multivar_maps(
-    per_model,
-    truth,
-    out_dir,
-    *,
-    variables,
-    models=None,
-    metric="mean",
-    kind="raw",
-    season="annual",
-    member_num=0,
-    experiment_info=None,
-    title=None,
-    filename=None,
-    ncols=None,
-    nrows=None,
-    panel_size=2.6,
-    vminmax=None,
-    vminmax_bias=None,
-    cmap=None,
-    cmap_bias=None,
-    raw_symmetric=False,
-):
-    """Render one index across variables (columns) and models (rows).
+@dataclass(frozen=True)
+class _MapRenderOptions:
+    """Optional layout and color-scale settings shared by map renderers."""
 
-    The grid is ``(1 + N models) x len(variables)``: the truth occupies the top
-    row when ``truth`` is given, and each model row shows ``kind`` -- the index
-    itself (``"raw"``), its bias, or its relative bias.
+    experiment_info: str | None = None
+    title: str | None = None
+    filename: str | None = None
+    ncols: int | None = None
+    nrows: int | None = None
+    panel_size: float = 2.6
+    vminmax: Any = None
+    vminmax_bias: Any = None
+    cmap: Any = None
+    cmap_bias: Any = None
+    raw_symmetric: bool = False
+
+
+def _extract_render_options(
+    caller: str,
+    kwargs: dict[str, Any],
+) -> _MapRenderOptions:
+    """
+    Pop shared map-rendering keyword arguments into a typed options object.
 
     Parameters
     ----------
-    per_model : mapping
-        ``{label: {var: read_skill_map_metrics(...) dict}}``.
-    truth : mapping or None
-        ``{var: read_skill_map_metrics(...) dict}`` for the top row; None omits it.
+    caller : str
+        Public function name for error reporting on unknown keywords.
+    kwargs : dict[str, Any]
+        Keyword dictionary passed by the caller.
+
+    Returns
+    -------
+    _MapRenderOptions
+        Parsed layout and color-scale options.
+    """
+    opts = _MapRenderOptions(
+        experiment_info=kwargs.pop("experiment_info", None),
+        title=kwargs.pop("title", None),
+        filename=kwargs.pop("filename", None),
+        ncols=kwargs.pop("ncols", None),
+        nrows=kwargs.pop("nrows", None),
+        panel_size=float(kwargs.pop("panel_size", 2.6)),
+        vminmax=kwargs.pop("vminmax", None),
+        vminmax_bias=kwargs.pop("vminmax_bias", None),
+        cmap=kwargs.pop("cmap", None),
+        cmap_bias=kwargs.pop("cmap_bias", None),
+        raw_symmetric=bool(kwargs.pop("raw_symmetric", False)),
+    )
+    if kwargs:
+        raise TypeError(
+            f"{caller}() got unexpected keyword arguments: {sorted(kwargs)}"
+        )
+    return opts
+
+
+def _resolve_validated_models(
+    per_model: Mapping[str, Any],
+    models: Iterable[str] | None,
+    kind: str,
+) -> list[str]:
+    """
+    Validate ``kind`` and return ordered model labels present in ``per_model``.
+
+    Parameters
+    ----------
+    per_model : Mapping[str, Any]
+        Pre-read model bundles.
+    models : Iterable[str] | None
+        Optional explicit model ordering.
+    kind : str
+        Requested panel kind.
+
+    Returns
+    -------
+    list[str]
+        Filtered list of model labels.
+    """
+    if kind not in PANEL_KINDS:
+        raise ValueError(f"kind must be one of {PANEL_KINDS}, got {kind!r}.")
+    return [m for m in (models if models is not None else per_model) if m in per_model]
+
+
+def render_multivar_maps(
+    per_model: Mapping[str, Mapping[str, dict[str, Any]]],
+    truth: Mapping[str, dict[str, Any] | None] | None,
+    out_dir: str,
+    *,
+    variables: Iterable[str],
+    models: Iterable[str] | None = None,
+    metric: str = "mean",
+    kind: str = "raw",
+    season: str | None = "annual",
+    member_num: int = 0,
+    **kwargs: Any,
+) -> str:
+    """
+    Render one index across variables (columns) and models (rows).
+
+    The grid is ``(1 + N models) x len(variables)``: the truth occupies the top
+    row when ``truth`` is given, and each model row shows ``kind``.
+
+    Parameters
+    ----------
+    per_model : Mapping[str, Mapping[str, dict[str, Any]]]
+        ``{label: {var: bundle}}``.
+    truth : Mapping[str, dict[str, Any] | None] | None
+        ``{var: bundle}`` for the top row, or ``None`` to omit it.
     out_dir : str
         Output directory (created if missing).
-    variables : iterable of str
+    variables : Iterable[str]
         Column order.
-    models : iterable of str, optional
+    models : Iterable[str] | None, optional
         Row order; defaults to the order of ``per_model``.
-    metric : str
-        Metric key -- title and file name only, the fields were already selected.
-    kind : {"raw", "bias", "relbias"}
-        What the model rows show.
-    season, member_num, experiment_info, title, filename
-        Season label, member label, extra title text, full-title override and
-        file-name override (without the ``.png``).
-    ncols, nrows
-        Panel grid; defaults to one column per variable and one row per model
-        (plus the truth row). ``nrows`` is a minimum and grows to fit.
-    panel_size : float
-        Height of one map in inches. Each panel carries its own colourbar, so
-        raise it if a row's titles crowd the bar above them.
-    vminmax, vminmax_bias, cmap, cmap_bias
-        Colour-scale overrides, each either one value for the whole figure or a
-        ``{var: value}`` mapping. They win over
-        :func:`get_example_color_scales`, which in turn wins over the range
-        derived from the data; see :func:`resolve_styles`. Since the columns are
-        different variables, each column keeps its own scale and its own
-        colourbar either way.
+    metric : str, default "mean"
+        Metric key for title and default filename.
+    kind : str, default "raw"
+        Model panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+    season : str | None, default "annual"
+        Season label for title and default filename.
+    member_num : int, default 0
+        Member index for default filename suffix.
+    **kwargs : Any
+        Optional layout/style keywords: ``experiment_info``, ``title``,
+        ``filename``, ``ncols``, ``nrows``, ``panel_size``, ``vminmax``,
+        ``vminmax_bias``, ``cmap``, ``cmap_bias``, ``raw_symmetric``.
 
     Returns
     -------
     str
         Path of the PNG written.
     """
-    if kind not in PANEL_KINDS:
-        raise ValueError(f"kind must be one of {PANEL_KINDS}, got {kind!r}.")
-    variables = list(variables)
-    models = [
-        m for m in (models if models is not None else per_model) if m in per_model
-    ]
-    if not variables or not models:
+    opts = _extract_render_options("render_multivar_maps", dict(kwargs))
+    var_list = list(variables)
+    model_list = _resolve_validated_models(per_model, models, kind)
+    if not var_list or not model_list:
         raise ValueError("nothing to plot: need at least one variable and one model.")
 
     any_info = next(
         (
             per_model[m][v]
-            for m in models
-            for v in variables
+            for m in model_list
+            for v in var_list
             if per_model[m].get(v) is not None
         ),
         None,
     )
-    metric_title = (truth or {}).get(variables[0], any_info or {}).get("title", metric)
+    first_info = (truth or {}).get(var_list[0]) or any_info or {}
+    metric_title = first_info.get("title", metric)
 
-    # one style per variable (i.e. per column), shared by every row
     styles = {
         var: resolve_styles(
-            [(truth or {}).get(var)] + [per_model[m].get(var) for m in models],
+            [(truth or {}).get(var)] + [per_model[m].get(var) for m in model_list],
             var,
             kind,
-            vminmax=vminmax,
-            vminmax_bias=vminmax_bias,
-            cmap=cmap,
-            cmap_bias=cmap_bias,
-            raw_symmetric=raw_symmetric,
+            vminmax=opts.vminmax,
+            vminmax_bias=opts.vminmax_bias,
+            cmap=opts.cmap,
+            cmap_bias=opts.cmap_bias,
+            raw_symmetric=opts.raw_symmetric,
         )
-        for var in variables
+        for var in var_list
     }
 
-    panels = []
+    panels: list[Any] = []
     if truth is not None:
-        for var in variables:
-            panels.append(_panel(truth.get(var), "targ", f"Truth: {var}", styles[var]))
-    for i, model in enumerate(models):
-        # only the bottom row's colourbar is labelled: with a bar under every
-        # panel, a label anywhere else collides with the title below it
-        last = i == len(models) - 1
-        for var in variables:
-            info = per_model[model].get(var)
-            label = model if kind == "raw" else f"{kind}: {model}"
-            panels.append(_panel(info, kind, f"{label}: {var}", styles[var], cbar=last))
-
-    name = f"{len(models)} models" if len(models) > 1 else models[0]
-    figtitle = _figure_title(title, name, metric_title, kind, season, experiment_info)
-    if filename is None:
-        filename = (
-            f"multivar_maps_{metric}_{kind}"
-            f"{_member_tag(member_num)}{_season_suffix(season)}"
+        panels.extend(
+            _panel(truth.get(var), "targ", f"Truth: {var}", styles[var])
+            for var in var_list
         )
+    for i, model in enumerate(model_list):
+        last = i == len(model_list) - 1
+        label = model if kind == "raw" else f"{kind}: {model}"
+        panels.extend(
+            _panel(
+                per_model[model].get(var),
+                kind,
+                f"{label}: {var}",
+                styles[var],
+                cbar=last,
+            )
+            for var in var_list
+        )
+
+    name = f"{len(model_list)} models" if len(model_list) > 1 else model_list[0]
+    figtitle = _figure_title(
+        opts.title, name, metric_title, kind, season, opts.experiment_info
+    )
+    resolved_fname = opts.filename or (
+        f"multivar_maps_{metric}_{kind}"
+        f"{_member_tag(member_num)}{_season_suffix(season)}"
+    )
     return _draw(
-        panels, out_dir, filename, figtitle, ncols or len(variables), nrows, panel_size
+        panels,
+        out_dir,
+        resolved_fname,
+        figtitle,
+        opts.ncols or len(var_list),
+        opts.nrows,
+        opts.panel_size,
     )
 
 
-def render_var_maps(
-    per_model,
-    truth,
-    var,
-    out_dir,
-    *,
-    models=None,
-    metric="mean",
-    kind="raw",
-    season="annual",
-    member_num=0,
-    experiment_info=None,
-    title=None,
-    filename=None,
-    ncols=None,
-    nrows=None,
-    panel_size=2.6,
-    vminmax=None,
-    vminmax_bias=None,
-    cmap=None,
-    cmap_bias=None,
-    raw_symmetric=False,
-):
-    """Render one index for one variable, one model per row.
-
-    Column 1 holds the truth at ``(1, 1)`` (blank below it) when ``truth`` is
-    given, column 2 the model's field, and -- when ``kind`` is ``"bias"`` or
-    ``"relbias"`` -- column 3 that model's error. With ``kind="raw"`` there is
-    no third column.
+def _build_var_map_panels(
+    model_list: list[str],
+    per_model: Mapping[str, dict[str, Any]],
+    truth: dict[str, Any] | None,
+    kind: str,
+    styles: dict[str, tuple[Any, Any, Any]],
+) -> list[Any]:
+    """
+    Assemble the row-major panel list for a single-variable map figure.
 
     Parameters
     ----------
-    per_model : mapping
-        ``{label: read_skill_map_metrics(...) dict}``.
-    truth : dict or None
-        The bundle supplying the ``targ`` field for ``(1, 1)``; None omits the
-        truth column entirely.
-    var : str
-        Variable being plotted (one figure).
-    out_dir : str
-        Output directory (created if missing).
-    models : iterable of str, optional
-        Row order; defaults to the order of ``per_model``.
-    metric : str
-        Metric key -- title and file name only.
-    kind : {"raw", "bias", "relbias"}
-        ``"raw"`` plots the index alone; the others add the error column.
-    season, member_num, experiment_info, title, filename, ncols, nrows
-        As in :func:`render_multivar_maps`.
-    vminmax, vminmax_bias, cmap, cmap_bias
-        Colour-scale overrides; see :func:`resolve_styles`. Columns 1-2 (the
-        truth and the models) always share one scale so they are comparable;
-        column 3 (the error) carries its own.
+    model_list : list[str]
+        Ordered model row labels.
+    per_model : Mapping[str, dict[str, Any]]
+        Pre-read model bundles.
+    truth : dict[str, Any] | None
+        Optional truth bundle placed at ``(1, 1)``.
+    kind : str
+        Model panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+    styles : dict[str, tuple[Any, Any, Any]]
+        Resolved color scales and colormaps per panel kind.
 
     Returns
     -------
-    str
-        Path of the PNG written.
+    list[Any]
+        Ordered list of panel tuples for :func:`_draw`.
     """
-    if kind not in PANEL_KINDS:
-        raise ValueError(f"kind must be one of {PANEL_KINDS}, got {kind!r}.")
-    models = [
-        m for m in (models if models is not None else per_model) if m in per_model
-    ]
-    if not models:
-        raise ValueError("per_model holds no models to plot.")
-
-    metric_title = (truth or per_model[models[0]] or {}).get("title", metric)
-
-    styles = resolve_styles(
-        [truth] + [per_model[m] for m in models],
-        var,
-        kind,
-        vminmax=vminmax,
-        vminmax_bias=vminmax_bias,
-        cmap=cmap,
-        cmap_bias=cmap_bias,
-        raw_symmetric=raw_symmetric,
-    )
-
-    panels = []
-    for i, model in enumerate(models):
-        # only the bottom row's colourbars are labelled (see render_multivar_maps)
-        last = i == len(models) - 1
+    panels: list[Any] = []
+    for i, model in enumerate(model_list):
+        last = i == len(model_list) - 1
         if truth is not None:
             panels.append(
-                _panel(truth, "targ", "Truth", styles, cbar=(len(models) == 1))
+                _panel(truth, "targ", "Truth", styles, cbar=(len(model_list) == 1))
                 if i == 0
                 else BLANK
             )
@@ -1529,16 +1624,94 @@ def render_var_maps(
             panels.append(
                 _panel(per_model[model], kind, f"{kind}: {model}", styles, cbar=last)
             )
+    return panels
 
-    if ncols is None:
-        ncols = (1 if truth is not None else 0) + (1 if kind == "raw" else 2)
-    figtitle = _figure_title(title, var, metric_title, kind, season, experiment_info)
-    if filename is None:
-        filename = (
-            f"var_maps_{var}_{metric}_{kind}"
-            f"{_member_tag(member_num)}{_season_suffix(season)}"
-        )
-    return _draw(panels, out_dir, filename, figtitle, ncols, nrows, panel_size)
+
+def render_var_maps(
+    per_model: Mapping[str, dict[str, Any]],
+    truth: dict[str, Any] | None,
+    var: str,
+    out_dir: str,
+    *,
+    models: Iterable[str] | None = None,
+    metric: str = "mean",
+    kind: str = "raw",
+    season: str | None = "annual",
+    member_num: int = 0,
+    **kwargs: Any,
+) -> str:
+    """
+    Render one index for one variable, one model per row.
+
+    Column 1 holds the truth at ``(1, 1)`` when ``truth`` is given, column 2
+    holds each model's field, and column 3 holds the error when ``kind != "raw"``.
+
+    Parameters
+    ----------
+    per_model : Mapping[str, dict[str, Any]]
+        ``{label: bundle}``.
+    truth : dict[str, Any] | None
+        Bundle supplying the ``targ`` field for ``(1, 1)``, or ``None``.
+    var : str
+        Variable being plotted.
+    out_dir : str
+        Output directory (created if missing).
+    models : Iterable[str] | None, optional
+        Row order; defaults to the order of ``per_model``.
+    metric : str, default "mean"
+        Metric key for title and default filename.
+    kind : str, default "raw"
+        Model panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+    season : str | None, default "annual"
+        Season label for title and default filename.
+    member_num : int, default 0
+        Member index for default filename suffix.
+    **kwargs : Any
+        Optional layout/style keywords: ``experiment_info``, ``title``,
+        ``filename``, ``ncols``, ``nrows``, ``panel_size``, ``vminmax``,
+        ``vminmax_bias``, ``cmap``, ``cmap_bias``, ``raw_symmetric``.
+
+    Returns
+    -------
+    str
+        Path of the PNG written.
+    """
+    opts = _extract_render_options("render_var_maps", dict(kwargs))
+    model_list = _resolve_validated_models(per_model, models, kind)
+    if not model_list:
+        raise ValueError("per_model holds no models to plot.")
+
+    metric_title = (truth or per_model[model_list[0]] or {}).get("title", metric)
+    styles = resolve_styles(
+        [truth] + [per_model[m] for m in model_list],
+        var,
+        kind,
+        vminmax=opts.vminmax,
+        vminmax_bias=opts.vminmax_bias,
+        cmap=opts.cmap,
+        cmap_bias=opts.cmap_bias,
+        raw_symmetric=opts.raw_symmetric,
+    )
+
+    panels = _build_var_map_panels(model_list, per_model, truth, kind, styles)
+    default_ncols = (1 if truth is not None else 0) + (1 if kind == "raw" else 2)
+    resolved_ncols = default_ncols if opts.ncols is None else opts.ncols
+    figtitle = _figure_title(
+        opts.title, var, metric_title, kind, season, opts.experiment_info
+    )
+    resolved_fname = opts.filename or (
+        f"var_maps_{var}_{metric}_{kind}"
+        f"{_member_tag(member_num)}{_season_suffix(season)}"
+    )
+    return _draw(
+        panels,
+        out_dir,
+        resolved_fname,
+        figtitle,
+        resolved_ncols,
+        opts.nrows,
+        opts.panel_size,
+    )
 
 
 def _read_sources(
@@ -1583,85 +1756,69 @@ def _truth_source(by_label, reference, reference_path):
     return label, (reference_path or by_label[label])
 
 
-def plot_multivar_skill_maps(
-    paths,
-    out,
-    variables,
-    *,
-    metric="mean",
-    kind="raw",
-    show_truth=True,
-    reference=None,
-    reference_path=None,
-    season="annual",
-    member_dim="member",
-    member_num=0,
-    latlon_dims=None,
-    **kwargs,
-):
-    """Plot one index across several variables and models, as a single figure.
-
-    Convenience wrapper over :func:`read_skill_map_metrics` + :func:`render_multivar_maps`.
-    Columns are the variables, rows are the models, and the truth takes the top
-    row -- the map counterpart of ``plot_multivar_skill_scorecard``.
+def _load_skill_map_data(
+    paths: Any,
+    variables: Iterable[str],
+    metric: str,
+    kind: str,
+    show_truth: bool,
+    reference: str | None,
+    reference_path: str | None,
+    member_dim: str | None,
+    member_num: int,
+    latlon_dims: tuple[str, str] | None,
+) -> tuple[
+    dict[str, str],
+    list[str],
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, dict[str, Any] | None] | None,
+]:
+    """
+    Load per-model and optional truth bundles for skill diagnostic maps.
 
     Parameters
     ----------
-    paths : mapping or sequence
-        ``{label: path}`` (see ``plot_hexagon.normalize_paths``); ``path`` is the
-        model's base directory and one variable's stores are read from
-        ``<path>/<var>/``. One entry = one row, in the given order.
-    out : str
-        Output directory for the PNG.
-    variables : iterable of str
-        Variables to plot, one column each.
+    paths : Any
+        Mapping or sequence of model base directories.
+    variables : Iterable[str]
+        Variables to load.
     metric : str
-        Metric key; see :func:`skill_map_indices`.
-    kind : {"raw", "bias", "relbias"}
-        What the model rows show: the index itself, its bias against the truth,
-        or that bias as a percentage of the truth.
+        Metric key.
+    kind : str
+        Panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
     show_truth : bool
-        Draw the truth as the top row. The truth is stored in every model's own
-        bundle, so this costs no extra run.
-    reference : str, optional
-        Label whose store supplies the truth row; default the first entry.
-    reference_path : str, optional
-        Base directory to read the truth from, when it is not one of ``paths``.
-    season : str
-        Label only -- title and output file name.
-    member_dim, member_num, latlon_dims
-        Passed to :func:`read_skill_map_metrics`.
-    **kwargs
-        Forwarded to :func:`render_multivar_maps` (``title``, ``filename``,
-        ``experiment_info``, ``ncols``, ``nrows``, and the colour-scale
-        overrides ``vminmax`` / ``vminmax_bias`` / ``cmap`` / ``cmap_bias`` --
-        each one value or a ``{var: value}`` mapping).
+        Whether to load truth fields.
+    reference : str | None
+        Optional reference label for truth lookup.
+    reference_path : str | None
+        Optional reference directory override for truth lookup.
+    member_dim : str | None
+        Ensemble dimension name.
+    member_num : int
+        Member index (``>= 0``) or negative for ensemble mean.
+    latlon_dims : tuple[str, str] | None
+        Optional explicit horizontal dimension pair.
 
     Returns
     -------
-    str or None
-        Path of the PNG written, or None when no source had data.
+    tuple[dict[str, str], list[str], dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, Any] | None] | None]
+        Normalised paths, variable list, per-model bundles, and optional truth bundles.
     """
     by_label = normalize_paths(paths)
-    variables = list(variables)
+    var_list = list(variables)
+    kinds = ("raw",) if kind == "raw" else ("targ", "raw", kind)
     per_model = _read_sources(
-        by_label,
-        variables,
-        metric,
-        ("raw",) if kind == "raw" else ("targ", "raw", kind),
-        member_dim,
-        member_num,
-        latlon_dims,
+        by_label, var_list, metric, kinds, member_dim, member_num, latlon_dims
     )
     if not per_model:
         print(f"[maps] {metric}: no metrics found -- nothing plotted.")
-        return None
+        return by_label, var_list, {}, None
 
-    truth = None
+    truth: dict[str, dict[str, Any] | None] | None = None
     if show_truth:
         _, truth_base = _truth_source(by_label, reference, reference_path)
         truth = {}
-        for var in variables:
+        for var in var_list:
             d = metrics_dir(truth_base, var)
             if os.path.isdir(d):
                 truth[var] = read_skill_map_metrics(
@@ -1672,12 +1829,84 @@ def plot_multivar_skill_maps(
                     member_dim=member_dim,
                     latlon_dims=latlon_dims,
                 )
+    return by_label, var_list, per_model, truth
 
+
+def plot_multivar_skill_maps(
+    paths: Any,
+    out: str,
+    variables: Iterable[str],
+    *,
+    metric: str = "mean",
+    kind: str = "raw",
+    show_truth: bool = True,
+    reference: str | None = None,
+    reference_path: str | None = None,
+    season: str | None = "annual",
+    member_dim: str | None = "member",
+    member_num: int = 0,
+    latlon_dims: tuple[str, str] | None = None,
+    **kwargs: Any,
+) -> str | None:
+    """
+    Plot one index across several variables and models as a single figure.
+
+    Convenience wrapper over :func:`read_skill_map_metrics` and
+    :func:`render_multivar_maps`.
+
+    Parameters
+    ----------
+    paths : Any
+        ``{label: path}`` mapping or sequence of model base directories.
+    out : str
+        Output directory for the PNG.
+    variables : Iterable[str]
+        Variables to plot, one column each.
+    metric : str, default "mean"
+        Metric key; see :func:`skill_map_indices`.
+    kind : str, default "raw"
+        Model row panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+    show_truth : bool, default True
+        Whether to draw the truth as the top row.
+    reference : str | None, optional
+        Label whose store supplies the truth row.
+    reference_path : str | None, optional
+        Base directory to read the truth from when not in ``paths``.
+    season : str | None, default "annual"
+        Season label for title and output filename.
+    member_dim : str | None, default "member"
+        Ensemble dimension name.
+    member_num : int, default 0
+        Member index or negative for ensemble mean.
+    latlon_dims : tuple[str, str] | None, optional
+        Optional explicit horizontal dimension pair.
+    **kwargs : Any
+        Forwarded to :func:`render_multivar_maps`.
+
+    Returns
+    -------
+    str | None
+        Path of the PNG written, or ``None`` when no source had data.
+    """
+    by_label, var_list, per_model, truth = _load_skill_map_data(
+        paths,
+        variables,
+        metric,
+        kind,
+        show_truth,
+        reference,
+        reference_path,
+        member_dim,
+        member_num,
+        latlon_dims,
+    )
+    if not per_model:
+        return None
     return render_multivar_maps(
         per_model,
         truth,
         out,
-        variables=variables,
+        variables=var_list,
         models=[m for m in by_label if m in per_model],
         metric=metric,
         kind=kind,
@@ -1688,90 +1917,84 @@ def plot_multivar_skill_maps(
 
 
 def plot_var_skill_maps(
-    paths,
-    out,
-    variables,
+    paths: Any,
+    out: str,
+    variables: Iterable[str],
     *,
-    metric="mean",
-    kind="raw",
-    show_truth=True,
-    reference=None,
-    reference_path=None,
-    season="annual",
-    member_dim="member",
-    member_num=0,
-    latlon_dims=None,
-    **kwargs,
-):
-    """Plot one index for one variable at a time, one model per row.
+    metric: str = "mean",
+    kind: str = "raw",
+    show_truth: bool = True,
+    reference: str | None = None,
+    reference_path: str | None = None,
+    season: str | None = "annual",
+    member_dim: str | None = "member",
+    member_num: int = 0,
+    latlon_dims: tuple[str, str] | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    """
+    Plot one index for one variable at a time, one model per row.
 
-    Convenience wrapper over :func:`read_skill_map_metrics` + :func:`render_var_maps`.
-    The truth sits at ``(1, 1)``, the models fill column 2, and their error --
-    when ``kind`` is ``"bias"`` or ``"relbias"`` -- column 3. The map
-    counterpart of ``plot_var_skill_scorecard``.
+    Convenience wrapper over :func:`read_skill_map_metrics` and
+    :func:`render_var_maps`.
 
     Parameters
     ----------
-    paths : mapping or sequence
-        ``{label: path}`` as in :func:`plot_multivar_skill_maps`. One entry = one row.
+    paths : Any
+        ``{label: path}`` mapping or sequence of model base directories.
     out : str
         Output directory for the PNGs.
-    variables : iterable of str
+    variables : Iterable[str]
         Variables to plot (one figure each).
-    metric, kind, show_truth, reference, reference_path, season
-        As in :func:`plot_multivar_skill_maps`.
-    member_dim, member_num, latlon_dims
-        Passed to :func:`read_skill_map_metrics`. The truth is always read at member 0.
-    **kwargs
-        Forwarded to :func:`render_var_maps` (``title``, ``filename``,
-        ``experiment_info``, ``ncols``, ``nrows``, and the colour-scale
-        overrides ``vminmax`` / ``vminmax_bias`` / ``cmap`` / ``cmap_bias``).
+    metric : str, default "mean"
+        Metric key; see :func:`skill_map_indices`.
+    kind : str, default "raw"
+        Model panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+    show_truth : bool, default True
+        Whether to include the truth column.
+    reference : str | None, optional
+        Label whose store supplies the truth.
+    reference_path : str | None, optional
+        Base directory to read the truth from when not in ``paths``.
+    season : str | None, default "annual"
+        Season label for title and output filename.
+    member_dim : str | None, default "member"
+        Ensemble dimension name.
+    member_num : int, default 0
+        Member index or negative for ensemble mean.
+    latlon_dims : tuple[str, str] | None, optional
+        Optional explicit horizontal dimension pair.
+    **kwargs : Any
+        Forwarded to :func:`render_var_maps`.
 
     Returns
     -------
-    list of str
+    list[str]
         Paths of the PNGs written (one per variable that had data).
     """
-    by_label = normalize_paths(paths)
-    variables = list(variables)
-    per_model = _read_sources(
-        by_label,
+    by_label, var_list, per_model, truth = _load_skill_map_data(
+        paths,
         variables,
         metric,
-        ("raw",) if kind == "raw" else ("targ", "raw", kind),
+        kind,
+        show_truth,
+        reference,
+        reference_path,
         member_dim,
         member_num,
         latlon_dims,
     )
     if not per_model:
-        print(f"[maps] {metric}: no metrics found -- nothing plotted.")
         return []
-
-    truth_base = None
-    if show_truth:
-        _, truth_base = _truth_source(by_label, reference, reference_path)
-
-    written = []
-    for var in variables:
+    written: list[str] = []
+    for var in var_list:
         for_var = {m: v[var] for m, v in per_model.items() if var in v}
         if not for_var:
             continue
-        truth = None
-        if truth_base is not None:
-            d = metrics_dir(truth_base, var)
-            if os.path.isdir(d):
-                truth = read_skill_map_metrics(
-                    d,
-                    var,
-                    metric,
-                    kinds=("targ",),
-                    member_dim=member_dim,
-                    latlon_dims=latlon_dims,
-                )
         written.append(
             render_var_maps(
                 for_var,
-                truth,
+                (truth or {}).get(var) if show_truth else None,
                 var,
                 out,
                 models=[m for m in by_label if m in for_var],
@@ -1895,8 +2118,28 @@ def read_event_fields(
     }
 
 
-def _add_event_error(info, truth, kind):
-    """Fill ``info["fields"][kind]`` with the model's error against the truth."""
+def _add_event_error(
+    info: dict[str, Any] | None,
+    truth: dict[str, Any] | None,
+    kind: str,
+) -> dict[str, Any] | None:
+    """
+    Populate ``info["fields"][kind]`` with the model's error against ``truth``.
+
+    Parameters
+    ----------
+    info : dict[str, Any] | None
+        Model field bundle.
+    truth : dict[str, Any] | None
+        Reference truth bundle.
+    kind : str
+        Requested error kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+
+    Returns
+    -------
+    dict[str, Any] | None
+        Updated model bundle.
+    """
     if kind == "raw" or info is None:
         return info
     raw = info["fields"].get("raw")
@@ -1904,12 +2147,9 @@ def _add_event_error(info, truth, kind):
     if raw is None or targ is None:
         info["fields"][kind] = None
         return info
-    diff = raw - targ
-    if kind == "relbias":
-        with np.errstate(divide="ignore", invalid="ignore"):
-            diff = 100.0 * diff / targ
-        diff = np.where(np.abs(targ) < 1e-12, np.nan, diff)
-    info["fields"][kind] = diff
+    info["fields"][kind] = (
+        _compute_relbias_field(raw, targ) if kind == "relbias" else raw - targ
+    )
     return info
 
 
@@ -1958,63 +2198,60 @@ def _read_event_truth(
     return truth
 
 
-def plot_multivar_event_maps(
-    paths,
-    out,
-    variables,
-    date,
-    *,
-    kind="raw",
-    show_truth=True,
-    reference=None,
-    reference_path=None,
-    member_dim="member",
-    member_num=0,
-    latlon_dims=None,
-    **kwargs,
-):
-    """Plot one date across several variables and models, as a single figure.
-
-    The event twin of :func:`plot_multivar_skill_maps`, with the same
-    ``(1 + N models) x len(variables)`` grid: the truth on top, one model per
-    row, ``kind`` replacing the field in the model rows with the error.
+def _load_event_map_data(
+    paths: Any,
+    variables: Iterable[str],
+    date: str,
+    kind: str,
+    show_truth: bool,
+    reference: str | None,
+    reference_path: str | None,
+    member_dim: str | None,
+    member_num: int,
+    latlon_dims: tuple[str, str] | None,
+) -> tuple[
+    dict[str, str],
+    list[str],
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, dict[str, Any]] | None,
+]:
+    """
+    Load single-date event fields and optional truth bundles from NetCDF paths.
 
     Parameters
     ----------
-    paths : mapping or sequence
-        ``{label: path}`` where ``path`` is that source's **NetCDF file** (see
-        ``plot_hexagon.normalize_paths`` for the accepted spellings).
-    out : str
-        Output directory for the PNG.
-    variables : iterable of str
-        Variables to plot, one column each.
+    paths : Any
+        Mapping or sequence of NetCDF file paths.
+    variables : Iterable[str]
+        Variables to read.
     date : str
-        The day to plot, e.g. ``"1983-08-15"``.
-    kind : {"raw", "bias", "relbias"}
-        What the model rows show, as in :func:`plot_multivar_skill_maps`.
+        Date string resolving to a single timestep.
+    kind : str
+        Panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
     show_truth : bool
-        Draw the truth as the top row. Unlike the metric maps, the truth is a
-        separate file here, so name it with ``reference``/``reference_path``.
-    reference : str, optional
-        Label of the truth source; default the first entry of ``paths``.
-    reference_path : str, optional
-        NetCDF file to read the truth from, when it is not one of ``paths``.
-    member_dim, member_num, latlon_dims
-        As in :func:`read_event_fields`.
-    **kwargs
-        Forwarded to :func:`render_multivar_maps`.
+        Whether the truth will be plotted.
+    reference : str | None
+        Optional truth source label.
+    reference_path : str | None
+        Optional explicit NetCDF path for truth.
+    member_dim : str | None
+        Ensemble dimension name.
+    member_num : int
+        Member index or negative for ensemble mean.
+    latlon_dims : tuple[str, str] | None
+        Optional explicit horizontal dimension pair.
 
     Returns
     -------
-    str or None
-        Path of the PNG written, or None when no source had data.
+    tuple[dict[str, str], list[str], dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, Any]] | None]
+        Normalised paths, variable list, per-model bundles, and optional truth bundles.
     """
     by_label = normalize_paths(paths)
-    variables = list(variables)
+    var_list = list(variables)
     truth = (
         _read_event_truth(
             by_label,
-            variables,
+            var_list,
             date,
             reference,
             reference_path,
@@ -2025,12 +2262,77 @@ def plot_multivar_event_maps(
         else None
     )
     per_model = _read_event_sources(
-        by_label, variables, date, truth, kind, member_dim, member_num, latlon_dims
+        by_label, var_list, date, truth, kind, member_dim, member_num, latlon_dims
     )
     if not per_model:
         print(f"[event] {date}: nothing to plot.")
-        return None
+    return by_label, var_list, per_model, truth
 
+
+def plot_multivar_event_maps(
+    paths: Any,
+    out: str,
+    variables: Iterable[str],
+    date: str,
+    *,
+    kind: str = "raw",
+    show_truth: bool = True,
+    reference: str | None = None,
+    reference_path: str | None = None,
+    member_dim: str | None = "member",
+    member_num: int = 0,
+    latlon_dims: tuple[str, str] | None = None,
+    **kwargs: Any,
+) -> str | None:
+    """
+    Plot one date across several variables and models as a single figure.
+
+    Parameters
+    ----------
+    paths : Any
+        ``{label: path}`` mapping or sequence of NetCDF file paths.
+    out : str
+        Output directory for the PNG.
+    variables : Iterable[str]
+        Variables to plot, one column each.
+    date : str
+        Date string resolving to a single timestep.
+    kind : str, default "raw"
+        Model row panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+    show_truth : bool, default True
+        Whether to draw the truth as the top row.
+    reference : str | None, optional
+        Label of the truth source.
+    reference_path : str | None, optional
+        Explicit NetCDF path for the truth.
+    member_dim : str | None, default "member"
+        Ensemble dimension name.
+    member_num : int, default 0
+        Member index or negative for ensemble mean.
+    latlon_dims : tuple[str, str] | None, optional
+        Optional explicit horizontal dimension pair.
+    **kwargs : Any
+        Forwarded to :func:`render_multivar_maps`.
+
+    Returns
+    -------
+    str | None
+        Path of the PNG written, or ``None`` when no source had data.
+    """
+    by_label, var_list, per_model, truth = _load_event_map_data(
+        paths,
+        variables,
+        date,
+        kind,
+        show_truth,
+        reference,
+        reference_path,
+        member_dim,
+        member_num,
+        latlon_dims,
+    )
+    if not per_model:
+        return None
     kwargs.setdefault(
         "filename", f"multivar_event_{date}_{kind}{_member_tag(member_num)}"
     )
@@ -2038,7 +2340,7 @@ def plot_multivar_event_maps(
         per_model,
         truth if show_truth else None,
         out,
-        variables=variables,
+        variables=var_list,
         models=[m for m in by_label if m in per_model],
         metric=str(date),
         kind=kind,
@@ -2049,70 +2351,77 @@ def plot_multivar_event_maps(
 
 
 def plot_var_event_maps(
-    paths,
-    out,
-    variables,
-    date,
+    paths: Any,
+    out: str,
+    variables: Iterable[str],
+    date: str,
     *,
-    kind="raw",
-    show_truth=True,
-    reference=None,
-    reference_path=None,
-    member_dim="member",
-    member_num=0,
-    latlon_dims=None,
-    **kwargs,
-):
-    """Plot one date for one variable at a time, one model per row.
-
-    The event twin of :func:`plot_var_skill_maps`: truth at ``(1, 1)``, models down
-    column 2, and their error in column 3 when ``kind`` is ``"bias"`` or
-    ``"relbias"``. One figure per variable.
+    kind: str = "raw",
+    show_truth: bool = True,
+    reference: str | None = None,
+    reference_path: str | None = None,
+    member_dim: str | None = "member",
+    member_num: int = 0,
+    latlon_dims: tuple[str, str] | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    """
+    Plot one date for one variable at a time, one model per row.
 
     Parameters
     ----------
-    paths, out, variables, date, kind, show_truth, reference, reference_path
-        As in :func:`plot_multivar_event_maps`.
-    member_dim, member_num, latlon_dims
-        As in :func:`read_event_fields`.
-    **kwargs
+    paths : Any
+        ``{label: path}`` mapping or sequence of NetCDF file paths.
+    out : str
+        Output directory for the PNGs.
+    variables : Iterable[str]
+        Variables to plot (one figure each).
+    date : str
+        Date string resolving to a single timestep.
+    kind : str, default "raw"
+        Model panel kind (``"raw"``, ``"bias"``, or ``"relbias"``).
+    show_truth : bool, default True
+        Whether to include the truth column.
+    reference : str | None, optional
+        Label of the truth source.
+    reference_path : str | None, optional
+        Explicit NetCDF path for the truth.
+    member_dim : str | None, default "member"
+        Ensemble dimension name.
+    member_num : int, default 0
+        Member index or negative for ensemble mean.
+    latlon_dims : tuple[str, str] | None, optional
+        Optional explicit horizontal dimension pair.
+    **kwargs : Any
         Forwarded to :func:`render_var_maps`.
 
     Returns
     -------
-    list of str
+    list[str]
         Paths of the PNGs written (one per variable that had data).
     """
-    by_label = normalize_paths(paths)
-    variables = list(variables)
-    truth = (
-        _read_event_truth(
-            by_label,
-            variables,
-            date,
-            reference,
-            reference_path,
-            member_dim,
-            latlon_dims,
-        )
-        if show_truth or kind != "raw"
-        else None
-    )
-    per_model = _read_event_sources(
-        by_label, variables, date, truth, kind, member_dim, member_num, latlon_dims
+    by_label, var_list, per_model, truth = _load_event_map_data(
+        paths,
+        variables,
+        date,
+        kind,
+        show_truth,
+        reference,
+        reference_path,
+        member_dim,
+        member_num,
+        latlon_dims,
     )
     if not per_model:
-        print(f"[event] {date}: nothing to plot.")
         return []
 
-    # one figure per variable, so an explicit filename can only apply to one
     override = kwargs.pop("filename", None)
-    if override is not None and len(variables) > 1:
+    if override is not None and len(var_list) > 1:
         print("[event] filename ignored: one figure per variable is written.")
         override = None
 
-    written = []
-    for var in variables:
+    written: list[str] = []
+    for var in var_list:
         for_var = {m: v[var] for m, v in per_model.items() if var in v}
         if not for_var:
             continue
@@ -2348,74 +2657,64 @@ def _signal_indices_for(variables, index):
     return out
 
 
-def plot_var_signal_maps(
-    paths,
-    out,
-    variables,
-    *,
-    index=None,
-    quantity="delta",
-    kind="raw",
-    show_truth=True,
-    reference=None,
-    reference_path=None,
-    season="annual",
-    units=None,
-    latlon_dims=None,
-    **kwargs,
-):
-    """Map one index's climate-change signal for one variable at a time.
-
-    The signal twin of :func:`plot_var_skill_maps`, and the map counterpart of
-    ``plot_var_signal_scorecard``: the RCM's own signal at (1, 1), each model's
-    signal down column 2, and -- with ``kind="bias"`` -- its signal *error*
-    (model minus RCM) in column 3.
+def _load_signal_map_data(
+    paths: Any,
+    variables: Iterable[str],
+    index: str | Mapping[str, str] | None,
+    quantity: str,
+    kind: str,
+    show_truth: bool,
+    reference: str | None,
+    reference_path: str | None,
+    units: Mapping[str, str] | None,
+    latlon_dims: tuple[str, str] | None,
+) -> tuple[
+    dict[str, str],
+    list[str],
+    dict[str, str],
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, dict[str, Any]] | None,
+]:
+    """
+    Validate options and load per-model and reference climate-change-signal maps.
 
     Parameters
     ----------
-    paths : mapping or sequence
-        ``{label: path}``; one variable's store is read from ``<path>/<var>/``.
-    out : str
-        Output directory for the PNGs.
-    variables : iterable of str
-        Variables to plot (one figure each).
-    index : str or mapping, optional
-        Index to map -- one value, or ``{var: index}``. Default: the variable's
-        first index (see :func:`signal_map_indices`).
-    quantity : {"delta", "reldelta"}
-        Absolute or relative change.
-    kind : {"raw", "bias"}
-        The signal itself, or its error against the RCM's signal.
+    paths : Any
+        Mapping or sequence of signal run directories.
+    variables : Iterable[str]
+        Variables to load.
+    index : str | Mapping[str, str] | None
+        Index key or per-variable mapping of index keys.
+    quantity : str
+        Signal quantity (``"delta"`` or ``"reldelta"``).
+    kind : str
+        Panel kind (``"raw"`` or ``"bias"``).
     show_truth : bool
-        Draw the RCM's own signal at (1, 1).
-    reference, reference_path : str, optional
-        Where the RCM signal is read from. ``ml-eval signal`` writes no truth
-        into a model's bundle, so unless the RCM is one of ``paths`` you must
-        pass ``reference_path`` (its own run directory).
-    season : str
-        Label only -- title and output file name.
-    units : mapping, optional
-        ``{var: label}`` for the colourbar when ``quantity="delta"``.
-    latlon_dims : tuple of str, optional
-        Passed to :func:`read_signal_map_metrics`.
-    **kwargs
-        Forwarded to :func:`render_var_maps`.
+        Whether the truth will be plotted.
+    reference : str | None
+        Reference source label.
+    reference_path : str | None
+        Reference directory path.
+    units : Mapping[str, str] | None
+        Optional per-variable display unit labels.
+    latlon_dims : tuple[str, str] | None
+        Optional explicit horizontal dimension pair.
 
     Returns
     -------
-    list of str
-        Paths of the PNGs written (one per variable that had data).
+    tuple[dict[str, str], list[str], dict[str, str], dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, Any]] | None]
+        Normalised paths, variable list, index map, per-model bundles, and optional truth.
     """
     if kind not in ("raw", "bias"):
         raise ValueError(f"kind must be 'raw' or 'bias' for signal maps, got {kind!r}.")
     by_label = normalize_paths(paths)
-    variables = list(variables)
-    index_of = _signal_indices_for(variables, index)
-
+    var_list = list(variables)
+    index_of = _signal_indices_for(var_list, index)
     truth = (
         _read_signal_truth(
             by_label,
-            variables,
+            var_list,
             index_of,
             quantity,
             reference,
@@ -2427,14 +2726,83 @@ def plot_var_signal_maps(
         else None
     )
     per_model = _read_signal_sources(
-        by_label, variables, index_of, quantity, kind, truth, units, latlon_dims
+        by_label, var_list, index_of, quantity, kind, truth, units, latlon_dims
     )
     if not per_model:
         print(f"[signal-maps] {quantity}: no metrics found -- nothing plotted.")
+    return by_label, var_list, index_of, per_model, truth
+
+
+def plot_var_signal_maps(
+    paths: Any,
+    out: str,
+    variables: Iterable[str],
+    *,
+    index: str | Mapping[str, str] | None = None,
+    quantity: str = "delta",
+    kind: str = "raw",
+    show_truth: bool = True,
+    reference: str | None = None,
+    reference_path: str | None = None,
+    season: str | None = "annual",
+    units: Mapping[str, str] | None = None,
+    latlon_dims: tuple[str, str] | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    """
+    Map one index's climate-change signal for one variable at a time.
+
+    Parameters
+    ----------
+    paths : Any
+        ``{label: path}`` mapping or sequence of signal run directories.
+    out : str
+        Output directory for the PNGs.
+    variables : Iterable[str]
+        Variables to plot (one figure each).
+    index : str | Mapping[str, str] | None, optional
+        Index key or per-variable mapping.
+    quantity : str, default "delta"
+        Signal quantity (``"delta"`` or ``"reldelta"``).
+    kind : str, default "raw"
+        Panel kind (``"raw"`` or ``"bias"``).
+    show_truth : bool, default True
+        Whether to draw the reference signal column.
+    reference : str | None, optional
+        Reference label.
+    reference_path : str | None, optional
+        Reference run base directory.
+    season : str | None, default "annual"
+        Season label for title and output filename.
+    units : Mapping[str, str] | None, optional
+        Per-variable colourbar unit labels for ``quantity="delta"``.
+    latlon_dims : tuple[str, str] | None, optional
+        Optional explicit horizontal dimension pair.
+    **kwargs : Any
+        Forwarded to :func:`render_var_maps`.
+
+    Returns
+    -------
+    list[str]
+        Paths of the PNGs written (one per variable that had data).
+    """
+    by_label, var_list, index_of, per_model, truth = _load_signal_map_data(
+        paths,
+        variables,
+        index,
+        quantity,
+        kind,
+        show_truth,
+        reference,
+        reference_path,
+        units,
+        latlon_dims,
+    )
+    if not per_model:
         return []
 
-    written = []
-    for var in variables:
+    written: list[str] = []
+    for var in var_list:
         for_var = {m: v[var] for m, v in per_model.items() if var in v}
         if not for_var:
             continue
@@ -2448,7 +2816,7 @@ def plot_var_signal_maps(
                 metric=f"{index_of[var]}_{quantity}",
                 kind=kind,
                 season=season,
-                raw_symmetric=True,  # a change straddles zero
+                raw_symmetric=True,
                 filename=(
                     f"var_signal_maps_{var}_{index_of[var]}_{quantity}_{kind}"
                     f"{_season_suffix(season)}"
@@ -2460,70 +2828,79 @@ def plot_var_signal_maps(
 
 
 def plot_multivar_signal_maps(
-    paths,
-    out,
-    variables,
+    paths: Any,
+    out: str,
+    variables: Iterable[str],
     *,
-    index=None,
-    quantity="delta",
-    kind="raw",
-    show_truth=True,
-    reference=None,
-    reference_path=None,
-    season="annual",
-    units=None,
-    latlon_dims=None,
-    **kwargs,
-):
-    """Map one index's climate-change signal across variables and models.
-
-    The signal twin of :func:`plot_multivar_skill_maps`: columns are the
-    variables, rows the sources, the RCM's own signal on top, and ``kind="bias"``
-    replaces the model rows with their signal error.
+    index: str | Mapping[str, str] | None = None,
+    quantity: str = "delta",
+    kind: str = "raw",
+    show_truth: bool = True,
+    reference: str | None = None,
+    reference_path: str | None = None,
+    season: str | None = "annual",
+    units: Mapping[str, str] | None = None,
+    latlon_dims: tuple[str, str] | None = None,
+    **kwargs: Any,
+) -> str | None:
+    """
+    Map one index's climate-change signal across variables and models.
 
     Parameters
     ----------
-    Same as :func:`plot_var_signal_maps`, except that one figure is produced for
-    all ``variables`` (columns) rather than one per variable.
+    paths : Any
+        ``{label: path}`` mapping or sequence of signal run directories.
+    out : str
+        Output directory for the PNG.
+    variables : Iterable[str]
+        Variables to plot (one column each).
+    index : str | Mapping[str, str] | None, optional
+        Index key or per-variable mapping.
+    quantity : str, default "delta"
+        Signal quantity (``"delta"`` or ``"reldelta"``).
+    kind : str, default "raw"
+        Panel kind (``"raw"`` or ``"bias"``).
+    show_truth : bool, default True
+        Whether to draw the reference signal as the top row.
+    reference : str | None, optional
+        Reference label.
+    reference_path : str | None, optional
+        Reference run base directory.
+    season : str | None, default "annual"
+        Season label for title and output filename.
+    units : Mapping[str, str] | None, optional
+        Per-variable colourbar unit labels for ``quantity="delta"``.
+    latlon_dims : tuple[str, str] | None, optional
+        Optional explicit horizontal dimension pair.
+    **kwargs : Any
+        Forwarded to :func:`render_multivar_maps`.
 
     Returns
     -------
-    str or None
-        Path of the PNG written, or None when no source had data.
+    str | None
+        Path of the PNG written, or ``None`` when no source had data.
     """
-    if kind not in ("raw", "bias"):
-        raise ValueError(f"kind must be 'raw' or 'bias' for signal maps, got {kind!r}.")
-    by_label = normalize_paths(paths)
-    variables = list(variables)
-    index_of = _signal_indices_for(variables, index)
-
-    truth = (
-        _read_signal_truth(
-            by_label,
-            variables,
-            index_of,
-            quantity,
-            reference,
-            reference_path,
-            units,
-            latlon_dims,
-        )
-        if show_truth or kind != "raw"
-        else None
-    )
-    per_model = _read_signal_sources(
-        by_label, variables, index_of, quantity, kind, truth, units, latlon_dims
+    by_label, var_list, index_of, per_model, truth = _load_signal_map_data(
+        paths,
+        variables,
+        index,
+        quantity,
+        kind,
+        show_truth,
+        reference,
+        reference_path,
+        units,
+        latlon_dims,
     )
     if not per_model:
-        print(f"[signal-maps] {quantity}: no metrics found -- nothing plotted.")
         return None
 
-    tag = "-".join(index_of[v] for v in variables)
+    tag = "-".join(index_of[v] for v in var_list)
     return render_multivar_maps(
         per_model,
         truth if show_truth else None,
         out,
-        variables=variables,
+        variables=var_list,
         models=[m for m in by_label if m in per_model],
         metric=f"{tag}_{quantity}",
         kind=kind,

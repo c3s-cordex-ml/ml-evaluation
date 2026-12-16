@@ -189,6 +189,42 @@ def prepare_diagnostics(
     return xr.Dataset({"value": da_concat})
 
 
+def _prepare_annotated_dataset(
+    dataset: xr.Dataset | xr.DataArray | dict[str, Any],
+    var: str | None,
+) -> xr.Dataset:
+    """
+    Normalize input diagnostics into an in-memory CF-annotated ``xr.Dataset``.
+
+    Converts diagnostic dictionaries and DataArrays to a consolidated Dataset,
+    loads lazy arrays into memory, and applies CF-1.8 metadata attributes.
+
+    Parameters
+    ----------
+    dataset : xr.Dataset | xr.DataArray | dict[str, Any]
+        Input dataset, dataarray, or diagnostic dictionary.
+    var : str | None
+        Variable name to extract when ``dataset`` is a dictionary and to use
+        as CF metadata context.
+
+    Returns
+    -------
+    xr.Dataset
+        Loaded Dataset annotated with CF-1.8 metadata.
+    """
+    if isinstance(dataset, dict):
+        if var is None:
+            raise ValueError(
+                "var must be specified when dataset is a dictionary of diagnostics."
+            )
+        ds = prepare_diagnostics(dataset, var)
+    elif isinstance(dataset, xr.DataArray):
+        ds = xr.Dataset({"value": dataset})
+    else:
+        ds = dataset
+    return apply_cf_metadata(ds.load(), original_var=var)
+
+
 def write_netcdf(
     dataset: xr.Dataset | xr.DataArray | dict[str, Any],
     path: str,
@@ -216,18 +252,7 @@ def write_netcdf(
     """
     from ml_evaluation.chunking import get_optimized_chunks
 
-    if isinstance(dataset, dict):
-        if var is None:
-            raise ValueError(
-                "var must be specified when dataset is a dictionary of diagnostics."
-            )
-        ds = prepare_diagnostics(dataset, var)
-    elif isinstance(dataset, xr.DataArray):
-        ds = xr.Dataset({"value": dataset})
-    else:
-        ds = dataset
-
-    ds = apply_cf_metadata(ds.load(), original_var=var)
+    ds = _prepare_annotated_dataset(dataset, var)
 
     encoding = {}
     if "value" in ds:
@@ -268,18 +293,7 @@ def write_zarr(
     """
     from ml_evaluation.chunking import get_optimized_chunks
 
-    if isinstance(dataset, dict):
-        if var is None:
-            raise ValueError(
-                "var must be specified when dataset is a dictionary of diagnostics."
-            )
-        ds = prepare_diagnostics(dataset, var)
-    elif isinstance(dataset, xr.DataArray):
-        ds = xr.Dataset({"value": dataset})
-    else:
-        ds = dataset
-
-    ds = apply_cf_metadata(ds.load(), original_var=var)
+    ds = _prepare_annotated_dataset(dataset, var)
 
     encoding = {}
     if "value" in ds:
@@ -291,6 +305,40 @@ def write_zarr(
 
     ds.to_zarr(path, encoding=encoding, mode=mode)
     sign_artifact(Path(path))
+
+
+def _coerce_scalar_json_value(name: str, item: Any, var: str | None) -> float | None:
+    """
+    Convert a single diagnostic item into a JSON-serializable float or ``None``.
+
+    Parameters
+    ----------
+    name : str
+        Diagnostic identifier used in error messages.
+    item : Any
+        Scalar number, 0-D DataArray, or Dataset containing ``var``.
+    var : str | None
+        Variable name to select when ``item`` is a Dataset.
+
+    Returns
+    -------
+    float | None
+        Finite float value, or ``None`` when the numeric value is NaN.
+    """
+    import math
+
+    if isinstance(item, xr.Dataset):
+        if var is None:
+            raise ValueError("var must be specified for Dataset diagnostics.")
+        item = item[var]
+    if isinstance(item, xr.DataArray):
+        if item.ndim != 0:
+            raise ValueError(
+                f"Diagnostic '{name}' is not a scalar (dims: {item.dims})."
+            )
+        item = item.load().item()
+    number = float(item)
+    return None if math.isnan(number) else number
 
 
 def write_json(
@@ -332,26 +380,14 @@ def write_json(
         ``"attrs"`` is also the name of a diagnostic.
     """
     import json
-    import math
-    from pathlib import Path
 
     if attrs is not None and "attrs" in metrics:
         raise ValueError("'attrs' is reserved for metadata, not a diagnostic name.")
 
-    values: dict[str, Any] = {}
-    for name, item in metrics.items():
-        if isinstance(item, xr.Dataset):
-            if var is None:
-                raise ValueError("var must be specified for Dataset diagnostics.")
-            item = item[var]
-        if isinstance(item, xr.DataArray):
-            if item.ndim != 0:
-                raise ValueError(
-                    f"Diagnostic '{name}' is not a scalar (dims: {item.dims})."
-                )
-            item = item.load().item()
-        number = float(item)
-        values[name] = None if math.isnan(number) else number
+    values: dict[str, Any] = {
+        name: _coerce_scalar_json_value(name, item, var)
+        for name, item in metrics.items()
+    }
     if attrs is not None:
         values["attrs"] = attrs
 

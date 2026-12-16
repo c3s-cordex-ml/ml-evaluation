@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import timedelta
+import operator
 from typing import TypeVar
 
 import numpy as np
@@ -22,6 +24,20 @@ from ml_evaluation.evaluation.utils import (
     ann_max_spell,
     ann_spell_days,
 )
+
+_TIME_YEAR: str = "time.year"
+_FREQ_DJF: str = "1YE-FEB"
+_RELATION_OPS: dict[
+    str, Callable[[xr.DataArray, xr.Dataset | xr.DataArray | int | float], xr.DataArray]
+] = {
+    "gt": operator.gt,
+    "ge": operator.ge,
+    "lt": operator.lt,
+    "le": operator.le,
+    "eq": operator.eq,
+    "ne": operator.ne,
+}
+_RELATION_FALLBACK_MSG: str = "['gt', 'ge', 'lt', 'le', 'eq', 'ne'] so default to 'gt'"
 
 
 # SPDX-FileCopyrightText: 2026 CORDEX
@@ -254,35 +270,20 @@ def ann_extrema(
         maxmin = "max"
 
     if season == "DJF":
-        # Compute on consecutive months across year boundary ending at the end of Feb
-        if maxmin == "max":
-            annual_extrema = da.resample(time="1YE-FEB").max()
-        else:
-            annual_extrema = da.resample(time="1YE-FEB").min()
-        # If data covers n years going from Jan Year1 to Dec YearN, there will be
-        # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
-        years = np.unique(da["time.year"])
-        counts = period_day_counts(da, "1YE-FEB")
-        if drop_nonfull:
-            # Only include full DJF seasons (90/91 days)
-            annual_extrema = annual_extrema.where(counts >= 90, drop=True)
-        else:
-            # Include full DJF seasons (90 days) and JF season (59 days)
-            # but not D season (31 days)
-            if counts.sizes["time"] > len(years):
-                annual_extrema = annual_extrema.where(counts >= 59, drop=True)
+        annual_extrema = (
+            da.resample(time=_FREQ_DJF).max()
+            if maxmin == "max"
+            else da.resample(time=_FREQ_DJF).min()
+        )
+        annual_extrema = _drop_nonfull_djf(annual_extrema, da, drop_nonfull)
     else:
-        if maxmin == "max":
-            annual_extrema = da.resample(time="1YE").max()
-        else:
-            annual_extrema = da.resample(time="1YE").min()
+        annual_extrema = (
+            da.resample(time="1YE").max()
+            if maxmin == "max"
+            else da.resample(time="1YE").min()
+        )
 
-    if cmean:
-        output: xr.Dataset = annual_extrema.mean(dim="time")
-    else:
-        output = annual_extrema
-
-    return output
+    return annual_extrema.mean(dim="time") if cmean else annual_extrema
 
 
 def ann_max_nday(
@@ -362,32 +363,145 @@ def ann_max_nday(
         )
 
     if season == "DJF":
-        # Compute on consecutive months across year boundary ending at the end of Feb
-        annual_max = running.resample(time="1YE-FEB").max()
-        # If data covers n years going from Jan Year1 to Dec YearN, there will be
-        # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
-        years = np.unique(da["time.year"])
-        counts = period_day_counts(da, "1YE-FEB")
-        if drop_nonfull:
-            # Only include full DJF seasons (90 days)
-            annual_max = annual_max.where(counts >= 90, drop=True)
-        else:
-            # Include full DJF seasons (90 days) and JF season (59 days)
-            # but not D season (31 days)
-            if counts.sizes["time"] > len(years):
-                annual_max = annual_max.where(counts >= 59, drop=True)
+        annual_max = _drop_nonfull_djf(
+            running.resample(time=_FREQ_DJF).max(), da, drop_nonfull
+        )
     else:
         annual_max = running.resample(time="1YE").max()
 
-    if cmean:
-        output: xr.Dataset = annual_max.mean(dim="time")
-    else:
-        output = annual_max
-
-    return output
+    return annual_max.mean(dim="time") if cmean else annual_max
 
 
 _XarrayT = TypeVar("_XarrayT", xr.Dataset, xr.DataArray)
+
+
+def _drop_nonfull_djf(
+    resampled: _XarrayT,
+    daily_source: xr.Dataset | xr.DataArray,
+    drop_nonfull: bool,
+) -> _XarrayT:
+    """
+    Drop incomplete DJF seasons produced by ``1YE-FEB`` resampling.
+
+    Parameters
+    ----------
+    resampled : xr.Dataset or xr.DataArray
+        Seasonally resampled output at frequency ``"1YE-FEB"``.
+    daily_source : xr.Dataset or xr.DataArray
+        Daily input used to count days per DJF period.
+    drop_nonfull : bool
+        If True, retain only full DJF seasons (``>= 90`` days); otherwise drop
+        trailing single-December segments when period count exceeds unique years.
+
+    Returns
+    -------
+    xr.Dataset or xr.DataArray
+        Filtered DJF resampled output.
+    """
+    years = np.unique(daily_source[_TIME_YEAR])
+    counts = period_day_counts(daily_source, _FREQ_DJF)
+    if drop_nonfull:
+        return resampled.where(counts >= 90, drop=True)
+    if counts.sizes["time"] > len(years):
+        return resampled.where(counts >= 59, drop=True)
+    return resampled
+
+
+def _validate_threshold_spatial_shape(
+    da: xr.Dataset | xr.DataArray,
+    threshold: xr.Dataset | xr.DataArray,
+    sdims: tuple[str, str],
+) -> None:
+    """
+    Verify that a threshold field matches the spatial dimensions of ``da``.
+
+    Parameters
+    ----------
+    da : xr.Dataset or xr.DataArray
+        Daily target data.
+    threshold : xr.Dataset or xr.DataArray
+        Spatial threshold field to validate.
+    sdims : tuple[str, str]
+        Expected horizontal spatial dimension names.
+
+    Returns
+    -------
+    None
+    """
+    if any(da.sizes[d] != threshold.sizes.get(d) for d in sdims):
+        raise ValueError(
+            f"Spatial shape mismatch: input "
+            f"({', '.join(str(da.sizes[d]) for d in sdims)}) "
+            f"!= threshold "
+            f"({', '.join(str(threshold.sizes.get(d)) for d in sdims)}) "
+            f"on dims {sdims}"
+        )
+
+
+def _resolve_event_condition(
+    da: xr.Dataset,
+    var: str,
+    threshold: xr.Dataset | int | float,
+    relation: str,
+) -> xr.DataArray:
+    """
+    Broadcast ``threshold`` onto ``da[var]`` and evaluate the boolean event mask.
+
+    Parameters
+    ----------
+    da : xr.Dataset
+        Filtered daily dataset containing ``var``.
+    var : str
+        Target variable name.
+    threshold : xr.Dataset | int | float
+        Scalar or spatial/day-of-year threshold.
+    relation : str
+        Comparison operator name (``'gt'``, ``'ge'``, ``'lt'``, ``'le'``, ``'eq'``, ``'ne'``).
+
+    Returns
+    -------
+    xr.DataArray
+        Boolean event condition aligned with ``da[var]``.
+    """
+    threshold_new: xr.Dataset | int | float = threshold
+    if isinstance(threshold, xr.Dataset):
+        sdims = spatial_dims(da, var)
+        _validate_threshold_spatial_shape(da, threshold, sdims)
+        if set(threshold.dims) - set(sdims):
+            threshold_new = threshold.sel(dayofyear=da["time"].dt.dayofyear)
+
+    if relation not in _RELATION_OPS:
+        print(f"WARNING: relation='{relation}' not in list: ")
+        print(_RELATION_FALLBACK_MSG)
+        relation = "gt"
+
+    return _RELATION_OPS[relation](da[var], threshold_new)
+
+
+def _finalize_annual_event_output(
+    result: xr.Dataset | xr.DataArray,
+    var: str,
+    cmean: bool,
+) -> xr.Dataset:
+    """
+    Wrap an annual event result in a Dataset and optionally compute its time mean.
+
+    Parameters
+    ----------
+    result : xr.Dataset | xr.DataArray
+        Computed annual event frequency or spell metric.
+    var : str
+        Variable name to assign when wrapping a DataArray.
+    cmean : bool
+        If True, average along the ``time`` dimension.
+
+    Returns
+    -------
+    xr.Dataset
+        Final annual or climatological-mean Dataset.
+    """
+    result_ds = result if isinstance(result, xr.Dataset) else xr.Dataset({var: result})
+    return result_ds.mean("time") if cmean else result_ds
 
 
 def _mask_empty_periods(result: _XarrayT, data: xr.DataArray, freq: str) -> _XarrayT:
@@ -464,88 +578,16 @@ def ann_freq_wrt_array(
     """
     x_filtered = filter_by_monthseason(x, season)
     da = x_filtered[[var]]
+    econdition = _resolve_event_condition(da, var, threshold, relation)
 
-    threshold_new: xr.Dataset | int | float
-    if isinstance(threshold, (int, float)):
-        threshold_new = threshold
-    elif isinstance(threshold, xr.Dataset):
-        # Should include check that shape matches
-        sdims = spatial_dims(da, var)
-        if any(da.sizes[d] != threshold.sizes.get(d) for d in sdims):
-            raise ValueError(
-                f"Spatial shape mismatch: input "
-                f"({', '.join(str(da.sizes[d]) for d in sdims)}) "
-                f"!= threshold "
-                f"({', '.join(str(threshold.sizes.get(d)) for d in sdims)}) "
-                f"on dims {sdims}"
-            )
-
-        dims_thresh = set(threshold.dims)
-        other_dims_thresh = dims_thresh - set(sdims)
-
-        if not other_dims_thresh:
-            threshold_new = threshold
-
-        else:
-            # Broadcast the threshold back onto actual time axis via dayofyear
-            doy = da["time"].dt.dayofyear
-            threshold_new = threshold.sel(dayofyear=doy)
-
-    else:
-        threshold_new = threshold
-
-    if relation not in ["gt", "ge", "lt", "le", "eq", "ne"]:
-        print(f"WARNING: relation='{relation}' not in list: ")
-        print("['gt', 'ge', 'lt', 'le', 'eq', 'ne'] so default to 'gt'")
-        relation = "gt"
-
-    # Event Condition
-    if relation == "gt":
-        econdition = da[var] > threshold_new
-    elif relation == "ge":
-        econdition = da[var] >= threshold_new
-    elif relation == "lt":
-        econdition = da[var] < threshold_new
-    elif relation == "le":
-        econdition = da[var] <= threshold_new
-    elif relation == "eq":
-        econdition = da[var] == threshold_new
-    elif relation == "ne":
-        econdition = da[var] != threshold_new
-    else:
-        econdition = da[var] > threshold_new
-
+    freq = _FREQ_DJF if season == "DJF" else "1YE"
+    ann_freq = _mask_empty_periods(
+        econdition.resample(time=freq).sum("time"), da[var], freq
+    )
     if season == "DJF":
-        # Compute on consecutive months across year boundary ending at the end of Feb
-        ann_freq = econdition.resample(time="1YE-FEB").sum("time")
-        ann_freq = _mask_empty_periods(ann_freq, da[var], "1YE-FEB")
-        # If data covers n years going from Jan Year1 to Dec YearN, there will be
-        # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
-        years = np.unique(da["time.year"])
-        counts = period_day_counts(da, "1YE-FEB")
-        if drop_nonfull:
-            # Only include full DJF seasons (90/91 days)
-            ann_freq = ann_freq.where(counts >= 90, drop=True)
-        else:
-            # Include full DJF seasons (90 days) and JF season (59 days)
-            # but not D season (31 days)
-            if counts.sizes["time"] > len(years):
-                ann_freq = ann_freq.where(counts >= 59, drop=True)
-    else:
-        ann_freq = econdition.resample(time="1YE").sum("time")
-        ann_freq = _mask_empty_periods(ann_freq, da[var], "1YE")
+        ann_freq = _drop_nonfull_djf(ann_freq, da, drop_nonfull)
 
-    if isinstance(ann_freq, xr.Dataset):
-        ann_freq_ds = ann_freq
-    else:
-        ann_freq_ds = xr.Dataset({var: ann_freq})
-
-    if cmean:
-        output: xr.Dataset = ann_freq_ds.mean("time")
-    else:
-        output = ann_freq_ds
-
-    return output
+    return _finalize_annual_event_output(ann_freq, var, cmean)
 
 
 # SPDX-FileCopyrightText: 2026 CORDEX
@@ -595,88 +637,14 @@ def ann_maxspell_wrt_array(
     """
     x_filtered = filter_by_monthseason(x, season)
     da = x_filtered[[var]]
+    econdition = _resolve_event_condition(da, var, threshold, relation)
 
-    threshold_new: xr.Dataset | int | float
-    if isinstance(threshold, (int, float)):
-        threshold_new = threshold
-    elif isinstance(threshold, xr.Dataset):
-        # Should include check that shape matches
-        sdims = spatial_dims(da, var)
-        if any(da.sizes[d] != threshold.sizes.get(d) for d in sdims):
-            raise ValueError(
-                f"Spatial shape mismatch: input "
-                f"({', '.join(str(da.sizes[d]) for d in sdims)}) "
-                f"!= threshold "
-                f"({', '.join(str(threshold.sizes.get(d)) for d in sdims)}) "
-                f"on dims {sdims}"
-            )
-
-        dims_thresh = set(threshold.dims)
-        other_dims_thresh = dims_thresh - set(sdims)
-
-        if not other_dims_thresh:
-            threshold_new = threshold
-        else:
-            # Broadcast the threshold back onto actual time axis via dayofyear
-            doy = da["time"].dt.dayofyear
-            threshold_new = threshold.sel(dayofyear=doy)
-    else:
-        threshold_new = threshold
-
-    if relation not in ["gt", "ge", "lt", "le", "eq", "ne"]:
-        print(f"WARNING: relation='{relation}' not in list: ")
-        print("['gt', 'ge', 'lt', 'le', 'eq', 'ne'] so default to 'gt'")
-        relation = "gt"
-
-    # Event Condition
-    if relation == "gt":
-        econdition = da[var] > threshold_new
-    elif relation == "ge":
-        econdition = da[var] >= threshold_new
-    elif relation == "lt":
-        econdition = da[var] < threshold_new
-    elif relation == "le":
-        econdition = da[var] <= threshold_new
-    elif relation == "eq":
-        econdition = da[var] == threshold_new
-    elif relation == "ne":
-        econdition = da[var] != threshold_new
-    else:
-        econdition = da[var] > threshold_new
-
+    freq = _FREQ_DJF if season == "DJF" else "1YE"
+    ann_spell = _mask_empty_periods(ann_max_spell(econdition, freq=freq), da[var], freq)
     if season == "DJF":
-        # Compute on consecutive months across year boundary ending at the end of Feb
-        ann_spell = ann_max_spell(econdition, freq="1YE-FEB")
-        ann_spell = _mask_empty_periods(ann_spell, da[var], "1YE-FEB")
-        years = np.unique(da["time.year"])
-        counts = period_day_counts(da, "1YE-FEB")
-        # If data covers n years going from Jan Year1 to Dec YearN, there will be
-        # n+1 max values for seasons [JF, DJF, ..., DJF, D] so either
-        # - drop all non-full seasons i.e. JF and D
-        if drop_nonfull:
-            # Only include full DJF seasons (90/91 days)
-            ann_spell = ann_spell.where(counts >= 90, drop=True)
-        # - drop shortest season (D)
-        else:
-            # Include full DJF seasons (90 days) and JF season (59 days)
-            # but not D season (31 days)
-            if counts.sizes["time"] > len(years):
-                ann_spell = ann_spell.where(counts >= 59, drop=True)
-    else:
-        ann_spell = ann_max_spell(econdition, freq="1YE")
-        ann_spell = _mask_empty_periods(ann_spell, da[var], "1YE")
+        ann_spell = _drop_nonfull_djf(ann_spell, da, drop_nonfull)
 
-    if isinstance(ann_spell, xr.Dataset):
-        ann_spell_ds = ann_spell
-    else:
-        ann_spell_ds = xr.Dataset({var: ann_spell})
-
-    if cmean:
-        output: xr.Dataset = ann_spell_ds.mean("time")
-    else:
-        output = ann_spell_ds
-
-    return output
+    return _finalize_annual_event_output(ann_spell, var, cmean)
 
 
 def ann_spellfreq_wrt_array(
@@ -732,85 +700,16 @@ def ann_spellfreq_wrt_array(
 
     x_filtered = filter_by_monthseason(x, season)
     da = x_filtered[[var]]
+    econdition = _resolve_event_condition(da, var, threshold, relation)
 
-    threshold_new: xr.Dataset | int | float
-    if isinstance(threshold, (int, float)):
-        threshold_new = threshold
-    elif isinstance(threshold, xr.Dataset):
-        sdims = spatial_dims(da, var)
-        if any(da.sizes[d] != threshold.sizes.get(d) for d in sdims):
-            raise ValueError(
-                f"Spatial shape mismatch: input "
-                f"({', '.join(str(da.sizes[d]) for d in sdims)}) "
-                f"!= threshold "
-                f"({', '.join(str(threshold.sizes.get(d)) for d in sdims)}) "
-                f"on dims {sdims}"
-            )
-
-        dims_thresh = set(threshold.dims)
-        other_dims_thresh = dims_thresh - set(sdims)
-
-        if not other_dims_thresh:
-            threshold_new = threshold
-        else:
-            # Broadcast the threshold back onto actual time axis via dayofyear
-            doy = da["time"].dt.dayofyear
-            threshold_new = threshold.sel(dayofyear=doy)
-    else:
-        threshold_new = threshold
-
-    if relation not in ["gt", "ge", "lt", "le", "eq", "ne"]:
-        print(f"WARNING: relation='{relation}' not in list: ")
-        print("['gt', 'ge', 'lt', 'le', 'eq', 'ne'] so default to 'gt'")
-        relation = "gt"
-
-    # Event Condition
-    if relation == "gt":
-        econdition = da[var] > threshold_new
-    elif relation == "ge":
-        econdition = da[var] >= threshold_new
-    elif relation == "lt":
-        econdition = da[var] < threshold_new
-    elif relation == "le":
-        econdition = da[var] <= threshold_new
-    elif relation == "eq":
-        econdition = da[var] == threshold_new
-    elif relation == "ne":
-        econdition = da[var] != threshold_new
-    else:
-        econdition = da[var] > threshold_new
-
+    freq = _FREQ_DJF if season == "DJF" else "1YE"
+    ann_sfreq = _mask_empty_periods(
+        ann_spell_days(econdition, min_length, freq=freq), da[var], freq
+    )
     if season == "DJF":
-        # Compute on consecutive months across year boundary ending at the end of Feb
-        ann_sfreq = ann_spell_days(econdition, min_length, freq="1YE-FEB")
-        ann_sfreq = _mask_empty_periods(ann_sfreq, da[var], "1YE-FEB")
-        # If data covers n years going from Jan Year1 to Dec YearN, there will be
-        # n+1 values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
-        years = np.unique(da["time.year"])
-        counts = period_day_counts(da, "1YE-FEB")
-        if drop_nonfull:
-            # Only include full DJF seasons (90/91 days)
-            ann_sfreq = ann_sfreq.where(counts >= 90, drop=True)
-        else:
-            # Include full DJF seasons (90 days) and JF season (59 days)
-            # but not D season (31 days)
-            if counts.sizes["time"] > len(years):
-                ann_sfreq = ann_sfreq.where(counts >= 59, drop=True)
-    else:
-        ann_sfreq = ann_spell_days(econdition, min_length, freq="1YE")
-        ann_sfreq = _mask_empty_periods(ann_sfreq, da[var], "1YE")
+        ann_sfreq = _drop_nonfull_djf(ann_sfreq, da, drop_nonfull)
 
-    if isinstance(ann_sfreq, xr.Dataset):
-        ann_sfreq_ds = ann_sfreq
-    else:
-        ann_sfreq_ds = xr.Dataset({var: ann_sfreq})
-
-    if cmean:
-        output: xr.Dataset = ann_sfreq_ds.mean("time")
-    else:
-        output = ann_sfreq_ds
-
-    return output
+    return _finalize_annual_event_output(ann_sfreq, var, cmean)
 
 
 # SPDX-FileCopyrightText: 2026 CORDEX
@@ -855,20 +754,9 @@ def ann_sdii(
     wet = da.where(da >= wet_threshold)
 
     if season == "DJF":
-        # Compute on consecutive months across year boundary ending at the end of Feb
-        output = wet.resample(time="1YE-FEB").mean(dim="time")
-        # If data covers n years going from Jan Year1 to Dec YearN, there will be
-        # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
-        years = np.unique(da["time.year"])
-        counts = period_day_counts(da, "1YE-FEB")
-        if drop_nonfull:
-            # Only include full DJF seasons (90/91 days)
-            output = output.where(counts >= 90, drop=True)
-        else:
-            # Include full DJF seasons (90 days) and JF season (59 days)
-            # but not D season (31 days)
-            if counts.sizes["time"] > len(years):
-                output = output.where(counts >= 59, drop=True)
+        output = _drop_nonfull_djf(
+            wet.resample(time=_FREQ_DJF).mean(dim="time"), da, drop_nonfull
+        )
     else:
         output = wet.resample(time="1YE").mean(dim="time")
 
@@ -876,6 +764,53 @@ def ann_sdii(
         output = output.mean("time")
 
     return output
+
+
+def _resolve_sum_threshold(
+    x_filtered: xr.Dataset,
+    da: xr.DataArray,
+    var: str,
+    threshold: xr.Dataset | xr.DataArray | int | float,
+) -> xr.DataArray | int | float:
+    """
+    Resolve a scalar, DataArray, or Dataset threshold for ``ann_sum_wrt_array``.
+
+    Parameters
+    ----------
+    x_filtered : xr.Dataset
+        Season-filtered dataset containing ``var``.
+    da : xr.DataArray
+        Target daily DataArray.
+    var : str
+        Variable name.
+    threshold : xr.Dataset | xr.DataArray | int | float
+        Scalar or spatial/day-of-year threshold.
+
+    Returns
+    -------
+    xr.DataArray | int | float
+        Broadcast-ready threshold aligned with ``da``.
+    """
+    if isinstance(threshold, (int, float)):
+        return threshold
+    if isinstance(threshold, xr.Dataset):
+        if var in threshold.data_vars:
+            thresh_da: xr.DataArray = threshold[var]
+        elif len(threshold.data_vars) == 1:
+            thresh_da = threshold[next(iter(threshold.data_vars))]
+        else:
+            raise ValueError(
+                f"Threshold Dataset has no variable '{var}' and more than one "
+                f"data variable: {list(threshold.data_vars)}"
+            )
+    else:
+        thresh_da = threshold
+
+    sdims = spatial_dims(x_filtered, var)
+    _validate_threshold_spatial_shape(da, thresh_da, sdims)
+    if "dayofyear" in thresh_da.dims:
+        return thresh_da.sel(dayofyear=da["time"].dt.dayofyear)
+    return thresh_da
 
 
 def ann_sum_wrt_array(
@@ -927,37 +862,7 @@ def ann_sum_wrt_array(
     """
     x_filtered = filter_by_monthseason(x, season)
     da = x_filtered[var]
-
-    threshold_new: xr.DataArray | int | float
-    if isinstance(threshold, (int, float)):
-        threshold_new = threshold
-    else:
-        if isinstance(threshold, xr.Dataset):
-            if var in threshold.data_vars:
-                threshold = threshold[var]
-            elif len(threshold.data_vars) == 1:
-                threshold = threshold[next(iter(threshold.data_vars))]
-            else:
-                raise ValueError(
-                    f"Threshold Dataset has no variable '{var}' and more than one "
-                    f"data variable: {list(threshold.data_vars)}"
-                )
-
-        sdims = spatial_dims(x_filtered, var)
-        if any(da.sizes[d] != threshold.sizes.get(d) for d in sdims):
-            raise ValueError(
-                f"Spatial shape mismatch: input "
-                f"({', '.join(str(da.sizes[d]) for d in sdims)}) "
-                f"!= threshold "
-                f"({', '.join(str(threshold.sizes.get(d)) for d in sdims)}) "
-                f"on dims {sdims}"
-            )
-
-        if "dayofyear" in threshold.dims:
-            # Broadcast the threshold back onto actual time axis via dayofyear
-            threshold_new = threshold.sel(dayofyear=da["time"].dt.dayofyear)
-        else:
-            threshold_new = threshold
+    threshold_new = _resolve_sum_threshold(x_filtered, da, var, threshold)
 
     # Keep values above threshold, 0 elsewhere, NaN where input is missing
     exceed = xr.where(da > threshold_new, da, 0.0).where(da.notnull())
@@ -965,20 +870,11 @@ def ann_sum_wrt_array(
     exceed = exceed.drop_vars("dayofyear", errors="ignore")
 
     if season == "DJF":
-        # Compute on consecutive months across year boundary ending at the end of Feb
-        output = exceed.resample(time="1YE-FEB").sum(dim="time", min_count=1)
-        # If data covers n years going from Jan Year1 to Dec YearN, there will be
-        # n+1 values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
-        years = np.unique(da["time.year"])
-        counts = period_day_counts(da, "1YE-FEB")
-        if drop_nonfull:
-            # Only include full DJF seasons (90/91 days)
-            output = output.where(counts >= 90, drop=True)
-        else:
-            # Include full DJF seasons (90 days) and JF season (59 days)
-            # but not D season (31 days)
-            if counts.sizes["time"] > len(years):
-                output = output.where(counts >= 59, drop=True)
+        output = _drop_nonfull_djf(
+            exceed.resample(time=_FREQ_DJF).sum(dim="time", min_count=1),
+            da,
+            drop_nonfull,
+        )
     else:
         output = exceed.resample(time="1YE").sum(dim="time", min_count=1)
 
@@ -1023,20 +919,9 @@ def interannual_var(
     da = x_filtered[[var]]
 
     if season == "DJF":
-        # Compute on consecutive months across year boundary ending at the end of Feb
-        output = da.resample(time="1YE-FEB").mean(dim="time")
-        # If data covers n years going from Jan Year1 to Dec YearN, there will be
-        # n+1 max values for seasons [JF, DJF, ..., DJF, D] so drop shortest season (D)
-        years = np.unique(da["time.year"])
-        counts = period_day_counts(da, "1YE-FEB")
-        if drop_nonfull:
-            # Only include full DJF seasons (90/91 days)
-            output = output.where(counts >= 90, drop=True)
-        else:
-            # Include full DJF seasons (90 days) and JF season (59 days)
-            # but not D season (31 days)
-            if counts.sizes["time"] > len(years):
-                output = output.where(counts >= 59, drop=True)
+        output = _drop_nonfull_djf(
+            da.resample(time=_FREQ_DJF).mean(dim="time"), da, drop_nonfull
+        )
         output_std: xr.Dataset = output.std("time")
     else:
         output_std = da.resample(time="1YE").mean(dim="time").std("time")
