@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import numbers
 import warnings
 
 from collections.abc import Hashable
@@ -657,7 +658,7 @@ def _regular_spacing(coord: np.ndarray, name: str) -> float:
     """Median absolute step of a 1-D coord; warns if it is not regular."""
     steps = np.abs(np.diff(coord))
     step = float(np.median(steps))
-    if step <= 0:
+    if not step > 0:  # also catches a NaN step
         raise ValueError(f"Coordinate {name!r} has zero spacing")
     if np.max(np.abs(steps - step)) > 0.01 * step:
         warnings.warn(
@@ -2842,7 +2843,12 @@ def _resolve_sal_thresholds(
     q = 0.95 if thr_quantile is None else thr_quantile
     factor = (1 / 15.0) if thr_factor is None else thr_factor
 
-    if isinstance(min_fac, (int, float)):
+    if min_fac is not None and not isinstance(min_fac, (numbers.Real, str)):
+        raise TypeError(
+            f"minFac must be a real number, a string or None, not "
+            f"{type(min_fac).__name__}"
+        )
+    if isinstance(min_fac, numbers.Real):  # includes NumPy scalars
         return (
             factor * _nanquantile_or_nan(target[target > min_fac], q),
             factor * _nanquantile_or_nan(prediction[prediction > min_fac], q),

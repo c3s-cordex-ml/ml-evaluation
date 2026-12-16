@@ -146,6 +146,11 @@ def _plot_variable_pdf_panel(
     -------
     None
     """
+    bad_tags = sorted({str(t) for t in input_target_pred} - {"TARG", "PRED"})
+    if bad_tags:
+        raise ValueError(
+            f"input_target_pred entries must be 'TARG' or 'PRED', got {bad_tags}"
+        )
     scale, units = _VAR_SCALE_UNITS.get(variable, (1.0, ""))
     for idx, base_dir in enumerate(input_dir_list):
         filename1 = os.path.join(metrics_dir(base_dir, variable), HIST_STORE)
@@ -155,18 +160,15 @@ def _plot_variable_pdf_panel(
         ds1 = xr.open_zarr(filename1).sel(member=input_member[idx])
         ds1_legend = f"{legend_list[idx]}"
 
-        tag = input_target_pred[idx]
-        if tag == "TARG":
+        if input_target_pred[idx] == "TARG":
             ds1_hist = (
                 ds1["value"].sel(diagnostic="targ_hist_series").load().values[:-1]
             )
-        elif tag == "PRED":
+        else:  # "PRED", checked above
             ds1_hist = (
                 ds1["value"].sel(diagnostic="pred_hist_series").load().values[:-1]
             )
             ds1_legend = _format_pred_legend(ds1_legend, ds1, incl_diag, scale)
-        else:
-            continue
 
         ds1_binedges = (
             ds1["value"].sel(diagnostic="bins_hist_series").load().values * scale

@@ -691,3 +691,34 @@ def test_psd_method_and_spacing_validation() -> None:
         psd(x0, x1, var="tas", spacing=(1.0, 1.0))
     with pytest.raises(ValueError, match="spacing must be positive"):
         psd(x0, x1, var="tas", method="wavenumber", spacing=(0.0, 1.0))
+
+
+def test_regular_spacing_rejects_nan_step() -> None:
+    """A NaN median step raises instead of flowing into the PSD dx/dy."""
+    from ml_evaluation.evaluation.diagnostics import _regular_spacing
+
+    with pytest.raises(ValueError, match="zero spacing"):
+        _regular_spacing(np.array([0.0, np.nan, np.nan, 3.0]), "x")
+
+
+@pytest.mark.parametrize("min_fac", [np.float32(0.5), np.int64(0), 0.5])
+def test_sal_thresholds_mask_numpy_min_fac(min_fac: Any) -> None:
+    """NumPy scalars mask small values exactly like the equal Python number."""
+    from ml_evaluation.evaluation.diagnostics import _resolve_sal_thresholds
+
+    rng = np.random.default_rng(0)
+    target, prediction = rng.random((8, 8)), rng.random((8, 8))
+    args = (target, prediction, None, None, None, None)
+    expected = _resolve_sal_thresholds(*args, float(min_fac))
+    assert _resolve_sal_thresholds(*args, min_fac) == pytest.approx(expected)
+    if float(min_fac) > 0:
+        assert expected != pytest.approx(_resolve_sal_thresholds(*args, None))
+
+
+def test_sal_thresholds_reject_unsupported_min_fac() -> None:
+    """An unsupported minFac type raises instead of silently skipping the mask."""
+    from ml_evaluation.evaluation.diagnostics import _resolve_sal_thresholds
+
+    field = np.ones((4, 4))
+    with pytest.raises(TypeError, match="minFac"):
+        _resolve_sal_thresholds(field, field, None, None, None, None, [0.1])  # type: ignore[arg-type]
