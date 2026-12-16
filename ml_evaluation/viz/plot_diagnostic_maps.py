@@ -1756,6 +1756,27 @@ def _truth_source(by_label, reference, reference_path):
     return label, (reference_path or by_label[label])
 
 
+def _read_truth_var(
+    truth_base: str,
+    var: str,
+    metric: str,
+    member_dim: str | None,
+    latlon_dims: tuple[str, str] | None,
+) -> dict[str, Any] | None:
+    """Truth bundle of ``var`` read from ``truth_base``, or None if it has none."""
+    d = metrics_dir(truth_base, var)
+    if not os.path.isdir(d):
+        return None
+    return read_skill_map_metrics(
+        d,
+        var,
+        metric,
+        kinds=("targ",),
+        member_dim=member_dim,
+        latlon_dims=latlon_dims,
+    )
+
+
 def _load_skill_map_data(
     paths: Any,
     variables: Iterable[str],
@@ -1819,15 +1840,9 @@ def _load_skill_map_data(
         _, truth_base = _truth_source(by_label, reference, reference_path)
         truth = {}
         for var in var_list:
-            d = metrics_dir(truth_base, var)
-            if os.path.isdir(d):
-                truth[var] = read_skill_map_metrics(
-                    d,
-                    var,
-                    metric,
-                    kinds=("targ",),
-                    member_dim=member_dim,
-                    latlon_dims=latlon_dims,
+            if os.path.isdir(metrics_dir(truth_base, var)):
+                truth[var] = _read_truth_var(
+                    truth_base, var, metric, member_dim, latlon_dims
                 )
     return by_label, var_list, per_model, truth
 
@@ -1972,12 +1987,15 @@ def plot_var_skill_maps(
     list[str]
         Paths of the PNGs written (one per variable that had data).
     """
-    by_label, var_list, per_model, truth = _load_skill_map_data(
+    # Truth is read lazily below, one variable at a time and only for variables
+    # some model has, so a truth store unsuitable for an unplotted variable (or
+    # failing for a later variable) does not stop the figures before it.
+    by_label, var_list, per_model, _ = _load_skill_map_data(
         paths,
         variables,
         metric,
         kind,
-        show_truth,
+        False,
         reference,
         reference_path,
         member_dim,
@@ -1986,6 +2004,9 @@ def plot_var_skill_maps(
     )
     if not per_model:
         return []
+    truth_base = (
+        _truth_source(by_label, reference, reference_path)[1] if show_truth else None
+    )
     written: list[str] = []
     for var in var_list:
         for_var = {m: v[var] for m, v in per_model.items() if var in v}
@@ -1994,7 +2015,11 @@ def plot_var_skill_maps(
         written.append(
             render_var_maps(
                 for_var,
-                (truth or {}).get(var) if show_truth else None,
+                (
+                    _read_truth_var(truth_base, var, metric, member_dim, latlon_dims)
+                    if truth_base is not None
+                    else None
+                ),
                 var,
                 out,
                 models=[m for m in by_label if m in for_var],
