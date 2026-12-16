@@ -861,6 +861,46 @@ def _plot_radar_case_trace(
         )
 
 
+def _compute_radar_case_ratios(
+    src: str | None,
+    var: str,
+    keys: list[str],
+    norm: list[float],
+    signal: dict[tuple[str, str], dict[str, float]],
+) -> np.ndarray:
+    """
+    Compute signed ``signal / reference`` spoke ratios for one model case.
+
+    Parameters
+    ----------
+    src : str | None
+        Source label for the current ``(model, case)`` pair, or ``None``.
+    var : str
+        Variable name.
+    keys : list[str]
+        Ordered spoke index keys.
+    norm : list[float]
+        Signed reference signal values for each spoke.
+    signal : dict[tuple[str, str], dict[str, float]]
+        Preloaded model signals keyed by ``(source, var)``.
+
+    Returns
+    -------
+    np.ndarray
+        Float array of ratios aligned with ``keys`` (``nan`` where undefined).
+    """
+    if src is None:
+        return np.full(len(keys), np.nan, dtype=float)
+    src_vals = signal.get((src, var), {})
+    return np.array(
+        [
+            src_vals.get(k, np.nan) / m if (np.isfinite(m) and abs(m) > EPS) else np.nan
+            for k, m in zip(keys, norm)
+        ],
+        dtype=float,
+    )
+
+
 def _draw_radar_cell(
     ax: Any,
     row_idx: int,
@@ -914,15 +954,8 @@ def _draw_radar_cell(
     )
 
     for j, case in enumerate(ctx.cases):
-        src = ctx.by_cell.get((model, case))
-        vals = np.array(
-            [
-                (ctx.signal.get((src, var), {}).get(k, np.nan) / m)
-                if (src and np.isfinite(m) and abs(m) > EPS)
-                else np.nan
-                for k, m in zip(keys, norm)
-            ],
-            dtype=float,
+        vals = _compute_radar_case_ratios(
+            ctx.by_cell.get((model, case)), var, keys, norm, ctx.signal
         )
         if not np.any(np.isfinite(vals)):
             continue

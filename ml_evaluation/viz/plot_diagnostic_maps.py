@@ -1075,7 +1075,7 @@ def read_skill_map_metrics(
     var: str,
     metric: str = "mean",
     *,
-    kinds: Sequence[str] = ("targ", "raw", "bias"),
+    kinds: tuple[str, ...] | list[str] = ("targ", "raw", "bias"),
     member_dim: str | None = "member",
     member_num: int = 0,
     latlon_dims: tuple[str, str] | None = None,
@@ -1094,7 +1094,7 @@ def read_skill_map_metrics(
         Variable the metrics describe.
     metric : str, default "mean"
         Metric key; see :func:`skill_map_indices`.
-    kinds : Sequence[str], default ("targ", "raw", "bias")
+    kinds : tuple[str, ...] | list[str], default ("targ", "raw", "bias")
         Which fields to read (``"targ"`` and/or entries of ``PANEL_KINDS``).
     member_dim : str | None, default "member"
         Name of the ensemble dimension, or ``None``.

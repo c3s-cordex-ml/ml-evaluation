@@ -2654,7 +2654,6 @@ def compute_sal_xr(
     structure: np.ndarray = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int),
     lat_name: str = "lat",
     lon_name: str = "lon",
-    member_name: str | None = None,
     **kwargs: Any,
 ) -> tuple[xr.Dataset, ...]:
     """
@@ -2692,10 +2691,9 @@ def compute_sal_xr(
         Name of the latitude/vertical dimension.
     lon_name : str, default 'lon'
         Name of the longitude/horizontal dimension.
-    member_name : str | None, optional
-        Name of the ensemble member dimension if present.
     **kwargs : Any
-        Supports legacy keyword aliases ``eThreshFix``, ``eThreshPrFix``,
+        Supports optional ``member_name`` (``str | None``, default ``None``)
+        and legacy keyword aliases ``eThreshFix``, ``eThreshPrFix``,
         and ``minFac``.
 
     Returns
@@ -2703,6 +2701,7 @@ def compute_sal_xr(
     tuple[xr.Dataset, ...]
         Seven Datasets corresponding to ``_SAL_FIELDS``.
     """
+    member_name: str | None = kwargs.pop("member_name", None)
     if "eThreshFix" in kwargs:
         e_thresh_fix = kwargs.pop("eThreshFix")
     if "eThreshPrFix" in kwargs:

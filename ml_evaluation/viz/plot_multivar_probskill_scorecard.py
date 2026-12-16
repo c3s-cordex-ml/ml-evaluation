@@ -75,7 +75,7 @@ Example
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 import os
 from typing import Any
 
@@ -549,11 +549,11 @@ def _draw_prob_triangle_cell(
 
 
 def render_multivar_probskill_scorecard(
-    per_model: Mapping[str, Mapping[str, Mapping[str, float]]],
+    per_model: dict[str, dict[str, dict[str, float]]],
     out_dir: str,
     *,
     variables: Iterable[str],
-    models: Sequence[str] | None = None,
+    models: list[str] | tuple[str, ...] | None = None,
     metrics: Iterable[Any] | None = None,
     season: str = "annual",
     title: str | None = None,
@@ -566,13 +566,13 @@ def render_multivar_probskill_scorecard(
 
     Parameters
     ----------
-    per_model : Mapping[str, Mapping[str, Mapping[str, float]]]
+    per_model : dict[str, dict[str, dict[str, float]]]
         ``{label: {var: {metric_key: raw value}}}``.
     out_dir : str
         Output directory (created if missing).
     variables : Iterable[str]
         Columns, in order.
-    models : Sequence[str] | None, optional
+    models : list[str] | tuple[str, ...] | None, optional
         Rows; defaults to the order of ``per_model``.
     metrics : Iterable[Any] | None, optional
         Wedge selection (see :func:`prob_columns`).
@@ -721,9 +721,9 @@ def plot_multivar_probskill_scorecard(
     """
     by_label = normalize_paths(paths)
 
-    per_model = {}
+    per_model: dict[str, dict[str, dict[str, float]]] = {}
     for label, base in by_label.items():
-        per_var = {}
+        per_var: dict[str, dict[str, float]] = {}
         for var in variables:
             d = metrics_dir(base, var)
             if not os.path.isdir(d):
