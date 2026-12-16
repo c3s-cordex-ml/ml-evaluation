@@ -202,7 +202,7 @@ def test_multivar_layout_is_models_by_variables(
         "RESDIFF: pr",
         "RESDIFF: tasmax",
     ]
-    assert out.endswith("multivar_maps_mean_raw_annual.png")
+    assert out is not None and out.endswith("multivar_maps_mean_raw_annual.png")
 
 
 def test_multivar_bias_replaces_the_model_rows(
@@ -218,7 +218,7 @@ def test_multivar_bias_replaces_the_model_rows(
     call = captured[0]
     assert call["title_list"] == ["Truth: pr", "bias: RESDIFF: pr"]
     assert call["vminmax"] == [[0, 10], [-5, 5]]  # truth scale, then bias scale
-    assert out.endswith("multivar_maps_mean_bias_annual.png")
+    assert out is not None and out.endswith("multivar_maps_mean_bias_annual.png")
 
 
 def test_multivar_without_truth(
@@ -457,7 +457,7 @@ def test_multivar_event_layout(
         "RESDIFF: pr",
         "RESDIFF: tasmax",
     ]
-    assert out.endswith("multivar_event_1983-08-15_raw.png")
+    assert out is not None and out.endswith("multivar_event_1983-08-15_raw.png")
 
 
 def test_var_event_bias_is_model_minus_truth(
@@ -791,7 +791,9 @@ def test_multivar_signal_maps_one_figure(
         "RESDIFF: pr",
         "RESDIFF: tasmax",
     ]
-    assert out.endswith("multivar_signal_maps_rx1day-mean_delta_raw_annual.png")
+    assert out is not None and out.endswith(
+        "multivar_signal_maps_rx1day-mean_delta_raw_annual.png"
+    )
 
 
 def test_signal_maps_reject_relbias_kind(tmp_path: pathlib.Path) -> None:

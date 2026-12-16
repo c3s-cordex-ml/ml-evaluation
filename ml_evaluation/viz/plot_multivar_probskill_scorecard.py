@@ -75,7 +75,9 @@ Example
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 import os
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -239,7 +241,7 @@ def read_prob_metrics(
             with xr.open_zarr(path) as ds:
                 da = select_member(ds["value"].sel(diagnostic=diag), member_dim, 0)
                 da = _select_sweep(da, sel, label=f"{label}/{key}".strip("/"))
-        except (KeyError, ValueError, FileNotFoundError, OSError):
+        except (KeyError, ValueError, OSError):
             out[key] = np.nan
             continue
         out[key] = float(da.mean().values)
@@ -290,70 +292,112 @@ def _fmt(v: float, decimals: int = 2) -> str:
     return f"{v:.1e}"  # a genuinely tiny, non-zero value
 
 
-def _fmt_column(
-    values, scores=None, *, colour_tol: float = 0.01, max_decimals: int = 3
-) -> list[str]:
-    """Labels for one column, at just enough precision to tell its cells apart.
-
-    The colour of a wedge is computed from the full-precision value, so two cells
-    that differ only in the fourth decimal can still get visibly different
-    colours. A label rounded to a fixed two decimals would then read as an error
-    in the figure -- same number, different colour. So the precision is chosen
-    per column: the fewest decimals (from 2 up to ``max_decimals``) at which
-    cells the *colour* separates get labels that separate them too.
-
-    The converse is deliberately allowed. Cells sharing a shade may print
-    different numbers -- a colour bar cannot resolve a 0.1 % difference and does
-    not pretend to. What must never happen is the reverse, since that is the
-    combination a reader takes for a bug.
+def _is_same_cell(
+    i: int,
+    j: int,
+    values: np.ndarray,
+    scores: np.ndarray | None,
+    colour_tol: float,
+) -> bool:
+    """
+    Check whether two cells in a column are visually indistinguishable.
 
     Parameters
     ----------
-    values : array-like
-        One column's raw values, in row order. NaNs are labelled "".
-    scores : array-like, optional
-        The same column's normalised values -- what the colour is drawn from.
-        Only differences the COLOUR resolves force extra decimals: a column whose
-        cells are all the same shade keeps the compact form however much its raw
-        values wobble in the fifth digit, since printing that wobble would only
-        crowd the wedge with noise. Without it every raw difference counts.
+    i : int
+        First row index.
+    j : int
+        Second row index.
+    values : np.ndarray
+        Raw column values.
+    scores : np.ndarray | None
+        Optional normalised column scores.
     colour_tol : float
-        How far apart two normalised values must be to count as different
-        shades. 0.01 is one percent of the colour bar -- finer than the eye
-        separates on a small wedge.
-    max_decimals : int
-        Where to stop widening. Legibility wins at this point: a wedge is small,
-        and a column of five-decimal numbers is unreadable whatever it resolves.
-        Cells that the colour separates but three decimals cannot will therefore
-        share a label -- the rare case, and the lesser evil.
+        Maximum score difference considered identical in shade.
+
+    Returns
+    -------
+    bool
+        True if cells ``i`` and ``j`` should be treated as visually identical.
+    """
+    if scores is not None and np.isfinite(scores[i]) and np.isfinite(scores[j]):
+        return bool(abs(scores[i] - scores[j]) <= colour_tol)
+    return bool(np.isclose(values[i], values[j]))
+
+
+def _has_label_collision(
+    labels: list[str],
+    values: np.ndarray,
+    scores: np.ndarray | None,
+    colour_tol: float,
+) -> bool:
+    """
+    Return True if two distinguishable cells share the same formatted label.
+
+    Parameters
+    ----------
+    labels : list[str]
+        Formatted string labels for the column.
+    values : np.ndarray
+        Raw column values.
+    scores : np.ndarray | None
+        Optional normalised column scores.
+    colour_tol : float
+        Maximum score difference considered identical in shade.
+
+    Returns
+    -------
+    bool
+        True if a visual label collision exists.
+    """
+    seen: dict[str, int] = {}
+    for i, label in enumerate(labels):
+        if not np.isfinite(values[i]):
+            continue
+        if label in seen and not _is_same_cell(
+            seen[label], i, values, scores, colour_tol
+        ):
+            return True
+        seen[label] = i
+    return False
+
+
+def _fmt_column(
+    values: Any,
+    scores: Any = None,
+    *,
+    colour_tol: float = 0.01,
+    max_decimals: int = 3,
+) -> list[str]:
+    """
+    Format labels for one column at just enough precision to tell cells apart.
+
+    Chooses the fewest decimal places (from 2 up to ``max_decimals``) such that
+    cells separated in colour receive distinct labels.
+
+    Parameters
+    ----------
+    values : Any
+        One column's raw values, in row order. NaNs are labelled ``""``.
+    scores : Any, optional
+        The same column's normalised values used for colour shading.
+    colour_tol : float, default 0.01
+        Minimum normalised score separation treated as different shades.
+    max_decimals : int, default 3
+        Maximum number of decimal places allowed.
 
     Returns
     -------
     list[str]
-        One label per value.
+        One formatted label per value.
     """
     v = np.asarray(values, dtype=float)
     s = None if scores is None else np.asarray(scores, dtype=float)
 
-    def _same_cell(i: int, j: int) -> bool:
-        """Are these two cells indistinguishable in the figure?"""
-        if s is not None and np.isfinite(s[i]) and np.isfinite(s[j]):
-            return abs(s[i] - s[j]) <= colour_tol
-        return bool(np.isclose(v[i], v[j]))
-
-    labels = [_fmt(x) for x in v]
+    labels = [_fmt(float(x)) for x in v]
     for decimals in range(2, max_decimals + 1):
-        labels = [_fmt(x, decimals) for x in v]
-        seen: dict[str, int] = {}
-        collision = False
-        for i, label in enumerate(labels):
-            if not np.isfinite(v[i]):
-                continue
-            if label in seen and not _same_cell(seen[label], i):
-                collision = True
-                break
-            seen[label] = i
-        if not collision:
+        labels = [_fmt(float(x), decimals) for x in v]
+        if not _has_label_collision(labels, v, s, colour_tol):
             break
     return labels
 
@@ -401,38 +445,147 @@ def _wedge(ax, cx, cy, i, radius, facecolor, edgecolor="white", lw=0.6):
     return ((cx + a[0] + b[0]) / 3.0, (cy + a[1] + b[1]) / 3.0)
 
 
-def render_multivar_probskill_scorecard(
-    per_model,
-    out_dir,
-    *,
-    variables,
-    models=None,
-    metrics=None,
-    season="annual",
-    title=None,
-    filename=None,
-    cmap="viridis",
-    annotate=True,
-):
-    """Render the triangle scorecard from precomputed values.
+def _compute_prob_scores_and_labels(
+    per_model: Mapping[str, Mapping[str, Mapping[str, float]]],
+    models: list[str],
+    variables: list[str],
+    columns: list[tuple[str, str]],
+) -> tuple[dict[tuple[str, str], np.ndarray], dict[tuple[str, str], list[str]]]:
+    """
+    Normalise probabilistic scores and compute adaptive cell labels per column.
 
     Parameters
     ----------
-    per_model : mapping
+    per_model : Mapping[str, Mapping[str, Mapping[str, float]]]
+        Nested mapping ``{model: {var: {metric_key: value}}}``.
+    models : list[str]
+        Ordered model row labels.
+    variables : list[str]
+        Ordered variable column names.
+    columns : list[tuple[str, str]]
+        Ordered ``(metric_key, wedge_label)`` definitions.
+
+    Returns
+    -------
+    tuple[dict[tuple[str, str], np.ndarray], dict[tuple[str, str], list[str]]]
+        Normalised score vectors and formatted labels keyed by ``(var, metric_key)``.
+    """
+    scores: dict[tuple[str, str], np.ndarray] = {}
+    labels: dict[tuple[str, str], list[str]] = {}
+    for var in variables:
+        for key, _ in columns:
+            raw = np.array(
+                [per_model[m].get(var, {}).get(key, np.nan) for m in models],
+                dtype=float,
+            )
+            scores[(var, key)] = _normalise(raw, key)
+            labels[(var, key)] = _fmt_column(raw, scores[(var, key)])
+    return scores, labels
+
+
+def _draw_prob_triangle_cell(
+    ax: Any,
+    row_idx: int,
+    col_idx: int,
+    model_var_metrics: Mapping[str, float],
+    var: str,
+    columns: list[tuple[str, str]],
+    scores: dict[tuple[str, str], np.ndarray],
+    labels: dict[tuple[str, str], list[str]],
+    cmap_o: Any,
+    norm: Any,
+    annotate: bool,
+) -> None:
+    """
+    Draw all three wedges and optional labels for one triangle scorecard cell.
+
+    Parameters
+    ----------
+    ax : Any
+        Matplotlib Axes object.
+    row_idx : int
+        Row index corresponding to the current model.
+    col_idx : int
+        Column index corresponding to the current variable.
+    model_var_metrics : Mapping[str, float]
+        Raw metric values for the current ``(model, var)`` cell.
+    var : str
+        Variable name.
+    columns : list[tuple[str, str]]
+        Ordered ``(metric_key, wedge_label)`` definitions.
+    scores : dict[tuple[str, str], np.ndarray]
+        Normalised scores keyed by ``(var, metric_key)``.
+    labels : dict[tuple[str, str], list[str]]
+        Formatted labels keyed by ``(var, metric_key)``.
+    cmap_o : Any
+        Matplotlib colormap object.
+    norm : Any
+        Matplotlib Normalize instance.
+    annotate : bool
+        Whether to render raw value labels inside each wedge.
+
+    Returns
+    -------
+    None
+    """
+    radius = 0.46
+    nan_color = "0.9"
+    cx, cy = col_idx, -row_idx
+    for wedge_idx, (key, _) in enumerate(columns):
+        value = model_var_metrics.get(key, np.nan)
+        score = scores[(var, key)][row_idx]
+        fc = cmap_o(norm(score)) if np.isfinite(score) else nan_color
+        tx, ty = _wedge(ax, cx, cy, wedge_idx, radius, fc)
+        if annotate and np.isfinite(value):
+            ax.text(
+                tx,
+                ty,
+                labels[(var, key)][row_idx],
+                ha="center",
+                va="center",
+                fontsize=6,
+                color=_text_on(fc),
+            )
+
+
+def render_multivar_probskill_scorecard(
+    per_model: dict[str, dict[str, dict[str, float]]],
+    out_dir: str,
+    *,
+    variables: Iterable[str],
+    models: list[str] | tuple[str, ...] | None = None,
+    metrics: Iterable[Any] | None = None,
+    season: str = "annual",
+    title: str | None = None,
+    filename: str | None = None,
+    cmap: str = "viridis",
+    annotate: bool = True,
+) -> str:
+    """
+    Render the probabilistic-skill triangle scorecard from precomputed values.
+
+    Parameters
+    ----------
+    per_model : dict[str, dict[str, dict[str, float]]]
         ``{label: {var: {metric_key: raw value}}}``.
     out_dir : str
         Output directory (created if missing).
-    variables : iterable of str
+    variables : Iterable[str]
         Columns, in order.
-    models : iterable of str, optional
+    models : list[str] | tuple[str, ...] | None, optional
         Rows; defaults to the order of ``per_model``.
-    metrics : iterable, optional
+    metrics : Iterable[Any] | None, optional
         Wedge selection (see :func:`prob_columns`).
-    season : str
+    season : str, default "annual"
         Label only -- title and file name.
-    title, filename, cmap, annotate
-        Figure title, output name, colormap, and whether to print the raw value
-        in each wedge.
+    title : str | None, optional
+        Custom figure title.
+    filename : str | None, optional
+        Custom output filename.
+    cmap : str, default "viridis"
+        Colormap name.
+    annotate : bool, default True
+        Whether to print raw diagnostic values inside each wedge.
 
     Returns
     -------
@@ -443,75 +596,55 @@ def render_multivar_probskill_scorecard(
     from matplotlib.colors import Normalize
 
     columns = prob_columns(metrics)
-    variables = list(variables)
-    models = [
+    var_list = list(variables)
+    model_list = [
         m for m in (models if models is not None else per_model) if m in per_model
     ]
-    if not models or not variables:
+    if not model_list or not var_list:
         raise ValueError("nothing to plot: need at least one model and one variable.")
 
-    # normalise per (variable, metric) column, across the plotted models, and
-    # label each column at the precision its own values need (see _fmt_column)
-    scores, labels = {}, {}
-    for var in variables:
-        for key, _ in columns:
-            raw = np.array(
-                [per_model[m].get(var, {}).get(key, np.nan) for m in models],
-                dtype=float,
-            )
-            scores[(var, key)] = _normalise(raw, key)
-            labels[(var, key)] = _fmt_column(raw, scores[(var, key)])
-
-    allv = np.concatenate([v for v in scores.values()])
+    scores, labels = _compute_prob_scores_and_labels(
+        per_model, model_list, var_list, columns
+    )
+    allv = np.concatenate(list(scores.values()))
     finite = allv[np.isfinite(allv)]
-    norm = Normalize(float(np.min(finite)) if finite.size else 0.0, 1.0)
+    vmin = float(np.min(finite)) if finite.size else 0.0
+    norm = Normalize(vmin, 1.0)
     cmap_o = plt.get_cmap(cmap)
-    nan_color = "0.9"
 
-    ncols, nrows = len(variables), len(models)
-    R = 0.46
+    ncols, nrows = len(var_list), len(model_list)
     fig, ax = plt.subplots(figsize=(1.55 * ncols + 3.0, 1.25 * nrows + 3.0))
-    for r, m in enumerate(models):
-        for c, var in enumerate(variables):
-            cx, cy = c, -r
-            for i, (key, _) in enumerate(columns):
-                value = per_model[m].get(var, {}).get(key, np.nan)
-                score = scores[(var, key)][r]
-                fc = cmap_o(norm(score)) if np.isfinite(score) else nan_color
-                tx, ty = _wedge(ax, cx, cy, i, R, fc)
-                if annotate and np.isfinite(value):
-                    ax.text(
-                        tx,
-                        ty,
-                        labels[(var, key)][r],
-                        ha="center",
-                        va="center",
-                        fontsize=6,
-                        color=_text_on(fc),
-                    )
+    for r, m in enumerate(model_list):
+        for c, var in enumerate(var_list):
+            _draw_prob_triangle_cell(
+                ax,
+                r,
+                c,
+                per_model[m].get(var, {}),
+                var,
+                columns,
+                scores,
+                labels,
+                cmap_o,
+                norm,
+                annotate,
+            )
 
     ax.set_xlim(-0.7, ncols - 0.3)
     ax.set_ylim(-(nrows - 1) - 0.8, 0.8)
     ax.set_aspect("equal")
     ax.set_xticks(range(ncols))
-    ax.set_xticklabels([v.upper() for v in variables])
+    ax.set_xticklabels([v.upper() for v in var_list])
     ax.set_yticks([-r for r in range(nrows)])
-    ax.set_yticklabels(models)
+    ax.set_yticklabels(model_list)
     ax.tick_params(length=0)
     for s in ax.spines.values():
         s.set_visible(False)
 
-    # The colour bar carries NO numbers, deliberately. Its axis is the
-    # within-column standing (SERAT folded to |log10|, then divided by the
-    # column's worst), which is a different quantity from the raw value printed
-    # in the wedge -- and one that happens to land in a similar numeric range.
-    # Ticking it invites reading a wedge's printed 0.91 against a 0.8 on the bar,
-    # a comparison that is meaningless however carefully the label is worded. So
-    # the ends say which way is better and nothing else does.
     sm = ScalarMappable(norm=norm, cmap=cmap_o)
     sm.set_array([])
     cb = fig.colorbar(sm, ax=ax, fraction=0.025, pad=0.02)
-    cb.set_ticks([norm.vmin, 1.0])
+    cb.set_ticks([vmin, 1.0])
     cb.set_ticklabels(["best\nin column", "worst\nin column"])
     cb.ax.tick_params(length=0, labelsize=8)
     cb.set_label("standing within each column — not the printed value", fontsize=9)
@@ -529,7 +662,7 @@ def render_multivar_probskill_scorecard(
     path = os.path.join(out_dir, filename or f"probskill_scorecard_{season}.png")
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    print(f"[probskill] {path}  (models: {', '.join(models)})")
+    print(f"[probskill] {path}  (models: {', '.join(model_list)})")
     return path
 
 
@@ -588,9 +721,9 @@ def plot_multivar_probskill_scorecard(
     """
     by_label = normalize_paths(paths)
 
-    per_model = {}
+    per_model: dict[str, dict[str, dict[str, float]]] = {}
     for label, base in by_label.items():
-        per_var = {}
+        per_var: dict[str, dict[str, float]] = {}
         for var in variables:
             d = metrics_dir(base, var)
             if not os.path.isdir(d):

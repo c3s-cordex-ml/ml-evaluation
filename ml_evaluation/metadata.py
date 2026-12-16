@@ -57,19 +57,27 @@ class MetricMetadata:
 
 VariableMetadata = MetricMetadata
 
+_CELL_TIME_MEAN: str = "time: mean"
+_CELL_TIME_MAX: str = "time: maximum"
+_CELL_AREA_MEAN: str = "area: mean"
+_CELL_TIME_QUANTILE: str = "time: quantile"
+_CELL_TIME_SUM: str = "time: sum"
+_UNIT_WIND: str = "m s-1"
+_LABEL_MEAN_BIAS: str = "Mean Bias"
+
 
 VARIABLE_METADATA: dict[str, VariableMetadata] = {
     "tas": VariableMetadata(
         standard_name="air_temperature",
         long_name="Near-Surface Air Temperature",
         units="K",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "tasmax": VariableMetadata(
         standard_name="air_temperature",
         long_name="Daily Maximum Near-Surface Air Temperature",
         units="K",
-        cell_methods="time: maximum",
+        cell_methods=_CELL_TIME_MAX,
     ),
     "tasmin": VariableMetadata(
         standard_name="air_temperature",
@@ -81,49 +89,49 @@ VARIABLE_METADATA: dict[str, VariableMetadata] = {
         standard_name="precipitation_flux",
         long_name="Precipitation",
         units="kg m-2 s-1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "sfcWind": VariableMetadata(
         standard_name="wind_speed",
         long_name="Near-Surface Wind Speed",
-        units="m s-1",
-        cell_methods="time: mean",
+        units=_UNIT_WIND,
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "uas": VariableMetadata(
         standard_name="eastward_wind",
         long_name="Eastward Near-Surface Wind",
-        units="m s-1",
-        cell_methods="time: mean",
+        units=_UNIT_WIND,
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "vas": VariableMetadata(
         standard_name="northward_wind",
         long_name="Northward Near-Surface Wind",
-        units="m s-1",
-        cell_methods="time: mean",
+        units=_UNIT_WIND,
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "hurs": VariableMetadata(
         standard_name="relative_humidity",
         long_name="Near-Surface Relative Humidity",
         units="%",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "rsds": VariableMetadata(
         standard_name="surface_downwelling_shortwave_flux_in_air",
         long_name="Surface Downwelling Shortwave Radiation",
         units="W m-2",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "rlds": VariableMetadata(
         standard_name="surface_downwelling_longwave_flux_in_air",
         long_name="Surface Downwelling Longwave Radiation",
         units="W m-2",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "psl": VariableMetadata(
         standard_name="air_pressure_at_mean_sea_level",
         long_name="Sea Level Pressure",
         units="Pa",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "dtr": VariableMetadata(
         standard_name="air_temperature_range",
@@ -239,55 +247,55 @@ _VAR_UNIT_METRICS: dict[str, MetricMetadata] = {
         standard_name="root_mean_square_error",
         long_name="Root Mean Square Error",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "rmsefld": MetricMetadata(
         standard_name="root_mean_square_error",
         long_name="Root Mean Square Error",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "bias": MetricMetadata(
         standard_name="bias",
-        long_name="Mean Bias",
+        long_name=_LABEL_MEAN_BIAS,
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "bias_mean": MetricMetadata(
         standard_name="bias",
-        long_name="Mean Bias",
+        long_name=_LABEL_MEAN_BIAS,
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "mean_bias": MetricMetadata(
         standard_name="bias",
-        long_name="Mean Bias",
+        long_name=_LABEL_MEAN_BIAS,
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "crps": MetricMetadata(
         standard_name="continuous_ranked_probability_score",
         long_name="Continuous Ranked Probability Score",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "crps_mean": MetricMetadata(
         standard_name="continuous_ranked_probability_score",
         long_name="Mean Continuous Ranked Probability Score",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "wd": MetricMetadata(
         standard_name="wasserstein_distance",
         long_name="Wasserstein Distance",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "wdh": MetricMetadata(
         standard_name="histogram_wasserstein_distance",
         long_name="Histogram-Based Wasserstein Distance",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "bins_hist": MetricMetadata(
         standard_name="histogram_bin_edges",
@@ -304,109 +312,109 @@ METRIC_METADATA: dict[str, MetricMetadata] = {
         standard_name="radially_averaged_log_spectral_distance",
         long_name="Radially Averaged Log-Spectral Distance",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "ralsdnorm": MetricMetadata(
         standard_name="normalized_radially_averaged_log_spectral_distance",
         long_name="Normalized Radially Averaged Log-Spectral Distance",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "tlsd": MetricMetadata(
         standard_name="temporal_log_spectral_distance",
         long_name="Temporal Log-Spectral Distance",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "tlsdnorm": MetricMetadata(
         standard_name="normalized_temporal_log_spectral_distance",
         long_name="Normalized Temporal Log-Spectral Distance",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "psd": MetricMetadata(
         standard_name="power_spectral_density",
         long_name="Spatial Power Spectral Density",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "psdnorm": MetricMetadata(
         standard_name="normalized_power_spectral_density",
         long_name="Normalized Spatial Power Spectral Density",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "tpsd": MetricMetadata(
         standard_name="temporal_power_spectral_density",
         long_name="Temporal Power Spectral Density",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "tpsdnorm": MetricMetadata(
         standard_name="normalized_temporal_power_spectral_density",
         long_name="Normalized Temporal Power Spectral Density",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "bs50p": MetricMetadata(
         standard_name="brier_score",
         long_name="Brier Score (50th Percentile Threshold)",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "se_ssrat": MetricMetadata(
         standard_name="spread_skill_ratio",
         long_name="Ensemble Spread-Skill Ratio",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "pcorr": MetricMetadata(
         standard_name="pearson_correlation_coefficient",
         long_name="Pearson Correlation Coefficient",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "scorr": MetricMetadata(
         standard_name="spearman_rank_correlation_coefficient",
         long_name="Spearman Rank Correlation Coefficient",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "mv_pcorr": MetricMetadata(
         standard_name="pearson_correlation_coefficient",
         long_name="Multivariate Pearson Correlation Coefficient",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "mv_scorr": MetricMetadata(
         standard_name="spearman_rank_correlation_coefficient",
         long_name="Multivariate Spearman Rank Correlation Coefficient",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "fcss": MetricMetadata(
         standard_name="fcss_distribution_skill_score",
         long_name="FCSS Distribution Skill Score",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "pss": MetricMetadata(
         standard_name="perkins_skill_score",
         long_name="Perkins Skill Score",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "lhd": MetricMetadata(
         standard_name="logarithmic_histogram_distance",
         long_name="Logarithmic Histogram Distance",
         units="1",
-        cell_methods="time: mean",
+        cell_methods=_CELL_TIME_MEAN,
     ),
     "tcoh": MetricMetadata(
         standard_name="temporal_coherence",
         long_name="Temporal Coherence",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "hist": MetricMetadata(
         standard_name="histogram_density",
@@ -418,31 +426,31 @@ METRIC_METADATA: dict[str, MetricMetadata] = {
         standard_name="sal_structure",
         long_name="SAL Structure Component",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "sal_a": MetricMetadata(
         standard_name="sal_amplitude",
         long_name="SAL Amplitude Component",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "sal_l": MetricMetadata(
         standard_name="sal_location",
         long_name="SAL Location Component",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "sal_l1": MetricMetadata(
         standard_name="sal_location_component_1",
         long_name="SAL Location First Sub-Component",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "sal_l2": MetricMetadata(
         standard_name="sal_location_component_2",
         long_name="SAL Location Second Sub-Component",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
     "sal_targ_num": MetricMetadata(
         standard_name="number_of_precipitation_objects",
@@ -460,7 +468,7 @@ METRIC_METADATA: dict[str, MetricMetadata] = {
         standard_name="fractions_skill_score",
         long_name="Spatial Fractions Skill Score",
         units="1",
-        cell_methods="area: mean",
+        cell_methods=_CELL_AREA_MEAN,
     ),
 }
 
@@ -468,11 +476,11 @@ METRIC_METADATA: dict[str, MetricMetadata] = {
 # Climate indices: (standard_name, long_name, units_override_or_None, cell_methods).
 # When units_override is None, the evaluated variable's canonical units are used.
 _INDEX_SPECS: dict[str, tuple[str, str, str | None, str]] = {
-    "mean": ("mean", "Mean", None, "time: mean"),
-    "p01": ("1st_percentile", "1st Percentile", None, "time: quantile"),
-    "p1": ("1st_percentile", "1st Percentile", None, "time: quantile"),
-    "p90": ("90th_percentile", "90th Percentile", None, "time: quantile"),
-    "p99": ("99th_percentile", "99th Percentile", None, "time: quantile"),
+    "mean": ("mean", "Mean", None, _CELL_TIME_MEAN),
+    "p01": ("1st_percentile", "1st Percentile", None, _CELL_TIME_QUANTILE),
+    "p1": ("1st_percentile", "1st Percentile", None, _CELL_TIME_QUANTILE),
+    "p90": ("90th_percentile", "90th Percentile", None, _CELL_TIME_QUANTILE),
+    "p99": ("99th_percentile", "99th Percentile", None, _CELL_TIME_QUANTILE),
     "std": (
         "standard_deviation",
         "Daily Standard Deviation",
@@ -485,18 +493,18 @@ _INDEX_SPECS: dict[str, tuple[str, str, str | None, str]] = {
         None,
         "time: standard_deviation",
     ),
-    "acorr": ("lag1_autocorrelation", "Lag-1 Autocorrelation", "1", "time: mean"),
+    "acorr": ("lag1_autocorrelation", "Lag-1 Autocorrelation", "1", _CELL_TIME_MEAN),
     "max1day": (
         "annual_maximum_1day",
         "Annual Maximum 1-Day Value",
         None,
-        "time: maximum",
+        _CELL_TIME_MAX,
     ),
     "rx1day": (
         "annual_maximum_1day_precipitation",
         "Annual Maximum 1-Day Precipitation",
         None,
-        "time: maximum",
+        _CELL_TIME_MAX,
     ),
     "min1day": (
         "annual_minimum_1day",
@@ -508,127 +516,147 @@ _INDEX_SPECS: dict[str, tuple[str, str, str | None, str]] = {
         "annual_maximum_5day_precipitation",
         "Annual Maximum 5-Day Precipitation",
         None,
-        "time: sum",
+        _CELL_TIME_SUM,
     ),
     "maxdtr": (
         "annual_maximum_diurnal_temperature_range",
         "Annual Maximum Diurnal Temperature Range",
         "K",
-        "time: maximum",
+        _CELL_TIME_MAX,
     ),
     "sdii": (
         "simple_daily_intensity_index",
         "Annual Simple Daily Intensity Index",
         "mm day-1",
-        "time: mean",
+        _CELL_TIME_MEAN,
     ),
-    "r1": ("wet_days_1mm", "Wet Days Frequency (>= 1 mm day-1)", "days", "time: sum"),
-    "r01": ("wet_days_1mm", "Wet Days Frequency (>= 1 mm day-1)", "days", "time: sum"),
+    "r1": (
+        "wet_days_1mm",
+        "Wet Days Frequency (>= 1 mm day-1)",
+        "days",
+        _CELL_TIME_SUM,
+    ),
+    "r01": (
+        "wet_days_1mm",
+        "Wet Days Frequency (>= 1 mm day-1)",
+        "days",
+        _CELL_TIME_SUM,
+    ),
     "r10": (
         "heavy_precipitation_days_10mm",
         "Heavy Precipitation Days (>= 10 mm day-1)",
         "days",
-        "time: sum",
+        _CELL_TIME_SUM,
     ),
     "r20": (
         "very_heavy_precipitation_days_20mm",
         "Very Heavy Precipitation Days (>= 20 mm day-1)",
         "days",
-        "time: sum",
+        _CELL_TIME_SUM,
     ),
     "p90wet": (
         "wet_day_90th_percentile",
         "90th Percentile of Wet-Day Precipitation",
         None,
-        "time: quantile",
+        _CELL_TIME_QUANTILE,
     ),
     "p95wet": (
         "wet_day_95th_percentile",
         "95th Percentile of Wet-Day Precipitation",
         None,
-        "time: quantile",
+        _CELL_TIME_QUANTILE,
     ),
     "p98wet": (
         "wet_day_98th_percentile",
         "98th Percentile of Wet-Day Precipitation",
         None,
-        "time: quantile",
+        _CELL_TIME_QUANTILE,
     ),
     "p99wet": (
         "wet_day_99th_percentile",
         "99th Percentile of Wet-Day Precipitation",
         None,
-        "time: quantile",
+        _CELL_TIME_QUANTILE,
     ),
     "r95p": (
         "very_wet_days_precipitation_total",
         "Total Precipitation from Very Wet Days (> 95th Percentile)",
         None,
-        "time: sum",
+        _CELL_TIME_SUM,
     ),
     "r99p": (
         "extremely_wet_days_precipitation_total",
         "Total Precipitation from Extremely Wet Days (> 99th Percentile)",
         None,
-        "time: sum",
+        _CELL_TIME_SUM,
     ),
     "cdd": (
         "consecutive_dry_days",
         "Maximum Length of Dry Spell (Consecutive Dry Days)",
         "days",
-        "time: maximum",
+        _CELL_TIME_MAX,
     ),
     "cwd": (
         "consecutive_wet_days",
         "Maximum Length of Wet Spell (Consecutive Wet Days)",
         "days",
-        "time: maximum",
+        _CELL_TIME_MAX,
     ),
-    "su": ("summer_days", "Summer Days (Daily Max Temp >= 25 C)", "days", "time: sum"),
-    "hot": ("hot_days", "Hot Days (Daily Max Temp >= 35 C)", "days", "time: sum"),
-    "ice": ("ice_days", "Ice Days (Daily Max Temp < 0 C)", "days", "time: sum"),
+    "su": (
+        "summer_days",
+        "Summer Days (Daily Max Temp >= 25 C)",
+        "days",
+        _CELL_TIME_SUM,
+    ),
+    "hot": ("hot_days", "Hot Days (Daily Max Temp >= 35 C)", "days", _CELL_TIME_SUM),
+    "ice": ("ice_days", "Ice Days (Daily Max Temp < 0 C)", "days", _CELL_TIME_SUM),
     "tropnight": (
         "tropical_nights",
         "Tropical Nights (Daily Min Temp >= 20 C)",
         "days",
-        "time: sum",
+        _CELL_TIME_SUM,
     ),
-    "frost": ("frost_days", "Frost Days (Daily Min Temp < 0 C)", "days", "time: sum"),
+    "frost": (
+        "frost_days",
+        "Frost Days (Daily Min Temp < 0 C)",
+        "days",
+        _CELL_TIME_SUM,
+    ),
     "freq90p": (
         "exceedance_frequency_90th_percentile",
         "Frequency of Days Above 90th Calendar-Day Percentile",
         "1",
-        "time: mean",
+        _CELL_TIME_MEAN,
     ),
     "freq10p": (
         "exceedance_frequency_10th_percentile",
         "Frequency of Days Below 10th Calendar-Day Percentile",
         "1",
-        "time: mean",
+        _CELL_TIME_MEAN,
     ),
     "WSDI90p": (
         "warm_spell_duration_index",
         "Warm Spell Duration Index (> 90th Percentile)",
         "days",
-        "time: sum",
+        _CELL_TIME_SUM,
     ),
     "CSDI10p": (
         "cold_spell_duration_index",
         "Cold Spell Duration Index (< 10th Percentile)",
         "days",
-        "time: sum",
+        _CELL_TIME_SUM,
     ),
     "spell90p": (
         "maximum_warm_spell_duration",
         "Maximum Warm Spell Duration (> 90th Percentile)",
         "days",
-        "time: maximum",
+        _CELL_TIME_MAX,
     ),
     "spell10p": (
         "maximum_cold_spell_duration",
         "Maximum Cold Spell Duration (< 10th Percentile)",
         "days",
-        "time: maximum",
+        _CELL_TIME_MAX,
     ),
 }
 
@@ -702,6 +730,151 @@ def _resolve_var_context(original_var: str | None) -> tuple[str, str]:
     return "1", ""
 
 
+def _format_long_name(base_label: str, var_label: str) -> str:
+    """
+    Append variable context to a metric long name when available.
+
+    Parameters
+    ----------
+    base_label : str
+        Metric or index human-readable description.
+    var_label : str
+        Underlying climate variable label (may be empty).
+
+    Returns
+    -------
+    str
+        Formatted long name string.
+    """
+    return f"{base_label} of {var_label}" if var_label else base_label
+
+
+def _build_var_unit_metadata(
+    spec: MetricMetadata,
+    suffix: str,
+    var_units: str,
+    var_label: str,
+) -> MetricMetadata:
+    """
+    Build metadata for a metric whose units follow the evaluated variable.
+
+    Parameters
+    ----------
+    spec : MetricMetadata
+        Base metric template from ``_VAR_UNIT_METRICS``.
+    suffix : str
+        Stripped structural suffix (e.g. ``"_float"``).
+    var_units : str
+        Canonical physical units of the evaluated variable.
+    var_label : str
+        Human-readable label of the evaluated variable.
+
+    Returns
+    -------
+    MetricMetadata
+        Contextualized metric metadata specification.
+    """
+    cell_methods = spec.cell_methods
+    if suffix == "_float" and cell_methods == _CELL_TIME_MEAN:
+        cell_methods = "time: mean area: mean"
+    return MetricMetadata(
+        standard_name=spec.standard_name,
+        long_name=_format_long_name(spec.long_name, var_label),
+        units=var_units,
+        cell_methods=cell_methods,
+    )
+
+
+def _build_prefixed_entry(
+    core: str,
+    std_prefix: str,
+    label_prefix: str,
+    is_relative: bool,
+    var_units: str,
+    var_label: str,
+) -> MetricMetadata | None:
+    """
+    Build metadata for a matched prefix and core index or metric name.
+
+    Parameters
+    ----------
+    core : str
+        Metric name after stripping the prefix.
+    std_prefix : str
+        Prefix prepended to ``standard_name``.
+    label_prefix : str
+        Human-readable prefix prepended to ``long_name``.
+    is_relative : bool
+        If True, units become dimensionless (``"1"``).
+    var_units : str
+        Canonical physical units of the evaluated variable.
+    var_label : str
+        Human-readable label of the evaluated variable.
+
+    Returns
+    -------
+    MetricMetadata | None
+        Metadata if ``core`` matches a known index or metric, else ``None``.
+    """
+    if core in _INDEX_SPECS:
+        idx_std, idx_long, idx_units, idx_cell = _INDEX_SPECS[core]
+        resolved_units = var_units if idx_units is None else idx_units
+        return MetricMetadata(
+            standard_name=f"{std_prefix}_{idx_std}",
+            long_name=_format_long_name(f"{label_prefix} {idx_long}", var_label),
+            units="1" if is_relative else resolved_units,
+            cell_methods=idx_cell,
+        )
+    if core in METRIC_METADATA:
+        m = METRIC_METADATA[core]
+        return MetricMetadata(
+            standard_name=f"{std_prefix}_{m.standard_name}",
+            long_name=_format_long_name(f"{label_prefix} {m.long_name}", var_label),
+            units="1" if is_relative else m.units,
+            cell_methods=m.cell_methods,
+        )
+    return None
+
+
+def _resolve_prefixed_metadata(
+    base: str,
+    var_units: str,
+    var_label: str,
+) -> MetricMetadata | None:
+    """
+    Resolve metadata for prefixed metrics such as ``bias_*`` or ``delta_*``.
+
+    Parameters
+    ----------
+    base : str
+        Metric name with structural suffix stripped.
+    var_units : str
+        Canonical physical units of the evaluated variable.
+    var_label : str
+        Human-readable label of the evaluated variable.
+
+    Returns
+    -------
+    MetricMetadata | None
+        Resolved metadata when a prefix matches a known index or metric,
+        otherwise ``None``.
+    """
+    for prefix, (std_prefix, label_prefix, is_relative) in _PREFIX_LABELS.items():
+        if not base.startswith(prefix):
+            continue
+        result = _build_prefixed_entry(
+            base[len(prefix) :],
+            std_prefix,
+            label_prefix,
+            is_relative,
+            var_units,
+            var_label,
+        )
+        if result is not None:
+            return result
+    return None
+
+
 def get_metric_metadata(
     name: str,
     original_var: str | None = None,
@@ -733,72 +906,30 @@ def get_metric_metadata(
     base, suffix = _strip_suffix(name)
 
     if base in _VAR_UNIT_METRICS:
-        spec = _VAR_UNIT_METRICS[base]
-        long_name = f"{spec.long_name} of {var_label}" if var_label else spec.long_name
-        cell_methods = spec.cell_methods
-        if suffix == "_float" and cell_methods == "time: mean":
-            cell_methods = "time: mean area: mean"
-        return MetricMetadata(
-            standard_name=spec.standard_name,
-            long_name=long_name,
-            units=var_units,
-            cell_methods=cell_methods,
+        return _build_var_unit_metadata(
+            _VAR_UNIT_METRICS[base], suffix, var_units, var_label
         )
-
     if base in METRIC_METADATA:
         return METRIC_METADATA[base]
-
     if name in METRIC_METADATA:
         return METRIC_METADATA[name]
 
-    for prefix, (std_prefix, label_prefix, is_relative) in _PREFIX_LABELS.items():
-        if base.startswith(prefix):
-            core = base[len(prefix) :]
-            if core in _INDEX_SPECS:
-                idx_std, idx_long, idx_units, idx_cell = _INDEX_SPECS[core]
-                units = (
-                    "1"
-                    if is_relative
-                    else (idx_units if idx_units is not None else var_units)
-                )
-                std_name = f"{std_prefix}_{idx_std}"
-                long_name = f"{label_prefix} {idx_long}"
-                if var_label:
-                    long_name = f"{long_name} of {var_label}"
-                return MetricMetadata(
-                    standard_name=std_name,
-                    long_name=long_name,
-                    units=units,
-                    cell_methods=idx_cell,
-                )
-            if core in METRIC_METADATA:
-                m = METRIC_METADATA[core]
-                units = "1" if is_relative else m.units
-                long_name = f"{label_prefix} {m.long_name}"
-                if var_label:
-                    long_name = f"{long_name} of {var_label}"
-                return MetricMetadata(
-                    standard_name=f"{std_prefix}_{m.standard_name}",
-                    long_name=long_name,
-                    units=units,
-                    cell_methods=m.cell_methods,
-                )
+    prefixed = _resolve_prefixed_metadata(base, var_units, var_label)
+    if prefixed is not None:
+        return prefixed
 
     if base in _INDEX_SPECS:
         idx_std, idx_long, idx_units, idx_cell = _INDEX_SPECS[base]
-        units = idx_units if idx_units is not None else var_units
-        long_name = f"{idx_long} of {var_label}" if var_label else idx_long
         return MetricMetadata(
             standard_name=idx_std,
-            long_name=long_name,
-            units=units,
+            long_name=_format_long_name(idx_long, var_label),
+            units=idx_units if idx_units is not None else var_units,
             cell_methods=idx_cell,
         )
 
-    fallback_long = name.replace("_", " ").strip().title()
     return MetricMetadata(
         standard_name=name,
-        long_name=fallback_long,
+        long_name=name.replace("_", " ").strip().title(),
         units=var_units if original_var in VARIABLE_METADATA else "1",
         cell_methods=None,
     )

@@ -70,8 +70,10 @@ Example
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 import copy
 import os
+from typing import Any
 
 import numpy as np
 import matplotlib
@@ -206,57 +208,130 @@ def _text_color(rgba) -> str:
     return "black" if (0.299 * r + 0.587 * g + 0.114 * b) > 0.6 else "white"
 
 
-def render_var_signal_scorecard(
-    per_model,
-    var,
-    out_dir,
-    *,
-    models=None,
-    indices=None,
-    kinds=DEFAULT_KINDS,
-    reference=None,
-    season="annual",
-    title=None,
-    filename=None,
-    cmap="RdBu_r",
-    annotate=True,
-):
-    """Render one variable's signal-scorecard PNG from precomputed signals.
+def _resolve_scorecard_models(
+    per_model: dict[str, dict[tuple[str, str], float]],
+    models: Sequence[str] | None,
+    reference: str | None,
+) -> list[str]:
+    """
+    Order available model row labels, placing ``reference`` first when present.
 
     Parameters
     ----------
-    per_model : dict
-        ``{label: {(index_key, kind): value}}`` (e.g. from
-        :func:`read_var_signal_metrics`).
+    per_model : dict[str, dict[tuple[str, str], float]]
+        Mapping of model labels to metric dictionaries.
+    models : Sequence[str] | None
+        Optional explicit subset/order of model labels.
+    reference : str | None
+        Optional reference row label to promote to the first row.
+
+    Returns
+    -------
+    list[str]
+        Ordered row labels present in ``per_model``.
+    """
+    ordered = (
+        list(per_model) if models is None else [m for m in models if m in per_model]
+    )
+    if reference is not None and reference in per_model:
+        ordered = [reference] + [m for m in ordered if m != reference]
+    return ordered
+
+
+def _annotate_signal_cells(
+    ax: Any,
+    values: np.ndarray,
+    colours: np.ndarray,
+    cells: list[tuple[str, str]],
+    cmap_o: Any,
+) -> None:
+    """
+    Render numeric value labels inside each non-empty signal scorecard cell.
+
+    Parameters
+    ----------
+    ax : Any
+        Matplotlib Axes object receiving cell annotations.
+    values : np.ndarray
+        2D matrix of raw signal values with shape ``(nrows, ncols)``.
+    colours : np.ndarray
+        2D matrix of normalized color positions in ``[-1, 1]``.
+    cells : list[tuple[str, str]]
+        Ordered ``(index_key, kind)`` pairs matching matrix columns.
+    cmap_o : Any
+        Matplotlib colormap used to determine contrasting text color.
+
+    Returns
+    -------
+    None
+    """
+    nrows = values.shape[0]
+    for r in range(nrows):
+        for c, (_, kind) in enumerate(cells):
+            txt = _fmt(float(values[r, c]), KIND_IS_PCT[kind])
+            if not txt:
+                continue
+            pos = colours[r, c]
+            colour = (
+                "0.3"
+                if not np.isfinite(pos)
+                else _text_color(cmap_o((pos + 1.0) / 2.0))
+            )
+            ax.text(c, r, txt, ha="center", va="center", fontsize=8, color=colour)
+
+
+def render_var_signal_scorecard(
+    per_model: dict[str, dict[tuple[str, str], float]],
+    var: str,
+    out_dir: str,
+    *,
+    models: Sequence[str] | None = None,
+    indices: Iterable[Any] | None = None,
+    kinds: Sequence[str] = DEFAULT_KINDS,
+    reference: str | None = None,
+    season: str = "annual",
+    title: str | None = None,
+    filename: str | None = None,
+    cmap: str = "RdBu_r",
+    annotate: bool = True,
+) -> str | None:
+    """
+    Render one variable's signal-scorecard PNG from precomputed signals.
+
+    Parameters
+    ----------
+    per_model : dict[str, dict[tuple[str, str], float]]
+        ``{label: {(index_key, kind): value}}`` mapping.
     var : str
         Variable name (selects the default index set).
     out_dir : str
         Directory for the PNG (created if needed).
-    models : list of str, optional
+    models : Sequence[str] | None, optional
         Subset/order of the rows (default: every key of ``per_model``, in order).
-    indices, kinds
-        Column selection, see :func:`var_signal_columns`.
-    reference : str, optional
-        Row whose |signal| normalises each column's colour; it is moved to the
-        top and saturates the colormap. None -> scale each column by its own
-        largest |value|.
-    season : str
+    indices : Iterable[Any] | None, optional
+        Column index selection, see :func:`var_signal_columns`.
+    kinds : Sequence[str], default DEFAULT_KINDS
+        Signal kinds to display per index.
+    reference : str | None, optional
+        Row whose ``|signal|`` normalises each column's colour.
+    season : str, default "annual"
         Used for the title and the output file name.
-    title, filename, cmap, annotate
-        Figure title, output name, diverging colormap, whether to print values.
+    title : str | None, optional
+        Custom figure title.
+    filename : str | None, optional
+        Custom PNG filename.
+    cmap : str, default "RdBu_r"
+        Diverging colormap name.
+    annotate : bool, default True
+        Whether to print numeric values inside cells.
 
     Returns
     -------
-    str or None
-        Path of the written PNG, or None if there was nothing to plot.
+    str | None
+        Path of the written PNG, or ``None`` if there was nothing to plot.
     """
-    if models is None:
-        models = list(per_model)
-    else:
-        models = [m for m in models if m in per_model]
-    if reference is not None and reference in per_model:
-        models = [reference] + [m for m in models if m != reference]
-    if not models:
+    resolved_models = _resolve_scorecard_models(per_model, models, reference)
+    if not resolved_models:
         return None
 
     columns = var_signal_columns(var, indices, kinds)
@@ -264,46 +339,35 @@ def render_var_signal_scorecard(
     cells = [(i, k) for i, k, _ in columns]
 
     values = np.array(
-        [[float(per_model[m].get(c, np.nan)) for c in cells] for m in models]
+        [[float(per_model[m].get(c, np.nan)) for c in cells] for m in resolved_models]
     )
-    ref_index = models.index(reference) if reference in models else None
+    ref_index = (
+        resolved_models.index(reference) if reference in resolved_models else None
+    )
     colours = np.column_stack(
         [_colour_scale(values[:, c], ref_index) for c in range(len(cells))]
     )
 
-    nrows, ncols = len(models), len(cells)
+    nrows, ncols = len(resolved_models), len(cells)
     fig, ax = plt.subplots(figsize=(1.15 * ncols + 4.0, 0.72 * nrows + 3.2))
-    cmap_o = copy.copy(plt.get_cmap(cmap))  # copy: never mutate the global cmap
+    cmap_o = copy.copy(plt.get_cmap(cmap))
     cmap_o.set_bad("0.85")
     im = ax.imshow(
         np.ma.masked_invalid(colours), cmap=cmap_o, vmin=-1.0, vmax=1.0, aspect="auto"
     )
 
     if annotate:
-        for r in range(nrows):
-            for c, (_, kind) in enumerate(cells):
-                txt = _fmt(values[r, c], KIND_IS_PCT[kind])
-                if not txt:
-                    continue
-                pos = colours[r, c]
-                colour = (
-                    "0.3"
-                    if not np.isfinite(pos)
-                    else _text_color(cmap_o((pos + 1.0) / 2.0))
-                )
-                ax.text(c, r, txt, ha="center", va="center", fontsize=8, color=colour)
+        _annotate_signal_cells(ax, values, colours, cells, cmap_o)
 
     ax.set_xticks(range(ncols))
     ax.set_xticklabels(labels, rotation=90)
     ax.set_yticks(range(nrows))
-    ax.set_yticklabels(models)
+    ax.set_yticklabels(resolved_models)
     ax.tick_params(length=0)
     ax.set_xticks(np.arange(-0.5, ncols, 1), minor=True)
     ax.set_yticks(np.arange(-0.5, nrows, 1), minor=True)
     ax.grid(which="minor", color="white", lw=1.0)
     ax.tick_params(which="minor", length=0)
-    # a heavier rule between index groups, so the raw/% pair of one index reads
-    # as one block
     per_index = max(1, len(dict.fromkeys(k for _, k, _ in columns)))
     for c in range(per_index, ncols, per_index):
         ax.axvline(c - 0.5, color="0.25", lw=1.4)
@@ -324,7 +388,7 @@ def render_var_signal_scorecard(
     path = os.path.join(out_dir, filename or f"var_signal_scorecard_{var}_{season}.png")
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    print(f"[var-signal-scorecard] {path}  (rows: {', '.join(models)})")
+    print(f"[var-signal-scorecard] {path}  (rows: {', '.join(resolved_models)})")
     return path
 
 
