@@ -76,7 +76,9 @@ Example
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 import os
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -86,18 +88,22 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 EPS = 1e-12
+_FAST_FLOAT_STORE = "metrics_fast_float.zarr"
+_FAST_FIELD_STORE = "metrics_fast_field.zarr"
+_FAST_PR_FIELD_STORE = "metrics_fast_pr_field.zarr"
+_LABEL_BIAS_LAG1 = "Bias lag-1 corr"
 
 # metric key -> (zarr store, diagnostic name, use_abs). All are errors (low=best).
 METRIC_SRC = {
-    "rmse": ("metrics_fast_float.zarr", "rmse_float", False),
-    "ralsd": ("metrics_fast_float.zarr", "ralsd_float", False),
-    "bias_acorr": ("metrics_fast_field.zarr", "bias_acorr_field", True),
-    "bias_mean": ("metrics_fast_field.zarr", "bias_mean_field", True),
-    "bias_p01": ("metrics_fast_field.zarr", "bias_p1_field", True),
-    "bias_p99": ("metrics_fast_field.zarr", "bias_p99_field", True),
-    "bias_rx1day": ("metrics_fast_field.zarr", "bias_max1day_field", True),
-    "bias_r01": ("metrics_fast_pr_field.zarr", "bias_r1_field", True),
-    "bias_sdii": ("metrics_fast_pr_field.zarr", "bias_sdii_field", True),
+    "rmse": (_FAST_FLOAT_STORE, "rmse_float", False),
+    "ralsd": (_FAST_FLOAT_STORE, "ralsd_float", False),
+    "bias_acorr": (_FAST_FIELD_STORE, "bias_acorr_field", True),
+    "bias_mean": (_FAST_FIELD_STORE, "bias_mean_field", True),
+    "bias_p01": (_FAST_FIELD_STORE, "bias_p1_field", True),
+    "bias_p99": (_FAST_FIELD_STORE, "bias_p99_field", True),
+    "bias_rx1day": (_FAST_FIELD_STORE, "bias_max1day_field", True),
+    "bias_r01": (_FAST_PR_FIELD_STORE, "bias_r1_field", True),
+    "bias_sdii": (_FAST_PR_FIELD_STORE, "bias_sdii_field", True),
 }
 
 # Denominator of the scorecard wedges in the default ``scale="variability"``
@@ -137,7 +143,7 @@ HEX_TEMP = [
     ("bias_mean", "Bias mean"),
     ("bias_p01", "Bias P01"),
     ("bias_p99", "Bias P99"),
-    ("bias_acorr", "Bias lag-1 corr"),
+    ("bias_acorr", _LABEL_BIAS_LAG1),
     ("ralsd", "RALSD"),
 ]
 HEX_PR = [
@@ -145,7 +151,7 @@ HEX_PR = [
     ("bias_r01", "Bias R01"),
     ("bias_rx1day", "Bias Rx1day"),
     ("bias_sdii", "Bias SDII"),
-    ("bias_acorr", "Bias lag-1 corr"),
+    ("bias_acorr", _LABEL_BIAS_LAG1),
     ("ralsd", "RALSD"),
 ]
 
@@ -162,7 +168,7 @@ def hexagon_axes(var):
 # (Bias R01, Bias SDII, Bias Rx1day for pr). Columns pair upper/lower:
 # RMSE↕P01, lag-1 corr↕mean, RALSD↕P99.
 SCORECARD_TEMP = [
-    ("bias_acorr", "Bias lag-1 corr"),  # 0 top
+    ("bias_acorr", _LABEL_BIAS_LAG1),  # 0 top
     ("rmse", "RMSE"),  # 1 upper-left
     ("bias_p01", "Bias P01"),  # 2 lower-left
     ("bias_mean", "Bias mean"),  # 3 bottom
@@ -170,7 +176,7 @@ SCORECARD_TEMP = [
     ("ralsd", "RALSD"),  # 5 upper-right
 ]
 SCORECARD_PR = [
-    ("bias_acorr", "Bias lag-1 corr"),  # 0 top
+    ("bias_acorr", _LABEL_BIAS_LAG1),  # 0 top
     ("rmse", "RMSE"),  # 1 upper-left
     ("bias_r01", "Bias R01"),  # 2 lower-left
     ("bias_sdii", "Bias SDII"),  # 3 bottom
@@ -233,7 +239,7 @@ def _read_metric(
     try:
         with xr.open_zarr(path) as ds:
             da = select_member(ds["value"].sel(diagnostic=diag), member_dim, member_num)
-    except (KeyError, FileNotFoundError, OSError):
+    except (KeyError, OSError):
         return np.nan
     if use_abs:
         da = np.abs(da)
@@ -257,7 +263,7 @@ def daily_sigma(metrics_dir: str, *, member_dim="member", member_num=0) -> float
     """
     std = _read_target(
         metrics_dir,
-        "metrics_fast_field.zarr",
+        _FAST_FIELD_STORE,
         "targ_std_field",
         member_dim=member_dim,
         member_num=member_num,
@@ -277,7 +283,7 @@ def _read_target(
             return select_member(
                 ds["value"].sel(diagnostic=diag), member_dim, member_num
             ).load()
-    except (KeyError, FileNotFoundError, OSError):
+    except (KeyError, OSError):
         return None
 
 
@@ -324,51 +330,63 @@ def read_hexagon_metrics(
     }
 
 
-def normalize_paths(paths):
-    """Normalise a model->directory spec into an ordered ``{label: path}`` dict.
+def _parse_path_entry(entry: Any) -> tuple[Any, Any]:
+    """
+    Extract a ``(label, path)`` pair from a single sequence entry.
 
-    Every plotting entry point locates a model's metrics through an explicit
-    path, not by searching a root for a conventional directory layout. Each
-    ``path`` is the model's *base* directory; the metrics stores for one variable
-    live in ``<path>/<var>/`` (see :func:`metrics_dir`).
+    Parameters
+    ----------
+    entry : Any
+        Either a ``{"label": ..., "path": ...}`` dict or a 2-element sequence.
 
-    Accepted spellings (all preserve the given order, which becomes the row /
-    series order in the figures):
+    Returns
+    -------
+    tuple[Any, Any]
+        Extracted ``(label, path)`` pair.
+    """
+    if isinstance(entry, dict):
+        try:
+            return entry["label"], entry["path"]
+        except KeyError:
+            raise ValueError(
+                f"path entry {entry!r} needs both 'label' and 'path' keys."
+            ) from None
+    if isinstance(entry, (tuple, list)) and len(entry) == 2:
+        return entry[0], entry[1]
+    raise ValueError(
+        f"cannot read path entry {entry!r}: expected a (label, path) "
+        "pair or a {'label': ..., 'path': ...} dict."
+    )
 
-    * a mapping -- ``{"UNET-MULTI": "/abs/.../annual", ...}``
-    * a sequence of ``(label, path)`` pairs
-    * a sequence of dicts -- ``[{"label": "UNET-MULTI", "path": "/abs/..."}, ...]``
 
-    Raises
-    ------
-    ValueError
-        If ``paths`` is empty, an entry is malformed, or a label is duplicated.
+def normalize_paths(paths: Any) -> dict[str, str]:
+    """
+    Normalise a model-to-directory spec into an ordered ``{label: path}`` dict.
+
+    Accepts a ``{label: path}`` mapping, a sequence of ``(label, path)`` pairs,
+    or a sequence of ``{"label": ..., "path": ...}`` dictionaries.
+
+    Parameters
+    ----------
+    paths : Any
+        Non-empty model path specification.
+
+    Returns
+    -------
+    dict[str, str]
+        Ordered mapping of string labels to string directory paths.
     """
     if not paths:
         raise ValueError(
             "paths must be a non-empty {label: path} mapping "
             "(or a sequence of (label, path) / {'label','path'} entries)."
         )
-    if isinstance(paths, dict):
-        items = list(paths.items())
-    else:
-        items = []
-        for entry in paths:
-            if isinstance(entry, dict):
-                try:
-                    items.append((entry["label"], entry["path"]))
-                except KeyError:
-                    raise ValueError(
-                        f"path entry {entry!r} needs both 'label' and 'path' keys."
-                    ) from None
-            elif isinstance(entry, (tuple, list)) and len(entry) == 2:
-                items.append((entry[0], entry[1]))
-            else:
-                raise ValueError(
-                    f"cannot read path entry {entry!r}: expected a (label, path) "
-                    "pair or a {'label': ..., 'path': ...} dict."
-                )
-    out = {}
+    items = (
+        list(paths.items())
+        if isinstance(paths, dict)
+        else [_parse_path_entry(entry) for entry in paths]
+    )
+    out: dict[str, str] = {}
     for label, path in items:
         if label in out:
             raise ValueError(f"duplicate label {label!r} in paths.")
@@ -407,52 +425,66 @@ def _pct_improvement(model_vals, ref_vals) -> np.ndarray:
     return pct
 
 
-def plot_hexagon(
-    per_model, var, out_dir, *, models=None, reference=None, season="annual"
-):
-    """Render one variable's hexagon PNG from precomputed per-model metrics.
+def _resolve_hexagon_models(
+    per_model: dict[str, dict[str, float]],
+    models: Sequence[str] | None,
+    reference: str | None,
+) -> list[str]:
+    """
+    Resolve the ordered list of models to plot on a hexagon radar figure.
 
     Parameters
     ----------
-    per_model : dict
-        ``{label: {metric_key: scalar}}`` (e.g. from ``read_hexagon_metrics``).
-    var : str
-        Variable name (selects the axis set via ``hexagon_axes``).
-    out_dir : str
-        Directory for the PNG (created if needed).
-    models : list of str, optional
-        Subset/order of labels to draw (default: every key of ``per_model``).
-        The ``reference`` is always drawn.
-    reference : str, optional
-        Label used as the baseline -> % improvement mode. None -> min-max mode.
-    season : str
-        Only used for the title and the output file name.
+    per_model : dict[str, dict[str, float]]
+        Precomputed metric scalars per model.
+    models : Sequence[str] | None
+        Optional explicit model subset/order.
+    reference : str | None
+        Optional reference model label that must be included when provided.
 
     Returns
     -------
-    str or None
-        Path of the written PNG, or None if there was nothing to plot.
+    list[str]
+        Ordered list of available model labels.
     """
-    if models is None:
-        models = list(per_model)
-    else:
-        models = [m for m in models if m in per_model]
+    resolved = (
+        list(per_model) if models is None else [m for m in models if m in per_model]
+    )
     if reference is not None:
         if reference not in per_model:
             raise KeyError(f"reference model '{reference}' not in per_model")
-        if reference not in models:
-            models = models + [reference]
-    if not models:
-        return None
+        if reference not in resolved:
+            resolved = resolved + [reference]
+    return resolved
 
-    axes = hexagon_axes(var)
-    keys = [k for k, _ in axes]
-    labels = [lbl for _, lbl in axes]
-    angles = np.linspace(0, 2 * np.pi, len(axes), endpoint=False)
-    closed = np.concatenate([angles, angles[:1]])
 
+def _compute_hexagon_radial_data(
+    per_model: dict[str, dict[str, float]],
+    models: list[str],
+    keys: list[str],
+    reference: str | None,
+) -> tuple[dict[str, np.ndarray], float, float, list[float], list[str], str]:
+    """
+    Compute per-model radial values, y-limits, ticks, and subtitle for a hexagon.
+
+    Parameters
+    ----------
+    per_model : dict[str, dict[str, float]]
+        Precomputed metric scalars per model.
+    models : list[str]
+        Ordered models to plot.
+    keys : list[str]
+        Ordered hexagon metric keys.
+    reference : str | None
+        Optional baseline model label for ``% improvement`` mode.
+
+    Returns
+    -------
+    tuple[dict[str, np.ndarray], float, float, list[float], list[str], str]
+        Radial arrays by model, ``ymin``, ``ymax``, ``yticks``, ``ylabels``,
+        and subtitle mode string.
+    """
     if reference:
-        # Radial value = % improvement over the reference (outward = better).
         ref_vals = [per_model[reference][k] for k in keys]
         vals_by_model = {
             m: _pct_improvement([per_model[m][k] for k in keys], ref_vals)
@@ -465,29 +497,83 @@ def plot_hexagon(
         pad = 0.10 * max(hi - lo, 1.0)
         ymin, ymax = min(0.0, lo) - pad, max(0.0, hi) + pad
         for v in vals_by_model.values():
-            v[~np.isfinite(v)] = ymin  # missing -> worst (inward)
+            v[~np.isfinite(v)] = ymin
         from matplotlib.ticker import MaxNLocator
 
         yticks = [
-            t for t in MaxNLocator(nbins=5).tick_values(ymin, ymax) if ymin <= t <= ymax
+            float(t)
+            for t in MaxNLocator(nbins=5).tick_values(ymin, ymax)
+            if ymin <= t <= ymax
         ]
         if 0.0 not in yticks:
             yticks = sorted(yticks + [0.0])
         ylabels = ["ref" if t == 0 else f"{t:+.0f}%" for t in yticks]
         mode = f"% improvement vs {reference}   (0 = ref dashed, outward = better)"
-    else:
-        # Radial value = per-axis min-max across the plotted models (0 = best).
-        vals_by_model = {m: np.zeros(len(axes)) for m in models}
-        for i, k in enumerate(keys):
-            col = np.array([per_model[m][k] for m in models], dtype=float)
-            for m, val in zip(models, _normalise(col)):
-                vals_by_model[m][i] = val
-        ymin, ymax = 0.0, 1.0
-        yticks = [0.25, 0.5, 0.75, 1.0]
-        ylabels = ["", "", "", ""]
-        mode = "0 = best (centre)"
+        return vals_by_model, ymin, ymax, yticks, ylabels, mode
 
-    fig, ax = plt.subplots(figsize=(6.5, 6.5), subplot_kw={"polar": True})
+    vals_by_model = {m: np.zeros(len(keys)) for m in models}
+    for i, k in enumerate(keys):
+        col = np.array([per_model[m][k] for m in models], dtype=float)
+        for m, val in zip(models, _normalise(col)):
+            vals_by_model[m][i] = val
+    return (
+        vals_by_model,
+        0.0,
+        1.0,
+        [0.25, 0.5, 0.75, 1.0],
+        ["", "", "", ""],
+        "0 = best (centre)",
+    )
+
+
+def plot_hexagon(
+    per_model: dict[str, dict[str, float]],
+    var: str,
+    out_dir: str,
+    *,
+    models: Sequence[str] | None = None,
+    reference: str | None = None,
+    season: str = "annual",
+) -> str | None:
+    """
+    Render one variable's hexagon PNG from precomputed per-model metrics.
+
+    Parameters
+    ----------
+    per_model : dict[str, dict[str, float]]
+        ``{label: {metric_key: scalar}}`` (e.g. from ``read_hexagon_metrics``).
+    var : str
+        Variable name (selects the axis set via ``hexagon_axes``).
+    out_dir : str
+        Directory for the PNG (created if needed).
+    models : Sequence[str] | None, optional
+        Subset/order of labels to draw (default: every key of ``per_model``).
+    reference : str | None, optional
+        Label used as the baseline for ``% improvement`` mode; ``None`` uses min-max mode.
+    season : str, default "annual"
+        Only used for the title and the output file name.
+
+    Returns
+    -------
+    str | None
+        Path of the written PNG, or ``None`` if there was nothing to plot.
+    """
+    resolved_models = _resolve_hexagon_models(per_model, models, reference)
+    if not resolved_models:
+        return None
+
+    axes = hexagon_axes(var)
+    keys = [k for k, _ in axes]
+    labels = [lbl for _, lbl in axes]
+    angles = np.linspace(0, 2 * np.pi, len(axes), endpoint=False)
+    closed = np.concatenate([angles, angles[:1]])
+
+    vals_by_model, ymin, ymax, yticks, ylabels, mode = _compute_hexagon_radial_data(
+        per_model, resolved_models, keys, reference
+    )
+
+    fig, ax_raw = plt.subplots(figsize=(6.5, 6.5), subplot_kw={"polar": True})
+    ax: Any = ax_raw
     ax.set_theta_offset(np.pi / 2)
     ax.set_theta_direction(-1)
     ax.set_xticks(angles)
@@ -499,7 +585,7 @@ def plot_hexagon(
 
     cmap = plt.get_cmap("tab10")
     ci = 0
-    for m in models:
+    for m in resolved_models:
         vals = np.concatenate([vals_by_model[m], vals_by_model[m][:1]])
         if reference and m == reference:
             ax.plot(
@@ -526,7 +612,7 @@ def plot_hexagon(
     out = os.path.join(out_dir, f"hexagon_{var}_{season}.png")
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    print(f"[hexagon] {out}  (models: {', '.join(models)})")
+    print(f"[hexagon] {out}  (models: {', '.join(resolved_models)})")
     return out
 
 
@@ -619,108 +705,35 @@ def _wedge(ax, cx, cy, i, radius, facecolor, edgecolor="white", lw=0.6):
     )
 
 
-def plot_multivar_skill_scorecard(
-    paths,
-    out,
-    variables,
-    *,
-    reference,
-    season="annual",
-    title=None,
-    scale="variability",
-    clip=None,
-    cmap="RdBu",
-    filename=None,
-    member_dim="member",
-    member_num=0,
-):
-    """Model x variable scorecard of six-wedge hexagons.
-
-    One figure: rows are the labels of ``paths`` (the ``reference`` first),
-    columns are ``variables``. Each cell is a hexagon whose six wedges (from the
-    top, counter-clockwise; see ``scorecard_axes``) are coloured by how much lower
-    that model's error is than the reference's -- blue = better, red = worse,
-    white = equal to the reference (so the reference row is blank). Values are
-    clipped to +/- ``clip`` for colour.
-
-    Two ways to scale the difference, chosen with ``scale``:
-
-    * ``"variability"`` (default) -- ``100 * (err_ref - err_model) / sigma``,
-      where ``sigma`` is the observed daily standard deviation of the truth (see
-      :func:`daily_sigma`). A wedge reads as "% of the observed daily
-      variability", so a difference that is negligible against the physical
-      spread of the variable stays pale however many times larger than the
-      reference error it is. Metrics not in the variable's units keep the
-      relative form (below).
-    * ``"relative"`` -- ``100 * (err_ref - err_model) / err_ref`` for every
-      wedge. Scale-free, which is exactly its weakness: a 0.10 K vs 0.23 K P01
-      bias and a 2.3 K vs 5.0 K one both saturate the colour, though only the
-      second is a real difference in performance.
-
-    Lag-1 correlation bias, wet-day frequency bias and RALSD have no
-    sigma-compatible scale (see ``SCALE_IS_REFERENCE``), so in both modes they
-    use ``err_ref`` as denominator, remapped so that a +/-100% relative change
-    fills the bar rather than saturating it in the first percent.
-
-    ``scale="variability"`` needs ``targ_std_field``, written by ``ml-eval fast``
-    from 2026-08 on. Variables whose stores predate it draw their unit-carrying
-    wedges blank, and the run prints which ones need re-evaluating.
-
-    Always plots the six "fast" hexagon metrics; there is no metric selection.
+def _collect_scorecard_metrics(
+    by_label: dict[str, str],
+    rows: list[str],
+    variables: Sequence[str],
+    member_dim: str | None,
+    member_num: int,
+) -> dict[str, dict[str, dict[str, float]]]:
+    """
+    Read fast-track scorecard metrics for every ``(model, variable)`` pair.
 
     Parameters
     ----------
-    paths : mapping or sequence
-        ``{label: path}`` as in :func:`plot_hexagons`; one variable's stores are
-        read from ``<path>/<var>/``. Row order follows the given order, with the
-        ``reference`` moved to the top.
-    out : str
-        Output directory for the PNG.
-    variables : iterable of str
-        Variables (columns).
-    reference : str
-        Label of the baseline row (required). Must be one of the ``paths``
-        labels.
-    season : str
-        Label only -- title and output file name.
-    scale : {"variability", "relative"}
-        Denominator of the wedge value (see above). Default "variability".
-    title, clip, cmap, filename
-        Figure title, colour saturation (%), diverging colormap, output name.
-        ``clip`` defaults per mode (``DEFAULT_CLIP``): 25% of the observed daily
-        variability, or 100% in "relative" mode.
-    member_dim : str or None
-        Name of the ensemble dimension in the stored metrics.
+    by_label : dict[str, str]
+        Mapping of model labels to base directories.
+    rows : list[str]
+        Ordered model row labels.
+    variables : Sequence[str]
+        Variables to read.
+    member_dim : str | None
+        Ensemble dimension name in stored metrics.
     member_num : int
-        Realisation to score: ``>= 0`` that member, ``< 0`` the mean over
-        members. Default 0 -- the only member of a deterministic model.
+        Member index or negative value for mean across members.
 
     Returns
     -------
-    str
-        Path of the written PNG.
+    dict[str, dict[str, dict[str, float]]]
+        Nested mapping of model -> variable -> metric key -> scalar value.
     """
-    from matplotlib.cm import ScalarMappable
-    from matplotlib.colors import Normalize
-
-    if scale not in DEFAULT_CLIP:
-        raise ValueError(
-            f"scale must be one of {', '.join(sorted(DEFAULT_CLIP))}, got {scale!r}."
-        )
-    if clip is None:
-        clip = DEFAULT_CLIP[scale]
-
-    by_label = normalize_paths(paths)
-    if reference not in by_label:
-        raise KeyError(
-            f"reference model '{reference}' is not one of the "
-            f"labels in paths ({', '.join(by_label)})."
-        )
-
-    rows = [reference] + [m for m in by_label if m != reference]
-
-    # metrics[model][var] = {metric_key: scalar}
-    metrics = {}
+    metrics: dict[str, dict[str, dict[str, float]]] = {}
     for m in rows:
         metrics[m] = {}
         for var in variables:
@@ -731,11 +744,42 @@ def plot_multivar_skill_scorecard(
                     k: _read_metric(d, k, member_dim=member_dim, member_num=member_num)
                     for k in keys
                 }
+    return metrics
 
-    # scales[var][metric]: the wedge denominator. NaN means "use the reference
-    # error instead" -- either the metric has no physical scale, or the reference
-    # run predates targ_std_field, which is reported rather than papered over.
-    scales, stale = {}, []
+
+def _collect_scorecard_scales(
+    by_label: dict[str, str],
+    reference: str,
+    variables: Sequence[str],
+    scale: str,
+    member_dim: str | None,
+    member_num: int,
+) -> dict[str, dict[str, float]]:
+    """
+    Compute per-variable wedge denominators and warn about stale reference stores.
+
+    Parameters
+    ----------
+    by_label : dict[str, str]
+        Mapping of model labels to base directories.
+    reference : str
+        Reference model label.
+    variables : Sequence[str]
+        Variables plotted in the scorecard.
+    scale : str
+        Scaling mode (``"variability"`` or ``"relative"``).
+    member_dim : str | None
+        Ensemble dimension name in stored metrics.
+    member_num : int
+        Member index or negative value for mean across members.
+
+    Returns
+    -------
+    dict[str, dict[str, float]]
+        Nested mapping of variable -> metric key -> denominator (or ``nan``).
+    """
+    scales: dict[str, dict[str, float]] = {}
+    stale: list[str] = []
     for var in variables:
         d = metrics_dir(by_label[reference], var)
         scales[var] = {
@@ -756,54 +800,216 @@ def plot_multivar_skill_scorecard(
             "RMSE and bias wedges are left blank. Re-run `ml-eval fast` for "
             f"{reference} on those variables to colour them."
         )
+    return scales
 
-    ncols, nrows = len(variables), len(rows)
-    norm = Normalize(-clip, clip)
-    cmap_o = plt.get_cmap(cmap)
+
+def _compute_scorecard_wedge_value(
+    mv: dict[str, float] | None,
+    rv: dict[str, float] | None,
+    key: str,
+    scales_var: dict[str, float],
+    scale: str,
+    clip: float,
+) -> float:
+    """
+    Compute the scaled improvement value for a single hexagon scorecard wedge.
+
+    Parameters
+    ----------
+    mv : dict[str, float] | None
+        Model metric scalars for the current variable, or ``None``.
+    rv : dict[str, float] | None
+        Reference metric scalars for the current variable, or ``None``.
+    key : str
+        Metric key for the wedge.
+    scales_var : dict[str, float]
+        Precomputed variability denominators for the current variable.
+    scale : str
+        Scaling mode (``"variability"`` or ``"relative"``).
+    clip : float
+        Colorbar saturation limit in percent.
+
+    Returns
+    -------
+    float
+        Scaled improvement value or ``nan`` when unavailable.
+    """
+    if mv is None or rv is None:
+        return np.nan
+    em, er = mv.get(key, np.nan), rv.get(key, np.nan)
+    denom, full = scales_var.get(key, np.nan), 100.0
+    if not np.isfinite(denom) and (scale == "relative" or key in SCALE_IS_REFERENCE):
+        denom, full = er, clip
+    if np.isfinite(em) and np.isfinite(denom) and denom != 0:
+        return full * (er - em) / denom
+    return np.nan
+
+
+def _draw_scorecard_cell(
+    ax: Any,
+    row_idx: int,
+    col_idx: int,
+    var: str,
+    mv: dict[str, float] | None,
+    rv: dict[str, float] | None,
+    scales_var: dict[str, float],
+    scale: str,
+    clip: float,
+    cmap_o: Any,
+    norm: Any,
+) -> None:
+    """
+    Draw all six colored wedges for one ``(model, variable)`` scorecard hexagon.
+
+    Parameters
+    ----------
+    ax : Any
+        Matplotlib Axes receiving the hexagon wedges.
+    row_idx : int
+        Row index corresponding to the model.
+    col_idx : int
+        Column index corresponding to the variable.
+    var : str
+        Variable name.
+    mv : dict[str, float] | None
+        Model metric scalars for ``var``.
+    rv : dict[str, float] | None
+        Reference metric scalars for ``var``.
+    scales_var : dict[str, float]
+        Variability scale denominators for ``var``.
+    scale : str
+        Scaling mode (``"variability"`` or ``"relative"``).
+    clip : float
+        Saturation clip magnitude.
+    cmap_o : Any
+        Matplotlib colormap object.
+    norm : Any
+        Matplotlib Normalize instance.
+
+    Returns
+    -------
+    None
+    """
+    radius = 0.46
     nan_color = "0.9"
-    R = 0.46
+    cx, cy = col_idx, -row_idx
+    for i, (key, _) in enumerate(scorecard_axes(var)):
+        val = _compute_scorecard_wedge_value(mv, rv, key, scales_var, scale, clip)
+        fc = cmap_o(norm(max(-clip, min(clip, val)))) if np.isfinite(val) else nan_color
+        _wedge(ax, cx, cy, i, radius, fc)
+
+
+def plot_multivar_skill_scorecard(
+    paths: Any,
+    out: str,
+    variables: Iterable[str],
+    *,
+    reference: str,
+    season: str = "annual",
+    title: str | None = None,
+    scale: str = "variability",
+    clip: float | None = None,
+    cmap: str = "RdBu",
+    filename: str | None = None,
+    member_dim: str | None = "member",
+    member_num: int = 0,
+) -> str:
+    """
+    Render a model x variable scorecard of six-wedge hexagons.
+
+    Each cell is a hexagon whose six wedges are coloured by how much lower each
+    model's error is than ``reference``'s error, scaled either by observed daily
+    variability (``scale="variability"``) or by reference error (``scale="relative"``).
+
+    Parameters
+    ----------
+    paths : Any
+        ``{label: path}`` mapping or sequence as in :func:`plot_hexagons`.
+    out : str
+        Output directory for the PNG.
+    variables : Iterable[str]
+        Variables (columns).
+    reference : str
+        Label of the baseline row (must exist in ``paths``).
+    season : str, default "annual"
+        Label only -- title and output file name.
+    title : str | None, optional
+        Custom figure title.
+    scale : str, default "variability"
+        Wedge scaling mode (``"variability"`` or ``"relative"``).
+    clip : float | None, optional
+        Color saturation limit (defaults per mode via ``DEFAULT_CLIP``).
+    cmap : str, default "RdBu"
+        Diverging colormap name.
+    filename : str | None, optional
+        Custom output PNG filename.
+    member_dim : str | None, default "member"
+        Name of the ensemble dimension in stored metrics.
+    member_num : int, default 0
+        Realisation index (``>= 0``) or negative for ensemble mean.
+
+    Returns
+    -------
+    str
+        Path of the written PNG.
+    """
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+
+    if scale not in DEFAULT_CLIP:
+        raise ValueError(
+            f"scale must be one of {', '.join(sorted(DEFAULT_CLIP))}, got {scale!r}."
+        )
+    resolved_clip = DEFAULT_CLIP[scale] if clip is None else clip
+    var_list = list(variables)
+
+    by_label = normalize_paths(paths)
+    if reference not in by_label:
+        raise KeyError(
+            f"reference model '{reference}' is not one of the "
+            f"labels in paths ({', '.join(by_label)})."
+        )
+
+    rows = [reference] + [m for m in by_label if m != reference]
+    metrics = _collect_scorecard_metrics(
+        by_label, rows, var_list, member_dim, member_num
+    )
+    scales = _collect_scorecard_scales(
+        by_label, reference, var_list, scale, member_dim, member_num
+    )
+
+    ncols, nrows = len(var_list), len(rows)
+    norm = Normalize(-resolved_clip, resolved_clip)
+    cmap_o = plt.get_cmap(cmap)
 
     fig, ax = plt.subplots(figsize=(1.55 * ncols + 3.0, 1.25 * nrows + 3.0))
     for r, m in enumerate(rows):
-        for c, var in enumerate(variables):
-            cx, cy = c, -r
-            axes6 = scorecard_axes(var)
-            mv = metrics.get(m, {}).get(var)
-            rv = metrics.get(reference, {}).get(var)
-            for i, (key, _) in enumerate(axes6):
-                val = np.nan
-                if mv is not None and rv is not None:
-                    em, er = mv.get(key, np.nan), rv.get(key, np.nan)
-                    denom, full = scales[var].get(key, np.nan), 100.0
-                    if not np.isfinite(denom) and (
-                        scale == "relative" or key in SCALE_IS_REFERENCE
-                    ):
-                        # no physical scale for this metric: the reference error
-                        # stands in, scaled so that halving or doubling it -- a
-                        # +/-100% relative change -- fills the bar rather than
-                        # saturating it at the first percent
-                        denom, full = er, clip
-                    if np.isfinite(em) and np.isfinite(denom) and denom != 0:
-                        val = full * (er - em) / denom
-                fc = (
-                    cmap_o(norm(max(-clip, min(clip, val))))
-                    if np.isfinite(val)
-                    else nan_color
-                )
-                _wedge(ax, cx, cy, i, R, fc)
+        for c, var in enumerate(var_list):
+            _draw_scorecard_cell(
+                ax,
+                r,
+                c,
+                var,
+                metrics.get(m, {}).get(var),
+                metrics.get(reference, {}).get(var),
+                scales[var],
+                scale,
+                resolved_clip,
+                cmap_o,
+                norm,
+            )
 
     ax.set_xlim(-0.7, ncols - 0.3)
     ax.set_ylim(-(nrows - 1) - 0.7, 0.7)
     ax.set_aspect("equal")
     ax.set_xticks(range(ncols))
-    ax.set_xticklabels([v.upper() for v in variables])
+    ax.set_xticklabels([v.upper() for v in var_list])
     ax.set_yticks([-r for r in range(nrows)])
     ax.set_yticklabels(rows)
     ax.tick_params(length=0)
     for s in ax.spines.values():
         s.set_visible(False)
 
-    # colour bar
     sm = ScalarMappable(norm=norm, cmap=cmap_o)
     sm.set_array([])
     variability = scale == "variability"
@@ -819,7 +1025,6 @@ def plot_multivar_skill_scorecard(
         + "  (+ = better, − = worse)"
     )
 
-    # title + wedge-order key
     head = title or f"Scorecard — {season}"
     formula = (
         r"value = 100 × (E$_{ref}$ − E$_{model}$) / σ   "
@@ -834,7 +1039,7 @@ def plot_multivar_skill_scorecard(
         "wedges — upper: RMSE, Bias lag-1 corr, RALSD   "
         "lower: Bias P01, Bias mean, Bias P99   (PR lower: Bias R01, Bias SDII, Bias Rx1day)\n"
         + formula
-        + f"\ncolour saturates at ±{clip:g}",
+        + f"\ncolour saturates at ±{resolved_clip:g}",
         fontsize=10,
     )
 

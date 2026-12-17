@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
+from typing import Any
+
 import click
 import numpy as np
 import xarray as xr
@@ -51,6 +54,16 @@ from ml_evaluation.transformations import (
 )
 
 BENCHMARK_MEMBER_SEED = 42
+
+_MSG_USING_DASK: str = "Using dask"
+_MSG_PR_MM_TO_FLUX: str = (
+    "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
+)
+_MSG_PR_FLUX_TO_MM: str = (
+    "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
+)
+_MSG_COMBINING_SAVING: str = "Combining and saving metrics..."
+_NON_NEGATIVE_VARS: frozenset[str] = frozenset({"pr", "hurs", "rlds", "rsds"})
 
 
 def _get_output_path(base: str, default_name: str) -> str:
@@ -156,6 +169,477 @@ def _select_member(ds, var: str, member_num: int | None):
     return ds.isel({extra[0]: member_num})
 
 
+def _maybe_start_dask(
+    use_dask: bool,
+    params: dict[str, Any] | None = None,
+    announce_workers: bool = False,
+) -> Any:
+    """
+    Start a Dask distributed client when ``use_dask`` is enabled.
+
+    Parameters
+    ----------
+    use_dask : bool
+        Whether to start a local Dask distributed cluster.
+    params : dict[str, Any] | None, optional
+        Optional Dask cluster kwargs. Defaults to ``dask_default_params``.
+    announce_workers : bool, optional
+        If True, log the configured worker count in the echo message.
+
+    Returns
+    -------
+    Any
+        Active ``dask.distributed.Client`` instance, or ``None`` when disabled.
+    """
+    if not use_dask:
+        return None
+    from dask.distributed import Client
+
+    cfg = params if params is not None else dask_default_params
+    client = Client(**cfg)
+    if announce_workers:
+        click.echo(f"{_MSG_USING_DASK} ({cfg['n_workers']} workers)")
+    else:
+        click.echo(_MSG_USING_DASK)
+    return client
+
+
+def _harmonize_pr_units(
+    x0_ds: xr.Dataset,
+    x1_ds: xr.Dataset,
+    var_names: tuple[str, ...],
+) -> None:
+    """
+    Convert ``x1_ds['pr']`` units to match ``x0_ds['pr']`` when they differ.
+
+    Parameters
+    ----------
+    x0_ds : xr.Dataset
+        Reference dataset.
+    x1_ds : xr.Dataset
+        Prediction dataset updated in place when ``'pr'`` units mismatch.
+    var_names : tuple[str, ...]
+        Variable names being evaluated.
+
+    Returns
+    -------
+    None
+    """
+    if "pr" not in var_names:
+        return
+    if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
+        click.echo(_MSG_PR_MM_TO_FLUX)
+        x1_ds["pr"] = x1_ds["pr"] / 86400.0
+    if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+        click.echo(_MSG_PR_FLUX_TO_MM)
+        x1_ds["pr"] = x1_ds["pr"] * 86400.0
+
+
+def _clip_physical_bounds(
+    ds: xr.Dataset,
+    var_names: tuple[str, ...],
+    label: str = "pred",
+) -> None:
+    """
+    Clip physically bounded variables to valid non-negative or ``<= 100`` ranges.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Dataset whose variables are clipped in place.
+    var_names : tuple[str, ...]
+        Variable names to check.
+    label : str, optional
+        Dataset label printed in warning messages (default ``"pred"``).
+
+    Returns
+    -------
+    None
+    """
+    for var_name in var_names:
+        if var_name in _NON_NEGATIVE_VARS and ds[var_name].min() < 0:
+            click.echo(f"WARNING: {label} {var_name} has neg values: clip to min 0.0")
+            ds[var_name] = ds[var_name].clip(min=0.0)
+        if var_name == "hurs" and ds[var_name].max() > 100:
+            click.echo(
+                f"WARNING: {label} {var_name} has values > 100: clip to max 100.0"
+            )
+            ds[var_name] = ds[var_name].clip(max=100.0)
+
+
+def _load_and_prepare_univariate_pair(
+    x0: str,
+    x1: str,
+    var: str,
+    member_num: int | None,
+    force_load: bool,
+    use_dask: bool,
+    season_prefilter: str | None = None,
+) -> tuple[xr.Dataset, xr.Dataset, str | None, tuple[str, str], float, float]:
+    """
+    Load, harmonize, clip, align, and optionally load a univariate ``(x0, x1)`` pair.
+
+    Parameters
+    ----------
+    x0 : str
+        Reference dataset path or glob pattern.
+    x1 : str
+        Prediction dataset path or glob pattern.
+    var : str
+        Variable name to select and prepare.
+    member_num : int | None
+        Optional ensemble member selector passed to ``align_dims``.
+    force_load : bool
+        If True, eagerly load both datasets into memory.
+    use_dask : bool
+        Whether Dask auto-chunking is enabled.
+    season_prefilter : str | None, optional
+        Optional season/month filter applied after dimension alignment.
+
+    Returns
+    -------
+    tuple[xr.Dataset, xr.Dataset, str | None, tuple[str, str], float, float]
+        Tuple of ``(x0_ds, x1_ds, member_dim, sdims, scale, shift)``.
+    """
+    chunks = "auto" if use_dask else None
+    click.echo(f"Loading reference: {x0}")
+    x0_ds = load_dataset(x0, chunks=chunks)[[var]]
+    click.echo(f"Loading prediction: {x1}")
+    x1_ds = load_dataset(x1, chunks=chunks)[[var]]
+
+    _harmonize_pr_units(x0_ds, x1_ds, (var,))
+    _clip_physical_bounds(x1_ds, (var,))
+
+    x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
+    sdims = spatial_dims(x1_ds, var)
+
+    if season_prefilter is not None:
+        click.echo(f"Filtering data to season/month '{season_prefilter}'...")
+        x0_ds = filter_by_monthseason(x0_ds, season_prefilter)
+        x1_ds = filter_by_monthseason(x1_ds, season_prefilter)
+
+    if force_load:
+        x0_ds.load()
+        x1_ds.load()
+
+    scale, shift = convert_threshold_units(x0_ds, var)
+    return x0_ds, x1_ds, member_dim, sdims, scale, shift
+
+
+def _prepare_benchmark_members(
+    x0_ds: xr.Dataset,
+    x1_ds: xr.Dataset,
+    max_members: int,
+) -> tuple[xr.Dataset, int, list[int] | None, int]:
+    """
+    Select a reproducible random member subset for benchmark evaluation.
+
+    Parameters
+    ----------
+    x0_ds : xr.Dataset
+        Reference dataset.
+    x1_ds : xr.Dataset
+        Prediction dataset.
+    max_members : int
+        Maximum number of ensemble members to draw.
+
+    Returns
+    -------
+    tuple[xr.Dataset, int, list[int] | None, int]
+        Updated ``x1_ds``, original ``n_members``, list of selected member
+        indices (or ``None``), and position of the single member within the subset.
+    """
+    extra_dims = set(x1_ds.dims) - set(x0_ds.dims)
+    member_dim = extra_dims.pop() if len(extra_dims) == 1 else None
+    n_members = x1_ds.sizes[member_dim] if member_dim is not None else 1
+    members: list[int] | None = None
+    single_pos = 0
+
+    if member_dim is not None and n_members > 1:
+        rng = np.random.default_rng(BENCHMARK_MEMBER_SEED)
+        order = rng.permutation(n_members)
+        subset = np.sort(order[:max_members])
+        single_pos = int(np.searchsorted(subset, order[0]))
+        x1_ds = x1_ds.isel({member_dim: subset})
+        members = subset.tolist()
+        click.echo(f"Members used: {members} (single member: {int(order[0])})")
+    elif member_dim is not None and n_members == 1:
+        members = [0]
+        x1_ds = x1_ds.squeeze(member_dim, drop=True)
+
+    return x1_ds, n_members, members, single_pos
+
+
+def _compute_prob_sweep(
+    x0_ds: xr.Dataset,
+    x1_ds: xr.Dataset,
+    var: str,
+    season: str | None,
+    sdims: tuple[str, str],
+    member_dim: str | None,
+    sizes: list[int] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Run probabilistic evaluation either on the full ensemble or over sub-ensemble sizes.
+
+    Parameters
+    ----------
+    x0_ds : xr.Dataset
+        Reference dataset.
+    x1_ds : xr.Dataset
+        Prediction dataset.
+    var : str
+        Variable name.
+    season : str | None
+        Optional season/month selector.
+    sdims : tuple[str, str]
+        Spatial dimension names.
+    member_dim : str | None
+        Standardized ensemble member dimension name.
+    sizes : list[int] | None
+        Sub-ensemble sizes to sweep, or ``None`` for a single full-ensemble pass.
+
+    Returns
+    -------
+    tuple[dict[str, Any], dict[str, Any]]
+        Tuple of ``(metrics_field, metrics_float)`` bundles.
+    """
+    if sizes is None:
+        nmem = x1_ds.sizes[member_dim] if member_dim is not None else 1
+        return _prob_metrics(x0_ds, x1_ds, var, season, sdims, nmem)
+
+    assert member_dim is not None
+    available = x1_ds.sizes[member_dim]
+    scored: list[int] = []
+    for n in sizes:
+        if n > available:
+            click.echo(
+                f"WARNING: --n-members {n} > {available} available; "
+                f"using all {available}"
+            )
+            n = available
+        if n not in scored:
+            scored.append(n)
+
+    field_bundles, float_bundles = [], []
+    for n in scored:
+        click.echo(f"--- scoring the first {n} member(s) of x1 ---")
+        sub = x1_ds.isel({member_dim: slice(0, n)})
+        f_bundle, s_bundle = _prob_metrics(x0_ds, sub, var, season, sdims, n)
+        field_bundles.append(f_bundle)
+        float_bundles.append(s_bundle)
+
+    click.echo(f"Stacking {len(scored)} ensemble size(s) along 'n_members'...")
+    return (
+        _stack_over_n_members(field_bundles, scored),
+        _stack_over_n_members(float_bundles, scored),
+    )
+
+
+def _resolve_calday_threshold_paths(
+    var: str,
+    thresh_path_90p: str,
+    thresh_path_10p: str,
+    thresh_path_pred_90p: str | None,
+    thresh_path_pred_10p: str | None,
+) -> tuple[str, str, str, str]:
+    """
+    Validate existence of calendar-day threshold NetCDF files and resolve defaults.
+
+    Parameters
+    ----------
+    var : str
+        Variable name for error messages.
+    thresh_path_90p : str
+        Reference 90th percentile file path.
+    thresh_path_10p : str
+        Reference 10th percentile file path.
+    thresh_path_pred_90p : str | None
+        Optional prediction 90th percentile file path.
+    thresh_path_pred_10p : str | None
+        Optional prediction 10th percentile file path.
+
+    Returns
+    -------
+    tuple[str, str, str, str]
+        Validated ``(targ_90p, pred_90p, targ_10p, pred_10p)`` paths.
+    """
+    if not os.path.isfile(thresh_path_90p) or not os.path.isfile(thresh_path_10p):
+        msg = (
+            f"Target threshold files do not exist: {thresh_path_90p}; {thresh_path_10p}. "
+            f"Use track cdquantiles to compute these for variable {var}."
+        )
+        click.echo(msg)
+        raise ValueError(msg)
+
+    resolved_preds: list[str] = []
+    for pred_path, default_path in (
+        (thresh_path_pred_90p, thresh_path_90p),
+        (thresh_path_pred_10p, thresh_path_10p),
+    ):
+        if isinstance(pred_path, str):
+            if not os.path.isfile(pred_path):
+                msg = (
+                    f"Pred threshold file doesn't exist: {pred_path}. "
+                    f"Use track cdquantiles to compute this for variable {var}."
+                )
+                click.echo(msg)
+                raise ValueError(msg)
+            resolved_preds.append(pred_path)
+        else:
+            resolved_preds.append(default_path)
+
+    return thresh_path_90p, resolved_preds[0], thresh_path_10p, resolved_preds[1]
+
+
+def _load_calday_threshold_pair(
+    targ_path: str,
+    pred_path: str,
+    var: str,
+    member_num: int | None,
+) -> tuple[xr.Dataset, xr.Dataset]:
+    """
+    Load and align a target/prediction calendar-day percentile threshold pair.
+
+    Parameters
+    ----------
+    targ_path : str
+        Target threshold NetCDF path.
+    pred_path : str
+        Prediction threshold NetCDF path.
+    var : str
+        Variable name.
+    member_num : int | None
+        Optional ensemble member selector.
+
+    Returns
+    -------
+    tuple[xr.Dataset, xr.Dataset]
+        Aligned ``(target_threshold, pred_threshold)`` datasets.
+    """
+    targ_ds = load_dataset(targ_path, chunks=None)
+    click.echo(f"Loaded target threshold file: {targ_path}")
+    if len(targ_ds[var].dims) < 3:
+        click.echo(
+            f"WARNING: expected at least 3 dimensions but got: {targ_ds[var].dims}"
+        )
+
+    pred_ds = load_dataset(pred_path, chunks=None)
+    click.echo(f"Loaded pred threshold file: {pred_path}")
+    if len(pred_ds[var].dims) < 3:
+        click.echo(
+            f"WARNING: expected at least 3 dimensions but got: {pred_ds[var].dims}"
+        )
+
+    targ_ds, pred_ds, _ = align_dims(targ_ds, pred_ds, member=member_num)
+    return targ_ds, pred_ds
+
+
+def _compute_calday_tail_metrics(
+    x0_ds: xr.Dataset,
+    x1_ds: xr.Dataset,
+    targ_thresh: xr.Dataset,
+    pred_thresh: xr.Dataset,
+    var: str,
+    season: str | None,
+    *,
+    relation: str,
+    tail_label: str,
+    spell_index_label: str,
+) -> dict[str, Any]:
+    """
+    Compute exceedance frequency, WSDI/CSDI, and max-spell metrics for one tail.
+
+    Parameters
+    ----------
+    x0_ds : xr.Dataset
+        Reference dataset.
+    x1_ds : xr.Dataset
+        Prediction dataset.
+    targ_thresh : xr.Dataset
+        Target calendar-day threshold dataset.
+    pred_thresh : xr.Dataset
+        Prediction calendar-day threshold dataset.
+    var : str
+        Variable name.
+    season : str | None
+        Optional season/month selector.
+    relation : str
+        Comparison operator (``"gt"`` for upper tail or ``"lt"`` for lower tail).
+    tail_label : str
+        Tail suffix (``"90p"`` or ``"10p"``).
+    spell_index_label : str
+        Spell frequency index prefix (``"WSDI"`` or ``"CSDI"``).
+
+    Returns
+    -------
+    dict[str, Any]
+        Mapping of diagnostic field names to computed Datasets.
+    """
+    x0_kw = {"threshold": targ_thresh}
+    x1_kw = {"threshold": pred_thresh}
+
+    click.echo(
+        f"Computing Bias of freq {relation} {tail_label} cal_day percentile: field..."
+    )
+    biasf_freq, targf_freq, predf_freq = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_freq_wrt_array,
+        x0_index_kwargs=x0_kw,
+        x1_index_kwargs=x1_kw,
+        relation=relation,
+        cmean=True,
+        output_index=True,
+    )
+
+    click.echo(
+        f"Computing Bias of {spell_index_label} "
+        "(freq of days in spell of length > 6): field..."
+    )
+    biasf_sdi, targf_sdi, predf_sdi = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_spellfreq_wrt_array,
+        x0_index_kwargs=x0_kw,
+        x1_index_kwargs=x1_kw,
+        min_length=6,
+        relation=relation,
+        cmean=True,
+        output_index=True,
+    )
+
+    click.echo("Computing Bias of max spell duration index (over time): field...")
+    biasf_spell, targf_spell, predf_spell = bias_index(
+        x0_ds,
+        x1_ds,
+        var=var,
+        season=season,
+        index_fn=indices.ann_maxspell_wrt_array,
+        x0_index_kwargs=x0_kw,
+        x1_index_kwargs=x1_kw,
+        relation=relation,
+        cmean=True,
+        output_index=True,
+    )
+
+    return {
+        f"bias_freq{tail_label}_field": biasf_freq,
+        f"bias_{spell_index_label}{tail_label}_field": biasf_sdi,
+        f"bias_spell{tail_label}_field": biasf_spell,
+        f"targ_freq{tail_label}_field": targf_freq,
+        f"pred_freq{tail_label}_field": predf_freq,
+        f"targ_{spell_index_label}{tail_label}_field": targf_sdi,
+        f"pred_{spell_index_label}{tail_label}_field": predf_sdi,
+        f"targ_spell{tail_label}_field": targf_spell,
+        f"pred_spell{tail_label}_field": predf_spell,
+    }
+
+
 @click.group()
 def main() -> None:
     """
@@ -175,50 +659,91 @@ def main() -> None:
     pass
 
 
-@main.command()
-@click.option(
+def _compose_options(
+    *decorators: Callable[[Callable[..., Any]], Callable[..., Any]],
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """
+    Combine multiple Click option decorators into a single reusable decorator.
+
+    Parameters
+    ----------
+    *decorators : Callable[[Callable[..., Any]], Callable[..., Any]]
+        Click option decorators applied in top-to-bottom declaration order.
+
+    Returns
+    -------
+    Callable[[Callable[..., Any]], Callable[..., Any]]
+        Composed decorator applying all supplied Click options.
+    """
+
+    def _apply(func: Callable[..., Any]) -> Callable[..., Any]:
+        for dec in reversed(decorators):
+            func = dec(func)
+        return func
+
+    return _apply
+
+
+_OPT_X0 = click.option(
     "--x0",
     required=True,
     type=click.Path(exists=True),
     help="Path to ground-truth NetCDF file.",
 )
-@click.option(
+_OPT_X1 = click.option(
     "--x1",
     required=True,
     type=click.Path(exists=True),
     help="Path to predictions NetCDF file.",
 )
-@click.option("--var", required=True, type=str, help="Variable name to evaluate.")
-@click.option(
+_OPT_VAR = click.option(
+    "--var", required=True, type=str, help="Variable name to evaluate."
+)
+_OPT_OUTPUT_ZARR = click.option(
     "--output",
     required=True,
     type=str,
     help="Directory or file path for the output Zarr results.",
 )
-@click.option(
+_OPT_SEASON = click.option(
     "--season",
     type=str,
     default=None,
     help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
 )
-@click.option(
+_OPT_MEMBER_NUM = click.option(
     "--member-num",
     type=int,
     default=None,
     help="Option to load just a single member (for ensemble predictions).",
 )
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
+_OPT_RUNTIME = _compose_options(
+    click.option(
+        "--force-load",
+        type=bool,
+        default=False,
+        help="Option to load data into memory for quick testing of small datasets.",
+    ),
+    click.option(
+        "--use-dask",
+        type=bool,
+        default=False,
+        help="Option to use Dask for parallel processing.",
+    ),
 )
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
+_OPT_STANDARD_PAIR = _compose_options(
+    _OPT_X0,
+    _OPT_X1,
+    _OPT_VAR,
+    _OPT_OUTPUT_ZARR,
+    _OPT_SEASON,
+    _OPT_MEMBER_NUM,
+    _OPT_RUNTIME,
 )
+
+
+@main.command()
+@_OPT_STANDARD_PAIR
 def fast(
     x0: str,
     x1: str,
@@ -261,56 +786,12 @@ def fast(
     -------
     None
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+    _client = _maybe_start_dask(use_dask)
 
     click.echo(f"Running fast-track evaluation for variable '{var}'...")
-    click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
-
-    click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
-
-    x0_ds = x0_ds[[var]]
-    x1_ds = x1_ds[[var]]
-
-    # Check for different pr units in target vs prediction
-    if var == "pr":
-        if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo(
-                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] / 86400.0
-        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
-            click.echo(
-                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] * 86400.0
-
-    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
-        if x1_ds[var].min() < 0:
-            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
-            x1_ds[var] = x1_ds[var].clip(min=0.0)
-    if var == "hurs":
-        if x1_ds[var].max() > 100:
-            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
-            x1_ds[var] = x1_ds[var].clip(max=100.0)
-
-    x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
-    # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
-    # (y, x) on a curvilinear one where lat/lon are 2-D coordinates.
-    sdims = spatial_dims(x1_ds, var)
-
-    # Force loading when testing on smaller datasets so quick to run
-    # Works well on 6 years 3 members
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
-
-    scale, shift = convert_threshold_units(x0_ds, var)
+    x0_ds, x1_ds, member_dim, sdims, scale, shift = _load_and_prepare_univariate_pair(
+        x0, x1, var, member_num, force_load, use_dask
+    )
 
     # -------------------
     # RMSE
@@ -589,7 +1070,7 @@ def fast(
     )
 
     # Save all fast-track metrics
-    click.echo("Combining and saving metrics...")
+    click.echo(_MSG_COMBINING_SAVING)
 
     # Metrics dictionaries
 
@@ -694,12 +1175,7 @@ def fast(
     type=str,
     help="Directory, file prefix, or final JSON file path.",
 )
-@click.option(
-    "--season",
-    type=str,
-    default=None,
-    help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
-)
+@_OPT_SEASON
 @click.option(
     "--max-members",
     type=click.IntRange(min=1),
@@ -710,18 +1186,7 @@ def fast(
         "predictions are an ensemble. Use 1 to evaluate a single random member."
     ),
 )
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
-)
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
-)
+@_OPT_RUNTIME
 def benchmark(
     x0: str,
     x1: str,
@@ -773,62 +1238,28 @@ def benchmark(
     - Distributions (lhd, pss): score per member, averaged over members.
     - ralsd, bias_annstd: single random member.
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+    _client = _maybe_start_dask(use_dask)
 
     click.echo(f"Running benchmark evaluation for variable '{var}'...")
+    chunks = "auto" if use_dask else None
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)[[var]]
+    x0_ds = load_dataset(x0, chunks=chunks)[[var]]
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)[[var]]
+    x1_ds = load_dataset(x1, chunks=chunks)[[var]]
 
-    # Ensemble size
-    extra_dims = set(x1_ds.dims) - set(x0_ds.dims)
-    member_dim = extra_dims.pop() if len(extra_dims) == 1 else None
-    n_members = x1_ds.sizes[member_dim] if member_dim is not None else 1
+    x1_ds, n_members, members, single_pos = _prepare_benchmark_members(
+        x0_ds, x1_ds, max_members
+    )
 
-    # Draw a random subset of up to `max_members`
-    members = None
-    if member_dim is not None and n_members > 1:
-        rng = np.random.default_rng(BENCHMARK_MEMBER_SEED)
-        order = rng.permutation(n_members)
-        subset = np.sort(order[:max_members])
-        # The single member metrics (ralsd, bias_annstd) is drawn from the same subset
-        single_pos = int(np.searchsorted(subset, order[0]))
-        x1_ds = x1_ds.isel({member_dim: subset})
-        members = subset.tolist()
-        click.echo(f"Members used: {members} (single member: {int(order[0])})")
-
-    # Drop the member dimension if the file has a single member
-    if member_dim is not None and n_members == 1:
-        members = [0]
-        x1_ds = x1_ds.squeeze(member_dim, drop=True)
-        member_dim = None
-
-    # Ensure dimensions are aligned
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds)
-
-    # Spatial dimensions.
     sdims = spatial_dims(x1_ds, var)
 
-    # Ensure precipitation is in mm/day
     if var == "pr":
         x0_ds = standardize_precip_units(x0_ds, var)
         x1_ds = standardize_precip_units(x1_ds, var)
 
-    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
-        if x1_ds[var].min() < 0:
-            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
-            x1_ds[var] = x1_ds[var].clip(min=0.0)
-    if var == "hurs":
-        if x1_ds[var].max() > 100:
-            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
-            x1_ds[var] = x1_ds[var].clip(max=100.0)
+    _clip_physical_bounds(x1_ds, (var,))
 
-    # Force loading when testing on smaller datasets so quick to run
     if force_load:
         x0_ds.load()
         x1_ds.load()
@@ -991,7 +1422,7 @@ def benchmark(
         #   metrics["bias_annstd"] = abs(_mean_members(biasf_annstd_ds)).mean()
 
     # Save all benchmark-track metrics
-    click.echo("Combining and saving metrics...")
+    click.echo(_MSG_COMBINING_SAVING)
 
     metrics = dict(sorted(metrics.items()))
     metrics_path = _get_output_path(output, "metrics_benchmark.json")
@@ -1020,13 +1451,8 @@ def benchmark(
     type=click.Path(exists=True),
     help="Future-period NetCDF for the same source.",
 )
-@click.option("--var", required=True, type=str, help="Variable name to evaluate.")
-@click.option(
-    "--output",
-    required=True,
-    type=str,
-    help="Directory or file path for the output Zarr results.",
-)
+@_OPT_VAR
+@_OPT_OUTPUT_ZARR
 @click.option(
     "--season",
     type=str,
@@ -1034,24 +1460,8 @@ def benchmark(
     help="Optional season/month to filter for the field/series/float metrics "
     "(the month store always spans all 12 months).",
 )
-@click.option(
-    "--member-num",
-    type=int,
-    default=None,
-    help="Option to run on a single member (for ensemble predictions).",
-)
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
-)
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
-)
+@_OPT_MEMBER_NUM
+@_OPT_RUNTIME
 def signal(
     hist: str,
     fut: str,
@@ -1102,11 +1512,7 @@ def signal(
     -------
     None
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+    _client = _maybe_start_dask(use_dask)
 
     click.echo(f"Running climate-change-signal workflow for variable '{var}'...")
     chunks = "auto" if use_dask else None
@@ -1125,20 +1531,8 @@ def signal(
         hist_ds.load()
         fut_ds.load()
 
-    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
-        if hist_ds[var].min() < 0:
-            click.echo(f"WARNING: hist {var} has neg values: clip to min 0.0")
-            hist_ds[var] = hist_ds[var].clip(min=0.0)
-        if fut_ds[var].min() < 0:
-            click.echo(f"WARNING: fut {var} has neg values: clip to min 0.0")
-            fut_ds[var] = fut_ds[var].clip(min=0.0)
-    if var == "hurs":
-        if hist_ds[var].max() > 100:
-            click.echo("WARNING: hist {var} has values > 100: clip to max 100.0")
-            hist_ds[var] = hist_ds[var].clip(max=100.0)
-        if fut_ds[var].max() > 100:
-            click.echo("WARNING: fut {var} has values > 100: clip to max 100.0")
-            fut_ds[var] = fut_ds[var].clip(max=100.0)
+    _clip_physical_bounds(hist_ds, (var,), label="hist")
+    _clip_physical_bounds(fut_ds, (var,), label="fut")
 
     # Thresholds follow the (now canonical) data units.
     scale, shift = convert_threshold_units(hist_ds, var)
@@ -1153,7 +1547,7 @@ def signal(
         season=season,
     )
 
-    click.echo("Combining and saving metrics...")
+    click.echo(_MSG_COMBINING_SAVING)
     field_path = _get_output_path(output, "metrics_signal_field.zarr")
     write_zarr(field, field_path, mode="w", var=var)
     series_path = _get_output_path(output, "metrics_signal_series.zarr")
@@ -1168,49 +1562,7 @@ def signal(
 
 
 @main.command()
-@click.option(
-    "--x0",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to ground-truth NetCDF file.",
-)
-@click.option(
-    "--x1",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to predictions NetCDF file.",
-)
-@click.option("--var", required=True, type=str, help="Variable name to evaluate.")
-@click.option(
-    "--output",
-    required=True,
-    type=str,
-    help="Directory or file path for the output Zarr results.",
-)
-@click.option(
-    "--season",
-    type=str,
-    default=None,
-    help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
-)
-@click.option(
-    "--member-num",
-    type=int,
-    default=None,
-    help="Option to run on a single member (for ensemble predictions).",
-)
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
-)
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
-)
+@_OPT_STANDARD_PAIR
 def slow(
     x0: str,
     x1: str,
@@ -1254,55 +1606,12 @@ def slow(
     -------
     None
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+    _client = _maybe_start_dask(use_dask)
 
     click.echo(f"Running slow-track evaluation for variable '{var}'...")
-    click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
-    click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
-
-    x0_ds = x0_ds[[var]]
-    x1_ds = x1_ds[[var]]
-
-    # Check for different pr units in target vs prediction
-    if var == "pr":
-        if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo(
-                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] / 86400.0
-        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
-            click.echo(
-                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] * 86400.0
-
-    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
-        if x1_ds[var].min() < 0:
-            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
-            x1_ds[var] = x1_ds[var].clip(min=0.0)
-    if var == "hurs":
-        if x1_ds[var].max() > 100:
-            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
-            x1_ds[var] = x1_ds[var].clip(max=100.0)
-
-    x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
-    # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
-    # (y, x) on a curvilinear one where lat/lon are 2-D coordinates.
-    sdims = spatial_dims(x1_ds, var)
-
-    # Force loading when testing on smaller datasets so quick to run
-    # Works well on 6 years 3 members
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
-
-    scale, shift = convert_threshold_units(x0_ds, var)
+    x0_ds, x1_ds, member_dim, sdims, scale, shift = _load_and_prepare_univariate_pair(
+        x0, x1, var, member_num, force_load, use_dask
+    )
 
     # -------------------
     # Bias
@@ -1927,7 +2236,7 @@ def slow(
         }
 
     # Consolidate and save all slow metrics
-    click.echo("Combining and saving metrics...")
+    click.echo(_MSG_COMBINING_SAVING)
     metrics = {
         "bias_annstd_field": biasf_annstd_ds,
         "bias_p90_field": biasf_p90_ds,
@@ -1994,18 +2303,8 @@ def slow(
 
 
 @main.command()
-@click.option(
-    "--x0",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to ground-truth NetCDF file.",
-)
-@click.option(
-    "--x1",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to predictions NetCDF file.",
-)
+@_OPT_X0
+@_OPT_X1
 @click.option(
     "--x0-var2",
     type=click.Path(exists=True),
@@ -2020,38 +2319,12 @@ def slow(
     help="Optional path to predictions NetCDF file for var2, "
     "if var2 is not in the x1 file.",
 )
-@click.option("--var", required=True, type=str, help="Variable name to evaluate.")
+@_OPT_VAR
 @click.option("--var2", required=True, type=str, help="2nd Variable name to evaluate.")
-@click.option(
-    "--output",
-    required=True,
-    type=str,
-    help="Directory or file path for the output Zarr results.",
-)
-@click.option(
-    "--season",
-    type=str,
-    default=None,
-    help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
-)
-@click.option(
-    "--member-num",
-    type=int,
-    default=None,
-    help="Option to load just a single member (for ensemble predictions).",
-)
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
-)
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
-)
+@_OPT_OUTPUT_ZARR
+@_OPT_SEASON
+@_OPT_MEMBER_NUM
+@_OPT_RUNTIME
 def multivar(
     x0: str,
     x1: str,
@@ -2105,19 +2378,15 @@ def multivar(
     -------
     None
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+    _client = _maybe_start_dask(use_dask)
 
     click.echo(f"Running multi-variate evaluation for variables '{var}', '{var2}'...")
+    chunks = "auto" if use_dask else None
     click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
+    x0_ds = load_dataset(x0, chunks=chunks)
     click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
+    x1_ds = load_dataset(x1, chunks=chunks)
 
-    # Optionally read var2 from separate files
     if x0_var2 is not None:
         click.echo(f"Loading reference for {var2}: {x0_var2}")
         x0_ds = _merge_var2(x0_ds, x0_var2, var, var2, use_dask)
@@ -2125,46 +2394,15 @@ def multivar(
         click.echo(f"Loading prediction for {var2}: {x1_var2}")
         x1_ds = _merge_var2(x1_ds, x1_var2, var, var2, use_dask)
 
-    # Keep only the two variables of interest (coords are retained)
     x0_ds = x0_ds[[var, var2]]
     x1_ds = x1_ds[[var, var2]]
 
-    # Check for different pr units in target vs prediction
-    if var == "pr" or var2 == "pr":
-        if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo("WARNING: pr converted from mm/day to kg/m2/s")
-            x1_ds["pr"] = x1_ds["pr"] / 86400.0
-        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
-            click.echo(
-                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] * 86400.0
-
-    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
-        if x1_ds[var].min() < 0:
-            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
-            x1_ds[var] = x1_ds[var].clip(min=0.0)
-    if var == "hurs":
-        if x1_ds[var].max() > 100:
-            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
-            x1_ds[var] = x1_ds[var].clip(max=100.0)
-
-    if var2 == "pr" or var2 == "hurs" or var2 == "rlds" or var2 == "rsds":
-        if x1_ds[var2].min() < 0:
-            click.echo(f"WARNING: pred {var2} has neg values: clip to min 0.0")
-            x1_ds[var2] = x1_ds[var2].clip(min=0.0)
-    if var2 == "hurs":
-        if x1_ds[var2].max() > 100:
-            click.echo("WARNING: pred {var2} has values > 100: clip to max 100.0")
-            x1_ds[var2] = x1_ds[var2].clip(max=100.0)
+    _harmonize_pr_units(x0_ds, x1_ds, (var, var2))
+    _clip_physical_bounds(x1_ds, (var, var2))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
-    # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
-    # (y, x) on a curvilinear one where lat/lon are 2-D coordinates.
     sdims = spatial_dims(x1_ds, var)
 
-    # Force loading when testing on smaller datasets so quick to run
-    # Works well on 6 years 3 members
     if force_load:
         x0_ds.load()
         x1_ds.load()
@@ -2281,7 +2519,7 @@ def multivar(
         )
 
     # Consolidate and save all slow metrics
-    click.echo("Combining and saving metrics...")
+    click.echo(_MSG_COMBINING_SAVING)
     metrics = {
         "targ_mv_pcorr_field": targ_mv_pcorrf_ds,
         "pred_mv_pcorr_field": pred_mv_pcorrf_ds,
@@ -2511,31 +2749,11 @@ def _stack_over_n_members(bundles: list[dict], sizes: list[int]) -> dict:
 
 
 @main.command()
-@click.option(
-    "--x0",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to ground-truth NetCDF file.",
-)
-@click.option(
-    "--x1",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to predictions NetCDF file.",
-)
-@click.option("--var", required=True, type=str, help="Variable name to evaluate.")
-@click.option(
-    "--output",
-    required=True,
-    type=str,
-    help="Directory or file path for the output Zarr results.",
-)
-@click.option(
-    "--season",
-    type=str,
-    default=None,
-    help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
-)
+@_OPT_X0
+@_OPT_X1
+@_OPT_VAR
+@_OPT_OUTPUT_ZARR
+@_OPT_SEASON
 @click.option(
     "--n-members",
     type=str,
@@ -2544,18 +2762,7 @@ def _stack_over_n_members(bundles: list[dict], sizes: list[int]) -> dict:
     "results are stacked along an 'n_members' dimension. Default: the whole "
     "ensemble, with no such dimension.",
 )
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
-)
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
-)
+@_OPT_RUNTIME
 def prob(
     x0: str,
     x1: str,
@@ -2604,96 +2811,23 @@ def prob(
     -------
     None
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+    _client = _maybe_start_dask(use_dask)
 
     click.echo(f"Running probabilistic evaluation for variable '{var}'...")
-    click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
-    click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
+    x0_ds, x1_ds, member_dim, sdims, _scale, _shift = _load_and_prepare_univariate_pair(
+        x0, x1, var, None, force_load, use_dask
+    )
 
-    x0_ds = x0_ds[[var]]
-    x1_ds = x1_ds[[var]]
-
-    # Check for different pr units in target vs prediction
-    if var == "pr":
-        if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo(
-                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] / 86400.0
-        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
-            click.echo(
-                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] * 86400.0
-
-    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
-        if x1_ds[var].min() < 0:
-            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
-            x1_ds[var] = x1_ds[var].clip(min=0.0)
-    if var == "hurs":
-        if x1_ds[var].max() > 100:
-            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
-            x1_ds[var] = x1_ds[var].clip(max=100.0)
-
-    x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=None)
-    sdims = spatial_dims(x1_ds, var)
-
-    # The sub-ensemble sweep: which member counts to score. None = the ensemble
-    # as it comes, which is the single-bundle behaviour of a plain run.
     sizes = _parse_n_members(n_members)
     if sizes is not None and member_dim is None:
         click.echo("WARNING: --n-members ignored (no member dimension in data)")
         sizes = None
 
-    # Force loading when testing on smaller datasets so quick to run
-    # Works well on 6 years 3 members
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
+    metrics_field, metrics_float = _compute_prob_sweep(
+        x0_ds, x1_ds, var, season, sdims, member_dim, sizes
+    )
 
-    scale, shift = convert_threshold_units(x0_ds, var)
-
-    if sizes is None:
-        nmem = x1_ds.sizes[member_dim]
-        metrics_field, metrics_float = _prob_metrics(
-            x0_ds, x1_ds, var, season, sdims, nmem
-        )
-    else:
-        # One pass per size, off the SINGLE load of x1 above: clip to what the
-        # ensemble actually has, then drop the duplicates that clipping can
-        # create (e.g. "8,10" on a 6-member ensemble is one 6-member score).
-        available = x1_ds.sizes[member_dim]
-        scored: list[int] = []
-        for n in sizes:
-            if n > available:
-                click.echo(
-                    f"WARNING: --n-members {n} > {available} available; "
-                    f"using all {available}"
-                )
-                n = available
-            if n not in scored:
-                scored.append(n)
-
-        field_bundles, float_bundles = [], []
-        for n in scored:
-            click.echo(f"--- scoring the first {n} member(s) of x1 ---")
-            sub = x1_ds.isel({member_dim: slice(0, n)})
-            f_bundle, s_bundle = _prob_metrics(x0_ds, sub, var, season, sdims, n)
-            field_bundles.append(f_bundle)
-            float_bundles.append(s_bundle)
-
-        click.echo(f"Stacking {len(scored)} ensemble size(s) along 'n_members'...")
-        metrics_field = _stack_over_n_members(field_bundles, scored)
-        metrics_float = _stack_over_n_members(float_bundles, scored)
-
-    # Save all fast-track metrics
-    click.echo("Combining and saving metrics...")
+    click.echo(_MSG_COMBINING_SAVING)
 
     metrics_path_field = _get_output_path(output, "metrics_prob_field.zarr")
     write_zarr(metrics_field, metrics_path_field, mode="w", var=var)
@@ -2713,13 +2847,8 @@ def prob(
     type=click.Path(exists=True),
     help="Path to NetCDF file.",
 )
-@click.option("--var", required=True, type=str, help="Variable name to evaluate.")
-@click.option(
-    "--output",
-    required=True,
-    type=str,
-    help="Directory or file path for the output Zarr results.",
-)
+@_OPT_VAR
+@_OPT_OUTPUT_ZARR
 @click.option(
     "--member-dim",
     type=str,
@@ -2733,18 +2862,7 @@ def prob(
     help="If True (default), pool all ensemble members into one threshold; "
     "if False, compute a separate threshold per member.",
 )
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
-)
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
-)
+@_OPT_RUNTIME
 def cdquantiles(
     x0: str,
     var: str,
@@ -2784,11 +2902,7 @@ def cdquantiles(
     -------
     None
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+    _client = _maybe_start_dask(use_dask)
 
     click.echo(
         f"Running calendar day extreme threshold computation for variable '{var}'..."
@@ -2837,25 +2951,10 @@ def cdquantiles(
 
 
 @main.command()
-@click.option(
-    "--x0",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to ground-truth NetCDF file.",
-)
-@click.option(
-    "--x1",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to predictions NetCDF file.",
-)
-@click.option("--var", required=True, type=str, help="Variable name to evaluate.")
-@click.option(
-    "--output",
-    required=True,
-    type=str,
-    help="Directory or file path for the output Zarr results.",
-)
+@_OPT_X0
+@_OPT_X1
+@_OPT_VAR
+@_OPT_OUTPUT_ZARR
 @click.option(
     "--thresh-path-90p",
     required=True,
@@ -2880,30 +2979,9 @@ def cdquantiles(
     default=None,
     help="Path for netcdf prediction threshold 10P (default None: use target).",
 )
-@click.option(
-    "--season",
-    type=str,
-    default=None,
-    help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
-)
-@click.option(
-    "--member-num",
-    type=int,
-    default=None,
-    help="Option to load just a single member (for ensemble predictions).",
-)
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
-)
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
-)
+@_OPT_SEASON
+@_OPT_MEMBER_NUM
+@_OPT_RUNTIME
 def cdextremes(
     x0: str,
     x1: str,
@@ -2962,269 +3040,59 @@ def cdextremes(
     -------
     None
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        _client = Client(**dask_default_params)
-        click.echo("Using dask")
+    _client = _maybe_start_dask(use_dask)
 
     click.echo(
         f"Running evaluation wrt calendar day thresholds for variable '{var}'..."
     )
-    click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
-    click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
+    x0_ds, x1_ds, _member_dim, _sdims, _scale, _shift = (
+        _load_and_prepare_univariate_pair(x0, x1, var, member_num, force_load, use_dask)
+    )
 
-    x0_ds = x0_ds[[var]]
-    x1_ds = x1_ds[[var]]
-
-    # Check for different pr units in target vs prediction
-    if var == "pr":
-        if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo(
-                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] / 86400.0
-        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
-            click.echo(
-                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] * 86400.0
-
-    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
-        if x1_ds[var].min() < 0:
-            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
-            x1_ds[var] = x1_ds[var].clip(min=0.0)
-    if var == "hurs":
-        if x1_ds[var].max() > 100:
-            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
-            x1_ds[var] = x1_ds[var].clip(max=100.0)
-
-    x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
-    # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
-    # (y, x) on a curvilinear one where lat/lon are 2-D coordinates.
-
-    # Force loading when testing on smaller datasets so quick to run
-    # Works well on 6 years 3 members
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
-
-    calday_90p_path = thresh_path_90p
-    calday_10p_path = thresh_path_10p
-
-    if not os.path.isfile(calday_90p_path) or not os.path.isfile(calday_10p_path):
-        click.echo(
-            f"Target threshold files do not exist: {calday_90p_path}; {calday_10p_path}. "
-            f"Use track cdquantiles to compute these for variable {var}."
-        )
-        raise ValueError(
-            f"Target threshold files do not exist: {calday_90p_path}; {calday_10p_path}. "
-            f"Use track cdquantiles to compute these for variable {var}."
-        )
-
-    if isinstance(thresh_path_pred_90p, str):
-        calday_90p_pred_path = thresh_path_pred_90p
-        if not os.path.isfile(calday_90p_pred_path):
-            click.echo(
-                f"Pred threshold file doesn't exist: {calday_90p_pred_path}. "
-                f"Use track cdquantiles to compute this for variable {var}."
-            )
-            raise ValueError(
-                f"Pred threshold file doesn't exist: {calday_90p_pred_path}. "
-                f"Use track cdquantiles to compute this for variable {var}."
-            )
-    else:
-        calday_90p_pred_path = calday_90p_path
-
-    if isinstance(thresh_path_pred_10p, str):
-        calday_10p_pred_path = thresh_path_pred_10p
-        if not os.path.isfile(calday_10p_pred_path):
-            click.echo(
-                f"Pred threshold file doesn't exist: {calday_10p_pred_path}. "
-                f"Use track cdquantiles to compute this for variable {var}."
-            )
-            raise ValueError(
-                f"Pred threshold file doesn't exist: {calday_10p_pred_path}. "
-                f"Use track cdquantiles to compute this for variable {var}."
-            )
-    else:
-        calday_10p_pred_path = calday_10p_path
-
-    # ------ 90th Percentile Threshold ------
-
-    targ_var90p_quantile = load_dataset(
+    (
         calday_90p_path,
-        chunks=None,  # "auto" if use_dask else None
-    )
-    click.echo(f"Loaded target threshold file: {calday_90p_path}")
-
-    if len(targ_var90p_quantile[var].dims) < 3:
-        click.echo(
-            f"WARNING: expected at least 3 dimensions but got: {targ_var90p_quantile[var].dims}"
-        )
-
-    pred_var90p_quantile = load_dataset(
         calday_90p_pred_path,
-        chunks=None,  # "auto" if use_dask else None
-    )
-    click.echo(f"Loaded pred threshold file: {calday_90p_pred_path}")
-
-    if len(pred_var90p_quantile[var].dims) < 3:
-        click.echo(
-            f"WARNING: expected at least 3 dimensions but got: {pred_var90p_quantile[var].dims}"
-        )
-
-    targ_var90p_quantile, pred_var90p_quantile, member_dim = align_dims(
-        targ_var90p_quantile, pred_var90p_quantile, member=member_num
-    )
-
-    # Compute Bias of freq gt 90th cal_day percentile: field
-    click.echo("Computing Bias of freq gt 90th cal_day percentile: field...")
-    biasf_freq90p_ds, targf_freq90p_ds, predf_freq90p_ds = bias_index(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=indices.ann_freq_wrt_array,
-        x0_index_kwargs={"threshold": targ_var90p_quantile},
-        x1_index_kwargs={"threshold": pred_var90p_quantile},
-        relation="gt",
-        cmean=True,
-        output_index=True,
-    )
-
-    # Compute Bias of WSDI (freq of days in spell of length > 6): field
-    click.echo("Computing Bias of WSDI (freq of days in spell of length > 6): field...")
-    biasf_wsdi90p_ds, targf_wsdi90p_ds, predf_wsdi90p_ds = bias_index(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=indices.ann_spellfreq_wrt_array,
-        x0_index_kwargs={"threshold": targ_var90p_quantile},
-        x1_index_kwargs={"threshold": pred_var90p_quantile},
-        min_length=6,
-        relation="gt",
-        cmean=True,
-        output_index=True,
-    )
-
-    # Compute Bias of max spell duration index (over time): field
-    click.echo("Computing Bias of max spell duration index (over time): field...")
-    biasf_spell90p_ds, targf_spell90p_ds, predf_spell90p_ds = bias_index(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=indices.ann_maxspell_wrt_array,
-        x0_index_kwargs={"threshold": targ_var90p_quantile},
-        x1_index_kwargs={"threshold": pred_var90p_quantile},
-        relation="gt",
-        cmean=True,
-        output_index=True,
-    )
-
-    metrics_90p = {
-        "bias_freq90p_field": biasf_freq90p_ds,
-        "bias_WSDI90p_field": biasf_wsdi90p_ds,
-        "bias_spell90p_field": biasf_spell90p_ds,
-        "targ_freq90p_field": targf_freq90p_ds,
-        "pred_freq90p_field": predf_freq90p_ds,
-        "targ_WSDI90p_field": targf_wsdi90p_ds,
-        "pred_WSDI90p_field": predf_wsdi90p_ds,
-        "targ_spell90p_field": targf_spell90p_ds,
-        "pred_spell90p_field": predf_spell90p_ds,
-    }
-
-    # ------ 10th Percentile Threshold ------
-
-    targ_var10p_quantile = load_dataset(
         calday_10p_path,
-        chunks=None,  # "auto" if use_dask else None
-    )
-    click.echo(f"Loaded target threshold file: {calday_10p_path}")
-
-    if len(targ_var10p_quantile[var].dims) < 3:
-        click.echo(
-            f"WARNING: expected at least 3 dimensions but got: {targ_var10p_quantile[var].dims}"
-        )
-
-    pred_var10p_quantile = load_dataset(
         calday_10p_pred_path,
-        chunks=None,  # "auto" if use_dask else None
-    )
-    click.echo(f"Loaded pred threshold file: {calday_10p_pred_path}")
-
-    if len(pred_var10p_quantile[var].dims) < 3:
-        click.echo(
-            f"WARNING: expected at least 3 dimensions but got: {pred_var10p_quantile[var].dims}"
-        )
-
-    targ_var10p_quantile, pred_var10p_quantile, member_dim = align_dims(
-        targ_var10p_quantile, pred_var10p_quantile, member=member_num
+    ) = _resolve_calday_threshold_paths(
+        var,
+        thresh_path_90p,
+        thresh_path_10p,
+        thresh_path_pred_90p,
+        thresh_path_pred_10p,
     )
 
-    # Compute time Bias of freq timesteps lt 10th cal_day percentile: field
-    click.echo("Computing Bias of freq lt 10th cal_day percentile: field...")
-    biasf_freq10p_ds, targf_freq10p_ds, predf_freq10p_ds = bias_index(
+    targ_var90p_quantile, pred_var90p_quantile = _load_calday_threshold_pair(
+        calday_90p_path, calday_90p_pred_path, var, member_num
+    )
+    metrics_90p = _compute_calday_tail_metrics(
         x0_ds,
         x1_ds,
-        var=var,
-        season=season,
-        index_fn=indices.ann_freq_wrt_array,
-        x0_index_kwargs={"threshold": targ_var10p_quantile},
-        x1_index_kwargs={"threshold": pred_var10p_quantile},
-        relation="lt",
-        cmean=True,
-        output_index=True,
+        targ_var90p_quantile,
+        pred_var90p_quantile,
+        var,
+        season,
+        relation="gt",
+        tail_label="90p",
+        spell_index_label="WSDI",
     )
 
-    # Compute Bias of CSDI (freq of days in spell of length > 6): field
-    click.echo("Computing Bias of CSDI (freq of days in spell of length > 6): field...")
-    biasf_csdi10p_ds, targf_csdi10p_ds, predf_csdi10p_ds = bias_index(
+    targ_var10p_quantile, pred_var10p_quantile = _load_calday_threshold_pair(
+        calday_10p_path, calday_10p_pred_path, var, member_num
+    )
+    metrics_10p = _compute_calday_tail_metrics(
         x0_ds,
         x1_ds,
-        var=var,
-        season=season,
-        index_fn=indices.ann_spellfreq_wrt_array,
-        x0_index_kwargs={"threshold": targ_var10p_quantile},
-        x1_index_kwargs={"threshold": pred_var10p_quantile},
-        min_length=6,
+        targ_var10p_quantile,
+        pred_var10p_quantile,
+        var,
+        season,
         relation="lt",
-        cmean=True,
-        output_index=True,
+        tail_label="10p",
+        spell_index_label="CSDI",
     )
 
-    # Compute Bias of max spell duration index (over time): field
-    click.echo("Computing Bias of max spell duration index (over time): field...")
-    biasf_spell10p_ds, targf_spell10p_ds, predf_spell10p_ds = bias_index(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=indices.ann_maxspell_wrt_array,
-        x0_index_kwargs={"threshold": targ_var10p_quantile},
-        x1_index_kwargs={"threshold": pred_var10p_quantile},
-        relation="lt",
-        cmean=True,
-        output_index=True,
-    )
-
-    metrics_10p = {
-        "bias_freq10p_field": biasf_freq10p_ds,
-        "bias_CSDI10p_field": biasf_csdi10p_ds,
-        "bias_spell10p_field": biasf_spell10p_ds,
-        "targ_freq10p_field": targf_freq10p_ds,
-        "pred_freq10p_field": predf_freq10p_ds,
-        "targ_CSDI10p_field": targf_csdi10p_ds,
-        "pred_CSDI10p_field": predf_csdi10p_ds,
-        "targ_spell10p_field": targf_spell10p_ds,
-        "pred_spell10p_field": predf_spell10p_ds,
-    }
-
-    click.echo("Combining and saving metrics...")
+    click.echo(_MSG_COMBINING_SAVING)
     metrics = metrics_90p | metrics_10p
 
     metrics_path = _get_output_path(output, "metrics_cdextremes.zarr")
@@ -3236,49 +3104,7 @@ def cdextremes(
 
 
 @main.command()
-@click.option(
-    "--x0",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to ground-truth NetCDF file.",
-)
-@click.option(
-    "--x1",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to predictions NetCDF file.",
-)
-@click.option("--var", required=True, type=str, help="Variable name to evaluate.")
-@click.option(
-    "--output",
-    required=True,
-    type=str,
-    help="Directory or file path for the output Zarr results.",
-)
-@click.option(
-    "--season",
-    type=str,
-    default=None,
-    help="Optional season/month to filter (e.g., DJF, MAM, JJA, SON, JAN).",
-)
-@click.option(
-    "--member-num",
-    type=int,
-    default=None,
-    help="Option to load just a single member (for ensemble predictions).",
-)
-@click.option(
-    "--force-load",
-    type=bool,
-    default=False,
-    help="Option to load data into memory for quick testing of small datasets.",
-)
-@click.option(
-    "--use-dask",
-    type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
-)
+@_OPT_STANDARD_PAIR
 def binaryevents(
     x0: str,
     x1: str,
@@ -3322,64 +3148,24 @@ def binaryevents(
     -------
     None
     """
-    if use_dask:
-        from dask.distributed import Client
-
-        # SAL/FSS tasks are small and CPU-bound: use more, smaller workers
-        params = dask_scaled_params(memory_per_worker="2GiB")
-        _client = Client(**params)
-        click.echo(f"Using dask ({params['n_workers']} workers)")
+    _client = _maybe_start_dask(
+        use_dask,
+        params=dask_scaled_params(memory_per_worker="2GiB") if use_dask else None,
+        announce_workers=True,
+    )
 
     click.echo(f"Running binary-event evaluation for variable '{var}'...")
-    click.echo(f"Loading reference: {x0}")
-    x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
-    click.echo(f"Loading prediction: {x1}")
-    x1_ds = load_dataset(x1, chunks="auto" if use_dask else None)
-
-    x0_ds = x0_ds[[var]]
-    x1_ds = x1_ds[[var]]
-
-    # Check for different pr units in target vs prediction
-    if var == "pr":
-        if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-            click.echo(
-                "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] / 86400.0
-        if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
-            click.echo(
-                "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
-            )
-            x1_ds["pr"] = x1_ds["pr"] * 86400.0
-
-    if var == "pr" or var == "hurs" or var == "rlds" or var == "rsds":
-        if x1_ds[var].min() < 0:
-            click.echo(f"WARNING: pred {var} has neg values: clip to min 0.0")
-            x1_ds[var] = x1_ds[var].clip(min=0.0)
-    if var == "hurs":
-        if x1_ds[var].max() > 100:
-            click.echo(f"WARNING: pred {var} has values > 100: clip to max 100.0")
-            x1_ds[var] = x1_ds[var].clip(max=100.0)
-
-    x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
-    # Horizontal dims of THIS variable: (lat, lon) on a regular grid,
-    # (rlat, rlon) / (y, x) on a curvilinear one where lat/lon are 2-D coords.
-    lat_dim, lon_dim = spatial_dims(x1_ds, var)
-
-    # SAL and FSS have no season argument, so filter the time series here
-    # (before any loading) so all daily scores use only the requested season/month.
-    if season is not None:
-        click.echo(f"Filtering data to season/month '{season}'...")
-        x0_ds = filter_by_monthseason(x0_ds, season)
-        x1_ds = filter_by_monthseason(x1_ds, season)
-
-    # Force loading when testing on smaller datasets so quick to run
-    # Works well on 6 years 3 members
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
-
-    scale, shift = convert_threshold_units(x0_ds, var)
+    x0_ds, x1_ds, member_dim, (lat_dim, lon_dim), scale, shift = (
+        _load_and_prepare_univariate_pair(
+            x0,
+            x1,
+            var,
+            member_num,
+            force_load,
+            use_dask,
+            season_prefilter=season,
+        )
+    )
 
     x0_da = x0_ds[var]
     x1_da = x1_ds[var]
@@ -3429,7 +3215,7 @@ def binaryevents(
         )
 
     # Save all binary-event metrics
-    click.echo("Combining and saving metrics...")
+    click.echo(_MSG_COMBINING_SAVING)
 
     # Metrics dictionaries
     if var == "pr":

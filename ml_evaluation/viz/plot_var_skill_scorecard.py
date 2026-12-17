@@ -71,8 +71,10 @@ Example
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 import copy
 import os
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -84,53 +86,57 @@ import matplotlib.pyplot as plt
 from ml_evaluation.viz.plot_hexagon import metrics_dir, normalize_paths, select_member
 
 EPS = 1e-12
+_FAST_FLOAT_STORE = "metrics_fast_float.zarr"
+_FAST_FIELD_STORE = "metrics_fast_field.zarr"
+_FAST_PR_FIELD_STORE = "metrics_fast_pr_field.zarr"
+_SLOW_FIELD_STORE = "metrics_slow_field.zarr"
 
 # metric key -> (zarr store, diagnostic, use_abs) for the plotted *value*. All are
 # errors (lower is better); bias fields are reduced to a scalar as mean(|field|).
 VALUE_SRC = {
-    "rmse": ("metrics_fast_float.zarr", "rmse_float", False),
-    "ralsd": ("metrics_fast_float.zarr", "ralsd_float", False),
-    "bias_mean": ("metrics_fast_field.zarr", "bias_mean_field", True),
-    "bias_p01": ("metrics_fast_field.zarr", "bias_p1_field", True),
-    "bias_p99": ("metrics_fast_field.zarr", "bias_p99_field", True),
-    "bias_acorr": ("metrics_fast_field.zarr", "bias_acorr_field", True),
-    "bias_rx1day": ("metrics_fast_field.zarr", "bias_max1day_field", True),
-    "bias_txx": ("metrics_fast_field.zarr", "bias_max1day_field", True),
-    "bias_r01": ("metrics_fast_pr_field.zarr", "bias_r1_field", True),
-    "bias_sdii": ("metrics_fast_pr_field.zarr", "bias_sdii_field", True),
-    "bias_p98wet": ("metrics_fast_pr_field.zarr", "bias_p98wet_field", True),
+    "rmse": (_FAST_FLOAT_STORE, "rmse_float", False),
+    "ralsd": (_FAST_FLOAT_STORE, "ralsd_float", False),
+    "bias_mean": (_FAST_FIELD_STORE, "bias_mean_field", True),
+    "bias_p01": (_FAST_FIELD_STORE, "bias_p1_field", True),
+    "bias_p99": (_FAST_FIELD_STORE, "bias_p99_field", True),
+    "bias_acorr": (_FAST_FIELD_STORE, "bias_acorr_field", True),
+    "bias_rx1day": (_FAST_FIELD_STORE, "bias_max1day_field", True),
+    "bias_txx": (_FAST_FIELD_STORE, "bias_max1day_field", True),
+    "bias_r01": (_FAST_PR_FIELD_STORE, "bias_r1_field", True),
+    "bias_sdii": (_FAST_PR_FIELD_STORE, "bias_sdii_field", True),
+    "bias_p98wet": (_FAST_PR_FIELD_STORE, "bias_p98wet_field", True),
     # --- slow track (metrics_slow_*.zarr, written by `ml-eval slow`) ---------
     # Only the error-type diagnostics are exposed: pss / pcorr / scorr are
     # higher-is-better and would score inverted under `_scores`, which treats
     # every column as an error.
-    "wd": ("metrics_slow_field.zarr", "wd_field", False),
-    "wdh": ("metrics_slow_field.zarr", "wdh_field", False),
-    "fcss": ("metrics_slow_field.zarr", "fcss_field", False),
-    "lhd": ("metrics_slow_field.zarr", "lhd_field", False),
-    "pss": ("metrics_slow_field.zarr", "pss_field", False),
-    "bias_annstd": ("metrics_slow_field.zarr", "bias_annstd_field", True),
-    "bias_p90": ("metrics_slow_field.zarr", "bias_p90_field", True),
+    "wd": (_SLOW_FIELD_STORE, "wd_field", False),
+    "wdh": (_SLOW_FIELD_STORE, "wdh_field", False),
+    "fcss": (_SLOW_FIELD_STORE, "fcss_field", False),
+    "lhd": (_SLOW_FIELD_STORE, "lhd_field", False),
+    "pss": (_SLOW_FIELD_STORE, "pss_field", False),
+    "bias_annstd": (_SLOW_FIELD_STORE, "bias_annstd_field", True),
+    "bias_p90": (_SLOW_FIELD_STORE, "bias_p90_field", True),
 }
 
 # metric key -> (store, diagnostic) of the *field* the CV is computed from. The
 # float-only metrics map to their field counterpart where ml-eval writes one
 # (RMSE); RALSD has none, so its cells carry no CV line.
 CV_SRC = {
-    "rmse": ("metrics_fast_field.zarr", "rmse_field"),
-    "bias_mean": ("metrics_fast_field.zarr", "bias_mean_field"),
-    "bias_p01": ("metrics_fast_field.zarr", "bias_p1_field"),
-    "bias_p99": ("metrics_fast_field.zarr", "bias_p99_field"),
-    "bias_acorr": ("metrics_fast_field.zarr", "bias_acorr_field"),
-    "bias_rx1day": ("metrics_fast_field.zarr", "bias_max1day_field"),
-    "bias_r01": ("metrics_fast_pr_field.zarr", "bias_r1_field"),
-    "bias_sdii": ("metrics_fast_pr_field.zarr", "bias_sdii_field"),
-    "bias_p98wet": ("metrics_fast_pr_field.zarr", "bias_p98wet_field"),
-    "wd": ("metrics_slow_field.zarr", "wd_field"),
-    "wdh": ("metrics_slow_field.zarr", "wdh_field"),
-    "fcss": ("metrics_slow_field.zarr", "fcss_field"),
-    "lhd": ("metrics_slow_field.zarr", "lhd_field"),
-    "bias_annstd": ("metrics_slow_field.zarr", "bias_annstd_field"),
-    "bias_p90": ("metrics_slow_field.zarr", "bias_p90_field"),
+    "rmse": (_FAST_FIELD_STORE, "rmse_field"),
+    "bias_mean": (_FAST_FIELD_STORE, "bias_mean_field"),
+    "bias_p01": (_FAST_FIELD_STORE, "bias_p1_field"),
+    "bias_p99": (_FAST_FIELD_STORE, "bias_p99_field"),
+    "bias_acorr": (_FAST_FIELD_STORE, "bias_acorr_field"),
+    "bias_rx1day": (_FAST_FIELD_STORE, "bias_max1day_field"),
+    "bias_r01": (_FAST_PR_FIELD_STORE, "bias_r1_field"),
+    "bias_sdii": (_FAST_PR_FIELD_STORE, "bias_sdii_field"),
+    "bias_p98wet": (_FAST_PR_FIELD_STORE, "bias_p98wet_field"),
+    "wd": (_SLOW_FIELD_STORE, "wd_field"),
+    "wdh": (_SLOW_FIELD_STORE, "wdh_field"),
+    "fcss": (_SLOW_FIELD_STORE, "fcss_field"),
+    "lhd": (_SLOW_FIELD_STORE, "lhd_field"),
+    "bias_annstd": (_SLOW_FIELD_STORE, "bias_annstd_field"),
+    "bias_p90": (_SLOW_FIELD_STORE, "bias_p90_field"),
 }
 
 # Column header for every selectable metric key.
@@ -221,7 +227,7 @@ def _open_diag(
     try:
         with xr.open_zarr(path) as ds:
             da = ds["value"].sel(diagnostic=diag).load()
-    except (KeyError, ValueError, FileNotFoundError, OSError):
+    except (KeyError, ValueError, OSError):
         return None
     return select_member(da, member_dim, member_num)
 
@@ -305,43 +311,112 @@ def _fmt_value(v: float) -> str:
     return "" if not np.isfinite(v) else f"{v:.3g}"
 
 
-def render_var_skill_scorecard(
-    per_model,
-    var,
-    out_dir,
-    *,
-    models=None,
-    metrics=None,
-    season="annual",
-    title=None,
-    filename=None,
-    cmap="Blues",
-    annotate=True,
-    text_color="gold",
-):
-    """Render one variable's performance-scorecard PNG from precomputed metrics.
+def _parse_skill_cell(
+    per_model: dict[str, dict[str, Any]],
+    model: str,
+    key: str,
+) -> tuple[float, float]:
+    """
+    Extract a ``(value, cv)`` pair for one model and metric key.
 
     Parameters
     ----------
-    per_model : dict
-        ``{label: {metric_key: (value, cv)}}`` (e.g. from
-        ``read_var_skill_metrics``). A plain ``{metric_key: value}`` mapping
-        is accepted too -- the CV line is then omitted.
+    per_model : dict[str, dict[str, Any]]
+        Nested mapping of model labels to metric values or ``(value, cv)`` tuples.
+    model : str
+        Model label.
+    key : str
+        Metric key.
+
+    Returns
+    -------
+    tuple[float, float]
+        Scalar value and spatial coefficient of variation (``nan`` if absent).
+    """
+    entry = per_model[model].get(key, (np.nan, np.nan))
+    if isinstance(entry, tuple):
+        return float(entry[0]), float(entry[1])
+    return float(entry), np.nan
+
+
+def _annotate_skill_cells(
+    ax: Any,
+    values: np.ndarray,
+    cvs: np.ndarray,
+    text_color: str,
+) -> None:
+    """
+    Write formatted raw values and optional CV lines inside scorecard cells.
+
+    Parameters
+    ----------
+    ax : Any
+        Matplotlib Axes receiving the cell annotations.
+    values : np.ndarray
+        2D matrix of raw metric values.
+    cvs : np.ndarray
+        2D matrix of spatial CV values aligned with ``values``.
+    text_color : str
+        Matplotlib text color for cell labels.
+
+    Returns
+    -------
+    None
+    """
+    nrows, ncols = values.shape
+    for r in range(nrows):
+        for c in range(ncols):
+            if not np.isfinite(values[r, c]):
+                continue
+            txt = _fmt_value(float(values[r, c]))
+            if np.isfinite(cvs[r, c]):
+                txt += f"\nCV {cvs[r, c]:.2f}"
+            ax.text(
+                c,
+                r,
+                txt,
+                ha="center",
+                va="center",
+                fontsize=7.5,
+                fontweight="bold",
+                color=text_color,
+            )
+
+
+def render_var_skill_scorecard(
+    per_model: dict[str, dict[str, Any]],
+    var: str,
+    out_dir: str,
+    *,
+    models: Sequence[str] | None = None,
+    metrics: Iterable[Any] | None = None,
+    season: str = "annual",
+    title: str | None = None,
+    filename: str | None = None,
+    cmap: str = "Blues",
+    annotate: bool = True,
+    text_color: str = "gold",
+) -> str | None:
+    """
+    Render one variable's performance-scorecard PNG from precomputed metrics.
+
+    Parameters
+    ----------
+    per_model : dict[str, dict[str, Any]]
+        ``{label: {metric_key: (value, cv)}}`` or ``{label: {metric_key: value}}``.
     var : str
         Variable name (selects the columns via ``var_skill_columns``).
     out_dir : str
         Directory for the PNG (created if needed).
-    models : list of str, optional
+    models : Sequence[str] | None, optional
         Subset/order of the rows (default: every key of ``per_model``, in order).
-    metrics : iterable, optional
-        Columns to plot, in order -- metric keys from ``METRIC_LABELS`` and/or
-        ``(metric_key, column_label)`` pairs. Default: the ``var`` column set.
-        A metric absent from ``per_model`` renders as a blank column.
-    season : str
+    metrics : Iterable[Any] | None, optional
+        Columns to plot, in order.
+    season : str, default "annual"
         Used for the title and the output file name.
-    title : str, optional
+    title : str | None, optional
         Figure title (default derived from ``var``/``season``).
-    filename : str, optional
+    filename : str | None, optional
         Output filename (default ``var_skill_scorecard_<var>_<season>.png``).
     cmap : str, default "Blues"
         Sequential colormap for the normalised score (dark = best).
@@ -352,62 +427,40 @@ def render_var_skill_scorecard(
 
     Returns
     -------
-    str or None
-        Path of the written PNG, or None if there was nothing to plot.
+    str | None
+        Path of the written PNG, or ``None`` if there was nothing to plot.
     """
-    if models is None:
-        models = list(per_model)
-    else:
-        models = [m for m in models if m in per_model]
-    if not models:
+    resolved_models = (
+        list(per_model) if models is None else [m for m in models if m in per_model]
+    )
+    if not resolved_models:
         return None
 
     columns = var_skill_columns(var, metrics)
     keys = [k for k, _ in columns]
     labels = [lbl for _, lbl in columns]
 
-    def _cell(model, key):
-        entry = per_model[model].get(key, (np.nan, np.nan))
-        if isinstance(entry, tuple):
-            return float(entry[0]), float(entry[1])
-        return float(entry), np.nan  # plain {metric: value} mapping
-
-    values = np.array([[_cell(m, k)[0] for k in keys] for m in models])
-    cvs = np.array([[_cell(m, k)[1] for k in keys] for m in models])
-
-    # Per-column normalisation: the comparison between models happens here.
+    pairs = [
+        [_parse_skill_cell(per_model, m, k) for k in keys] for m in resolved_models
+    ]
+    values = np.array([[val for val, _ in row] for row in pairs])
+    cvs = np.array([[cv for _, cv in row] for row in pairs])
     scores = np.column_stack([_scores(values[:, c]) for c in range(len(keys))])
 
-    nrows, ncols = len(models), len(keys)
+    nrows, ncols = len(resolved_models), len(keys)
     fig, ax = plt.subplots(figsize=(1.15 * ncols + 4.0, 0.72 * nrows + 3.2))
     masked = np.ma.masked_invalid(scores)
-    cmap_o = copy.copy(plt.get_cmap(cmap))  # copy: never mutate the global cmap
+    cmap_o = copy.copy(plt.get_cmap(cmap))
     cmap_o.set_bad("0.9")
     im = ax.imshow(masked, cmap=cmap_o, vmin=0.0, vmax=1.0, aspect="auto")
 
     if annotate:
-        for r in range(nrows):
-            for c in range(ncols):
-                if not np.isfinite(values[r, c]):
-                    continue
-                txt = _fmt_value(values[r, c])
-                if np.isfinite(cvs[r, c]):
-                    txt += f"\nCV {cvs[r, c]:.2f}"
-                ax.text(
-                    c,
-                    r,
-                    txt,
-                    ha="center",
-                    va="center",
-                    fontsize=7.5,
-                    fontweight="bold",
-                    color=text_color,
-                )
+        _annotate_skill_cells(ax, values, cvs, text_color)
 
     ax.set_xticks(range(ncols))
     ax.set_xticklabels(labels, rotation=90)
     ax.set_yticks(range(nrows))
-    ax.set_yticklabels(models)
+    ax.set_yticklabels(resolved_models)
     ax.tick_params(length=0)
     ax.set_xticks(np.arange(-0.5, ncols, 1), minor=True)
     ax.set_yticks(np.arange(-0.5, nrows, 1), minor=True)
@@ -426,7 +479,7 @@ def render_var_skill_scorecard(
     path = os.path.join(out_dir, filename or f"var_skill_scorecard_{var}_{season}.png")
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    print(f"[var-skill-scorecard] {path}  (models: {', '.join(models)})")
+    print(f"[var-skill-scorecard] {path}  (models: {', '.join(resolved_models)})")
     return path
 
 

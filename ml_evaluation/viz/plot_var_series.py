@@ -162,7 +162,7 @@ def read_diagnostic(metrics_dir: str, diagnostic: str):
             da = ds["value"].sel(diagnostic=diagnostic)
             years = np.asarray(ds["year"].values, dtype=int)
             values = np.asarray(da.values, dtype=float)
-    except (KeyError, ValueError, FileNotFoundError, OSError):
+    except (KeyError, ValueError, OSError):
         return empty
     order = np.argsort(years)
     return years[order], values[order]
@@ -320,98 +320,70 @@ def _break_gaps(years: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.n
     return np.asarray(out_y), np.asarray(out_v)
 
 
-def render_series(
-    per_source,
-    var,
-    index,
-    out_dir,
-    *,
-    models=None,
-    bands=None,
-    variant_of=None,
-    reference=None,
-    driver=None,
-    years=None,
-    units=None,
-    is_anomaly=False,
-    baseline=None,
-    season="annual",
-    title=None,
-    filename=None,
-    colors=SERIES_COLORS,
-    figsize=None,
-    legend_ncol=None,
-):
-    """Render the interannual panel from precomputed series.
+def _order_series_models(
+    per_source: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    models: Sequence[str] | None,
+    reference: str | None,
+    driver: str | None,
+) -> list[str]:
+    """
+    Filter non-empty series and place ``reference`` and ``driver`` first.
 
     Parameters
     ----------
-    per_source : dict
-        ``{label: (years, values)}`` (e.g. from :func:`read_series`), already in
-        the units to plot and already anomalised if that is what is wanted.
-    var, index : str
-        Variable and index key -- labels for the title, the axis and the file
-        name.
-    out_dir : str
-        Directory for the PNG (created if needed).
-    models : list of str, optional
-        Subset/order of the lines (default: every key of ``per_source``).
-    bands : mapping, optional
-        ``{label: (years, lo, hi)}`` -- an ensemble spread drawn as a shaded band
-        under that label's line, in the line's own colour. Labels without an
-        entry are drawn as a plain line.
-    variant_of : mapping, optional
-        ``{variant_label: base_label}``. A variant is drawn in its base's colour
-        and dashed (``VARIANT_STYLE``), and consumes no categorical colour of its
-        own -- the way to overlay the same emulators under a second experiment
-        (e.g. imperfect boundaries) without doubling the palette. A variant whose
-        base is not plotted falls back to a colour of its own.
-    reference : str, optional
-        Label drawn as the truth line (thick black) and listed first in the
-        legend -- typically the RCM.
-    driver : str, optional
-        Label drawn as the driving line (dashed grey), typically the GCM.
-    years : tuple or iterable, optional
-        Closed ``(y0, y1)`` window (a tuple) or the explicit years to display
-        (any other iterable).
-    spread : {"minmax", "std"}, optional
-        Shade the ensemble spread of the labels given as several paths:
-        ``"minmax"`` the full envelope, ``"std"`` the mean +/- one standard
-        deviation. None draws the mean line alone.
-    units : str, optional
-        Unit label for the y axis.
-    is_anomaly : bool, default False
-        Whether the values are anomalies (changes the axis and title wording).
-    baseline : tuple, optional
-        The ``(y0, y1)`` the anomalies are relative to -- quoted in the title.
-    season : str, default "annual"
-        Label only -- title and output file name.
-    title, filename, colors, figsize, legend_ncol
-        Figure title, output name, categorical colour order (assigned in order,
-        never cycled), figure size, legend columns.
+    per_source : Mapping[str, tuple[np.ndarray, np.ndarray]]
+        Mapping of source labels to ``(years, values)`` arrays.
+    models : Sequence[str] | None
+        Optional explicit subset/order of labels.
+    reference : str | None
+        Optional reference label to place first.
+    driver : str | None
+        Optional driver label to place second.
 
     Returns
     -------
-    str or None
-        Path of the written PNG, or None if there was nothing to plot.
+    list[str]
+        Ordered non-empty source labels.
     """
-    if models is None:
-        models = list(per_source)
-    else:
-        models = [m for m in models if m in per_source]
-    # reference first, driver second: the two context lines lead the legend.
+    ordered = (
+        list(per_source) if models is None else [m for m in models if m in per_source]
+    )
     for special in (driver, reference):
-        if special is not None and special in models:
-            models = [special] + [m for m in models if m != special]
-    models = [m for m in models if per_source[m][0].size]
-    if not models:
-        return None
-    n_colored = len(
-        [
-            m
-            for m in models
-            if m not in (reference, driver) and m not in (variant_of or {})
-        ]
+        if special is not None and special in ordered:
+            ordered = [special] + [m for m in ordered if m != special]
+    return [m for m in ordered if per_source[m][0].size]
+
+
+def _assign_series_colors(
+    models: list[str],
+    reference: str | None,
+    driver: str | None,
+    variant_of: dict[str, str],
+    colors: Sequence[Any],
+) -> dict[str, Any]:
+    """
+    Assign categorical line colors to base models and copy them to variants.
+
+    Parameters
+    ----------
+    models : list[str]
+        Ordered plotted source labels.
+    reference : str | None
+        Reference source label (styled in ink, not categorical palette).
+    driver : str | None
+        Driver source label (styled in ink, not categorical palette).
+    variant_of : dict[str, str]
+        Mapping from variant labels to their base labels.
+    colors : Sequence[Any]
+        Categorical color palette.
+
+    Returns
+    -------
+    dict[str, Any]
+        Mapping of non-special model labels to assigned matplotlib colors.
+    """
+    n_colored = sum(
+        1 for m in models if m not in (reference, driver) and m not in variant_of
     )
     if n_colored > len(colors):
         raise ValueError(
@@ -420,11 +392,8 @@ def render_series(
             "plot fewer models, pair them with variant_of=, or pass a longer "
             "colors= sequence."
         )
-
-    fig, ax = plt.subplots(figsize=figsize or (9.0, 4.6))
-    # Colours are handed to base labels only; a variant reuses its base's.
-    variant_of = dict(variant_of or {})
-    color_of, slot = {}, 0
+    color_of: dict[str, Any] = {}
+    slot = 0
     for label in models:
         if label in (reference, driver) or label in variant_of:
             continue
@@ -436,22 +405,94 @@ def render_series(
             continue
         if base in color_of:
             color_of[label] = color_of[base]
-        else:  # the base was not plotted: the variant stands on its own
+        else:
             color_of[label] = colors[slot % len(colors)]
             slot += 1
+    return color_of
 
+
+def _resolve_line_style(
+    label: str,
+    reference: str | None,
+    driver: str | None,
+    variant_of: dict[str, str],
+    color_of: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Build the matplotlib plot style dictionary for one series label.
+
+    Parameters
+    ----------
+    label : str
+        Source label being drawn.
+    reference : str | None
+        Reference source label.
+    driver : str | None
+        Driver source label.
+    variant_of : dict[str, str]
+        Mapping of variant labels to base labels.
+    color_of : dict[str, Any]
+        Assigned categorical colors for model labels.
+
+    Returns
+    -------
+    dict[str, Any]
+        Keyword arguments forwarded to ``ax.plot``.
+    """
+    if label == reference:
+        return dict(REFERENCE_STYLE)
+    if label == driver:
+        return dict(DRIVER_STYLE)
+    style: dict[str, Any] = dict(MODEL_STYLE, color=color_of[label])
+    if label in variant_of:
+        style.update(VARIANT_STYLE)
+    return style
+
+
+def _draw_series_lines(
+    ax: Any,
+    models: list[str],
+    per_source: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    bands: Mapping[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None,
+    years: Any,
+    reference: str | None,
+    driver: str | None,
+    variant_of: dict[str, str],
+    color_of: dict[str, Any],
+) -> None:
+    """
+    Draw time-series lines and optional shaded spread bands onto ``ax``.
+
+    Parameters
+    ----------
+    ax : Any
+        Matplotlib Axes object.
+    models : list[str]
+        Ordered source labels to plot.
+    per_source : Mapping[str, tuple[np.ndarray, np.ndarray]]
+        Mapping of labels to ``(years, values)`` series.
+    bands : Mapping[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None
+        Optional mapping of labels to ``(years, lo, hi)`` spread bands.
+    years : Any
+        Optional year window or explicit year subset.
+    reference : str | None
+        Reference source label.
+    driver : str | None
+        Driver source label.
+    variant_of : dict[str, str]
+        Mapping of variant labels to base labels.
+    color_of : dict[str, Any]
+        Assigned categorical colors for model labels.
+
+    Returns
+    -------
+    None
+    """
     for label in models:
         y, v = _select_years(*per_source[label], years)
         if not y.size:
             continue
-        if label == reference:
-            style = dict(REFERENCE_STYLE)
-        elif label == driver:
-            style = dict(DRIVER_STYLE)
-        else:
-            style = dict(MODEL_STYLE, color=color_of[label])
-            if label in variant_of:
-                style.update(VARIANT_STYLE)
+        style = _resolve_line_style(label, reference, driver, variant_of, color_of)
         py, pv = _break_gaps(y, v)
         band = (bands or {}).get(label)
         if band is not None:
@@ -468,9 +509,51 @@ def render_series(
             )
         ax.plot(py, pv, label=label, **style)
 
+
+def _style_series_axes(
+    ax: Any,
+    var: str,
+    index: str,
+    units: str | None,
+    is_anomaly: bool,
+    baseline: tuple[int, int] | None,
+    season: str,
+    title: str | None,
+    n_models: int,
+    legend_ncol: int | None,
+) -> None:
+    """
+    Apply labels, grid, spines, title, and legend formatting to a series axis.
+
+    Parameters
+    ----------
+    ax : Any
+        Matplotlib Axes object.
+    var : str
+        Variable name.
+    index : str
+        Index key.
+    units : str | None
+        Optional unit label for the y-axis.
+    is_anomaly : bool
+        Whether the plotted values are anomalies.
+    baseline : tuple[int, int] | None
+        Optional baseline year range quoted in the default title.
+    season : str
+        Season label used in the default title.
+    title : str | None
+        Optional custom title override.
+    n_models : int
+        Total number of plotted lines.
+    legend_ncol : int | None
+        Optional explicit legend column count.
+
+    Returns
+    -------
+    None
+    """
     if is_anomaly:
         ax.axhline(0.0, color="0.6", lw=0.8, zorder=1)
-
     name = INDEX_LABEL.get(index, index)
     unit_txt = f"  [{units}]" if units else ""
     ax.set_ylabel(
@@ -496,15 +579,112 @@ def render_series(
         head = title
     ax.set_title(head, fontsize=12, pad=10)
 
-    # A legend is always present for >=2 lines; identity is never colour-alone.
-    if len(models) > 1:
+    if n_models > 1:
         ax.legend(
             loc="upper center",
             bbox_to_anchor=(0.5, -0.16),
-            ncol=legend_ncol or min(len(models), 5),
+            ncol=legend_ncol or min(n_models, 5),
             frameon=False,
             fontsize=9,
         )
+
+
+def render_series(
+    per_source: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    var: str,
+    index: str,
+    out_dir: str,
+    *,
+    models: Sequence[str] | None = None,
+    bands: Mapping[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    variant_of: Mapping[str, str] | None = None,
+    reference: str | None = None,
+    driver: str | None = None,
+    years: tuple[int, int] | Iterable[int] | None = None,
+    season: str = "annual",
+    **kwargs: Any,
+) -> str | None:
+    """
+    Render the interannual time-series panel from precomputed series.
+
+    Parameters
+    ----------
+    per_source : Mapping[str, tuple[np.ndarray, np.ndarray]]
+        ``{label: (years, values)}`` mapping already in target units.
+    var : str
+        Variable name.
+    index : str
+        Index key.
+    out_dir : str
+        Directory for the PNG (created if needed).
+    models : Sequence[str] | None, optional
+        Subset/order of the lines (default: every key of ``per_source``).
+    bands : Mapping[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None, optional
+        ``{label: (years, lo, hi)}`` shaded ensemble spread bands.
+    variant_of : Mapping[str, str] | None, optional
+        ``{variant_label: base_label}`` mapping reusing base colours with dashed lines.
+    reference : str | None, optional
+        Label drawn as the truth line (thick black) and listed first in the legend.
+    driver : str | None, optional
+        Label drawn as the driving line (dashed grey).
+    years : tuple[int, int] | Iterable[int] | None, optional
+        Closed ``(y0, y1)`` window or explicit years to display.
+    season : str, default "annual"
+        Label only -- title and output file name.
+    **kwargs : Any
+        Optional formatting keywords: ``units``, ``is_anomaly``, ``baseline``,
+        ``title``, ``filename``, ``colors``, ``figsize``, ``legend_ncol``.
+
+    Returns
+    -------
+    str | None
+        Path of the written PNG, or ``None`` if there was nothing to plot.
+    """
+    units: str | None = kwargs.pop("units", None)
+    is_anomaly: bool = bool(kwargs.pop("is_anomaly", False))
+    baseline: tuple[int, int] | None = kwargs.pop("baseline", None)
+    title: str | None = kwargs.pop("title", None)
+    filename: str | None = kwargs.pop("filename", None)
+    colors: Sequence[Any] = kwargs.pop("colors", SERIES_COLORS)
+    figsize: tuple[float, float] | None = kwargs.pop("figsize", None)
+    legend_ncol: int | None = kwargs.pop("legend_ncol", None)
+    if kwargs:
+        raise TypeError(
+            f"render_series() got unexpected keyword arguments: {sorted(kwargs)}"
+        )
+
+    ordered_models = _order_series_models(per_source, models, reference, driver)
+    if not ordered_models:
+        return None
+    variant_map = dict(variant_of or {})
+    color_of = _assign_series_colors(
+        ordered_models, reference, driver, variant_map, colors
+    )
+
+    fig, ax = plt.subplots(figsize=figsize or (9.0, 4.6))
+    _draw_series_lines(
+        ax,
+        ordered_models,
+        per_source,
+        bands,
+        years,
+        reference,
+        driver,
+        variant_map,
+        color_of,
+    )
+    _style_series_axes(
+        ax,
+        var,
+        index,
+        units,
+        is_anomaly,
+        baseline,
+        season,
+        title,
+        len(ordered_models),
+        legend_ncol,
+    )
 
     os.makedirs(out_dir, exist_ok=True)
     suffix = "_anom" if is_anomaly else ""
@@ -513,117 +693,68 @@ def render_series(
     )
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    print(f"[series] {path}  (lines: {', '.join(models)})")
+    print(f"[series] {path}  (lines: {', '.join(ordered_models)})")
     return path
 
 
-def plot_var_series(
+def _normalize_series_paths(
     paths: Mapping[str, Any] | Sequence[str],
-    out: str,
-    var: str,
-    index: str | None = None,
-    *,
-    reference: str | None = None,
-    reference_path: str | None = None,
-    driver: str | None = None,
-    driver_path: str | None = None,
-    baseline: tuple[int, int] | None = None,
-    baseline_paths: Mapping[str, str] | Sequence[str] | None = None,
-    years: tuple[int, int] | Iterable[int] | None = None,
-    scale: float = 1.0,
-    units: str | None = None,
-    spread: str | None = None,
-    season: str = "annual",
-    **kwargs: Any,
-) -> str | None:
-    """Plot one interannual panel for one variable and one index.
-
-    Convenience wrapper over :func:`read_series` + :func:`render_series`.
+) -> dict[str, Any]:
+    """
+    Normalise source path specs while preserving multi-member path sequences.
 
     Parameters
     ----------
-    paths : mapping or sequence
-        ``{label: path}`` (see ``plot_hexagon.normalize_paths``); ``path`` is the
-        base directory of that source's ``ml-eval signal`` run and the variable's
-        store is read from ``<path>/<var>/``. One entry = one line, in the given
-        order.
-
-        A label's value may instead be a **sequence of paths**, one per ensemble
-        member: the line is then their mean and, with ``spread`` set, a shaded
-        band shows their spread. ``ml-eval signal`` collapses the ensemble, so
-        those per-member runs come from ``ml-eval signal --member-num k``, each
-        written to its own ``--output``.
-    out : str
-        Output directory for the PNG.
-    var : str
-        Variable to plot (one panel).
-    index : str, optional
-        Index key to plot -- one of :func:`series_indices` for the variable
-        (``mean``/``p01``/``p99``, or ``r01``/``sdii``/``rx1day`` for precip).
-        Default: the variable's first index.
-    reference : str, optional
-        Label of the truth line (the RCM), drawn thick black and first in the
-        legend. Optional: with None no line is singled out.
-    reference_path : str, optional
-        Base directory of the reference's run. Required only when ``reference``
-        is not already a label of ``paths``; otherwise it overrides it.
-    driver : str, optional
-        Label of the driving line (the GCM), drawn dashed grey.
-    driver_path : str, optional
-        Base directory of the driver's run, as ``reference_path``.
-    baseline : tuple, optional
-        ``(y0, y1)`` closed year window. Given, the panel shows the *signal*:
-        every source minus its own mean over those years, so each source's bias
-        drops out and only its change remains. None -> plot the values
-        themselves.
-    baseline_paths : mapping or sequence, optional
-        ``{label: path}`` of runs holding the baseline period, for when it is not
-        in the same run as the years being plotted (a separate historical
-        evaluation). Merged onto the same year axis before the mean is taken, so
-        those years are subtracted *and* drawn. Labels absent here fall back to
-        their ``paths`` entry. Ignored without ``baseline``.
-    years : tuple or iterable, optional
-        Closed ``(y0, y1)`` window (a tuple) or the explicit years to display
-        (any other iterable). Applied after the baseline is subtracted, so a
-        baseline outside the window still works.
-    scale : float, default 1.0
-        Multiplies the values -- e.g. 86400 to show precip stored in
-        kg m-2 s-1 as mm/day. Applied before the baseline is removed.
-    spread : {"minmax", "std"}, optional
-        Shade the ensemble spread of the labels given as several paths:
-        ``"minmax"`` the full envelope, ``"std"`` the mean +/- one standard
-        deviation. None draws the mean line alone.
-    units : str, optional
-        Unit label for the y axis.
-    season : str, default "annual"
-        Label only -- title and output file name.
-    **kwargs
-        Forwarded to :func:`render_series` (``title``, ``filename``, ``colors``,
-        ``figsize``, ``legend_ncol``, ``variant_of``).
+    paths : Mapping[str, Any] | Sequence[str]
+        Mapping of labels to single paths or member path lists, or a sequence of paths.
 
     Returns
     -------
-    str or None
-        Path of the PNG written, or None if no source had data.
+    dict[str, Any]
+        Ordered mapping from label to normalised path string or list of path strings.
     """
-    # A label may carry several member runs. normalize_paths stringifies its
-    # values, so those are pulled out first and put back after normalisation.
-    entries = paths.items() if isinstance(paths, dict) else None
-    members = {}
-    if entries is not None:
-        flat = {}
-        for label, spec in entries:
+    members: dict[str, list[str]] = {}
+    if isinstance(paths, dict):
+        flat: dict[str, Any] = {}
+        for label, spec in paths.items():
             if isinstance(spec, (list, tuple, set)):
                 members[str(label)] = [str(p) for p in spec]
-                flat[label] = next(iter(spec))  # a representative, for validation
+                flat[label] = next(iter(spec))
             else:
                 flat[label] = spec
-        paths = flat
+        by_label: dict[str, Any] = dict(normalize_paths(flat))
+        by_label.update(members)
+        return by_label
+    return dict(normalize_paths(paths))
 
-    by_label = normalize_paths(paths)
-    by_label.update(members)
-    index = _check_index(var, index)
 
+def _apply_special_series_paths(
+    by_label: dict[str, Any],
+    reference: str | None,
+    reference_path: str | None,
+    driver: str | None,
+    driver_path: str | None,
+) -> None:
+    """
+    Validate and merge optional ``reference_path`` and ``driver_path`` overrides.
+
+    Parameters
+    ----------
+    by_label : dict[str, Any]
+        Normalised source mapping updated in place.
+    reference : str | None
+        Reference source label.
+    reference_path : str | None
+        Optional explicit directory override for ``reference``.
+    driver : str | None
+        Driver source label.
+    driver_path : str | None
+        Optional explicit directory override for ``driver``.
+
+    Returns
+    -------
+    None
+    """
     for name, label, override in (
         ("reference", reference, reference_path),
         ("driver", driver, driver_path),
@@ -638,66 +769,280 @@ def plot_var_series(
                 f"({', '.join(by_label)}) nor given via {name}_path=."
             )
 
+
+def _read_one_series(base: str, var: str, index: str) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Read one run's annual series for ``(var, index)``, returning empty arrays if missing.
+
+    Parameters
+    ----------
+    base : str
+        Base directory for one run.
+    var : str
+        Variable name.
+    index : str
+        Index key.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        ``(years, values)`` arrays.
+    """
+    d = metrics_dir(base, var)
+    if not os.path.isdir(d):
+        return np.array([], dtype=int), np.array([], dtype=float)
+    return read_series(d, index)
+
+
+def _read_raw_source_and_band(
+    base: Any,
+    var: str,
+    index: str,
+    spread: str | None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    str,
+]:
+    """
+    Read raw annual series and optional spread band for one source spec.
+
+    Parameters
+    ----------
+    base : Any
+        Single base path string or sequence of member base paths.
+    var : str
+        Variable name.
+    index : str
+        Index key.
+    spread : str | None
+        Optional spread mode (``"minmax"`` or ``"std"``).
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray] | None, str]
+        Years array, values array, optional ``(years, lo, hi)`` band, and a
+        path description for logging.
+    """
+    band: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    if isinstance(base, (list, tuple, set)):
+        member_series = [_read_one_series(b, var, index) for b in base]
+        years_v, values, lo, hi = member_spread(member_series, spread or "minmax")
+        if spread is not None and years_v.size:
+            band = (years_v, lo, hi)
+        return years_v, values, band, ", ".join(str(b) for b in base)
+
+    desc = metrics_dir(base, var)
+    years_v, values = _read_one_series(base, var, index)
+    if spread is not None and os.path.isdir(desc):
+        by, blo, bhi = read_series_spread(desc, index, spread)
+        if by.size:
+            band = (by, blo, bhi)
+    return years_v, values, band, desc
+
+
+def _apply_scale_and_baseline(
+    label: str,
+    years_v: np.ndarray,
+    values: np.ndarray,
+    band: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    scale: float,
+    baseline: tuple[int, int] | None,
+) -> tuple[
+    tuple[np.ndarray, np.ndarray] | None,
+    tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+]:
+    """
+    Scale series/band values and optionally subtract the baseline-window mean.
+
+    Parameters
+    ----------
+    label : str
+        Source label for warning messages.
+    years_v : np.ndarray
+        Year coordinates.
+    values : np.ndarray
+        Raw annual values.
+    band : tuple[np.ndarray, np.ndarray, np.ndarray] | None
+        Optional ensemble spread band.
+    scale : float
+        Multiplicative unit conversion factor.
+    baseline : tuple[int, int] | None
+        Optional ``(y0, y1)`` baseline year window.
+
+    Returns
+    -------
+    tuple[tuple[np.ndarray, np.ndarray] | None, tuple[np.ndarray, np.ndarray, np.ndarray] | None]
+        Transformed ``(years, values)`` pair (or ``None`` if baseline has no data)
+        and transformed band.
+    """
+    scaled_values = values * scale
+    scaled_band = (
+        (band[0], band[1] * scale, band[2] * scale) if band is not None else None
+    )
+    if baseline is None:
+        return (years_v, scaled_values), scaled_band
+
+    base_mean = _baseline_mean(years_v, scaled_values, baseline)
+    if not np.isfinite(base_mean):
+        print(
+            f"[series] skip {label}: no data in the baseline window "
+            f"{baseline[0]}-{baseline[1]}"
+        )
+        return None, None
+
+    shifted_values = scaled_values - base_mean
+    shifted_band = (
+        (scaled_band[0], scaled_band[1] - base_mean, scaled_band[2] - base_mean)
+        if scaled_band is not None
+        else None
+    )
+    return (years_v, shifted_values), shifted_band
+
+
+def _load_source_series_and_band(
+    label: str,
+    base: Any,
+    var: str,
+    index: str,
+    spread: str | None,
+    baseline: tuple[int, int] | None,
+    base_by_label: dict[str, str],
+    scale: float,
+) -> tuple[
+    tuple[np.ndarray, np.ndarray] | None,
+    tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+]:
+    """
+    Load, scale, merge baseline, and anomalise one source's series and spread band.
+
+    Parameters
+    ----------
+    label : str
+        Source label.
+    base : Any
+        Single base path string or sequence of member base paths.
+    var : str
+        Variable name.
+    index : str
+        Index key.
+    spread : str | None
+        Optional spread mode (``"minmax"`` or ``"std"``).
+    baseline : tuple[int, int] | None
+        Optional ``(y0, y1)`` baseline year window for anomaly calculation.
+    base_by_label : dict[str, str]
+        Optional separate baseline run paths keyed by label.
+    scale : float
+        Multiplicative unit conversion factor.
+
+    Returns
+    -------
+    tuple[tuple[np.ndarray, np.ndarray] | None, tuple[np.ndarray, np.ndarray, np.ndarray] | None]
+        Processed ``(years, values)`` series (or ``None`` if skipped) and optional
+        ``(years, lo, hi)`` band.
+    """
+    years_v, values, band, desc = _read_raw_source_and_band(base, var, index, spread)
+    if baseline is not None and label in base_by_label:
+        bd = metrics_dir(base_by_label[label], var)
+        if os.path.isdir(bd):
+            years_v, values = _merge_series((years_v, values), read_series(bd, index))
+
+    if not years_v.size:
+        print(f"[series] skip {label}: no {index} series under {desc}")
+        return None, None
+
+    return _apply_scale_and_baseline(label, years_v, values, band, scale, baseline)
+
+
+def plot_var_series(
+    paths: Mapping[str, Any] | Sequence[str],
+    out: str,
+    var: str,
+    index: str | None = None,
+    *,
+    reference: str | None = None,
+    driver: str | None = None,
+    baseline: tuple[int, int] | None = None,
+    years: tuple[int, int] | Iterable[int] | None = None,
+    scale: float = 1.0,
+    spread: str | None = None,
+    season: str = "annual",
+    **kwargs: Any,
+) -> str | None:
+    """
+    Plot one interannual panel for one variable and one index.
+
+    Convenience wrapper over :func:`read_series` + :func:`render_series`.
+
+    Parameters
+    ----------
+    paths : Mapping[str, Any] | Sequence[str]
+        ``{label: path}`` mapping (or sequence of paths); values may also be a
+        sequence of per-member paths.
+    out : str
+        Output directory for the PNG.
+    var : str
+        Variable to plot (one panel).
+    index : str | None, optional
+        Index key to plot; defaults to the variable's first stored index.
+    reference : str | None, optional
+        Label of the truth line (thick black).
+    driver : str | None, optional
+        Label of the driving line (dashed grey).
+    baseline : tuple[int, int] | None, optional
+        ``(y0, y1)`` closed year window for anomaly calculation.
+    years : tuple[int, int] | Iterable[int] | None, optional
+        Closed ``(y0, y1)`` window or explicit years to display.
+    scale : float, default 1.0
+        Multiplicative unit conversion applied before anomaly removal.
+    spread : str | None, optional
+        Ensemble spread mode (``"minmax"`` or ``"std"``).
+    season : str, default "annual"
+        Label only -- title and output file name.
+    **kwargs : Any
+        Optional keywords: ``reference_path``, ``driver_path``,
+        ``baseline_paths``, ``units``, plus arguments forwarded to
+        :func:`render_series` (``title``, ``filename``, ``colors``, ``figsize``,
+        ``legend_ncol``, ``variant_of``).
+
+    Returns
+    -------
+    str | None
+        Path of the PNG written, or ``None`` if no source had data.
+    """
+    reference_path: str | None = kwargs.pop("reference_path", None)
+    driver_path: str | None = kwargs.pop("driver_path", None)
+    baseline_paths: Mapping[str, str] | Sequence[str] | None = kwargs.pop(
+        "baseline_paths", None
+    )
+    units: str | None = kwargs.pop("units", None)
+
+    by_label = _normalize_series_paths(paths)
+    resolved_index = _check_index(var, index)
+    _apply_special_series_paths(
+        by_label, reference, reference_path, driver, driver_path
+    )
+
     base_by_label = normalize_paths(baseline_paths) if baseline_paths else {}
     if base_by_label and baseline is None:
         print("[series] baseline_paths given without baseline= — ignored.")
 
-    def _one(base):
-        """One run's series, or empty when it is not on disk."""
-        d = metrics_dir(base, var)
-        if not os.path.isdir(d):
-            return np.array([], dtype=int), np.array([], dtype=float)
-        return read_series(d, index)
-
     per_source: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     bands: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     for label, base in by_label.items():
-        if isinstance(base, (list, tuple, set)):
-            # several member runs: the line is their mean, the band their spread
-            member_series = [_one(b) for b in base]
-            years_v, values, lo, hi = member_spread(member_series, spread or "minmax")
-            if spread is not None and years_v.size:
-                bands[label] = (years_v, lo, hi)
-            d = ", ".join(str(b) for b in base)
-        else:
-            d = metrics_dir(base, var)
-            years_v, values = _one(base)
-            if spread is not None and os.path.isdir(d):
-                # an ensemble-mean signal run stores its own spread
-                by, blo, bhi = read_series_spread(d, index, spread)
-                if by.size:
-                    bands[label] = (by, blo, bhi)
-        if baseline is not None and label in base_by_label:
-            bd = metrics_dir(base_by_label[label], var)
-            if os.path.isdir(bd):
-                years_v, values = _merge_series(
-                    (years_v, values), read_series(bd, index)
-                )
-        if not years_v.size:
-            print(f"[series] skip {label}: no {index} series under {d}")
-            continue
-        values = values * scale
-        if label in bands:
-            by, blo, bhi = bands[label]
-            bands[label] = (by, blo * scale, bhi * scale)
-        if baseline is not None:
-            base_mean = _baseline_mean(years_v, values, baseline)
-            if not np.isfinite(base_mean):
-                print(
-                    f"[series] skip {label}: no data in the baseline window "
-                    f"{baseline[0]}-{baseline[1]}"
-                )
-                continue
-            values = values - base_mean
-            if label in bands:
-                by, blo, bhi = bands[label]
-                bands[label] = (by, blo - base_mean, bhi - base_mean)
-        per_source[label] = (years_v, values)
+        series_pair, band = _load_source_series_and_band(
+            label, base, var, resolved_index, spread, baseline, base_by_label, scale
+        )
+        if series_pair is not None:
+            per_source[label] = series_pair
+            if band is not None:
+                bands[label] = band
 
     path = render_series(
         per_source,
         var,
-        index,
+        resolved_index,
         out,
         models=[m for m in by_label if m in per_source],
         bands=bands or None,
@@ -711,5 +1056,5 @@ def plot_var_series(
         **kwargs,
     )
     if path is None:
-        print(f"[series] {var}/{index}: no source had a series — skipping.")
+        print(f"[series] {var}/{resolved_index}: no source had a series — skipping.")
     return path

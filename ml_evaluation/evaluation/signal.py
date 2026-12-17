@@ -257,12 +257,35 @@ def _period_field(
     return _drop_extra(da, keep=spatial_dims_present(da))
 
 
+_TIME_YEAR: str = "time.year"
+
+
 def _annual_reduce(
     ds: xr.Dataset, var: str, spec: IndexSpec, season: str | None, wet: float
 ) -> xr.DataArray:
-    """Per-year field of one index (simple calendar-year grouping)."""
+    """
+    Compute the per-year field of one index using calendar-year grouping.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Input dataset.
+    var : str
+        Variable name.
+    spec : IndexSpec
+        Index specification entry.
+    season : str | None
+        Optional season/month filter.
+    wet : float
+        Wet-day threshold in dataset units.
+
+    Returns
+    -------
+    xr.DataArray
+        Annual reduced index field along ``year``.
+    """
     da = filter_by_monthseason(ds, season)[var]
-    g = da.groupby("time.year")
+    g = da.groupby(_TIME_YEAR)
     if spec.key == "mean":
         out = g.mean("time")
     elif spec.key in ("p01", "p99"):
@@ -272,9 +295,9 @@ def _annual_reduce(
     elif spec.key == "rx1day":
         out = g.max("time")
     elif spec.key == "r01":
-        out = (da >= wet).groupby("time.year").sum("time")
+        out = (da >= wet).groupby(_TIME_YEAR).sum("time")
     elif spec.key == "sdii":
-        out = da.where(da >= wet).groupby("time.year").mean("time")
+        out = da.where(da >= wet).groupby(_TIME_YEAR).mean("time")
     else:  # pragma: no cover - catalog is closed
         raise ValueError(f"no annual reducer for index '{spec.key}'")
     return out
