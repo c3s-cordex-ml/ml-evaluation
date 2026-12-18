@@ -497,9 +497,15 @@ def _load_calday_threshold_pair(
     pred_path: str,
     var: str,
     member_num: int | None,
+    targ_calendar: str | None = None,
+    pred_calendar: str | None = None,
 ) -> tuple[xr.Dataset, xr.Dataset]:
     """
     Load and align a target/prediction calendar-day percentile threshold pair.
+
+    Threshold files have no time axis: their calendar is inferred from the
+    length of ``dayofyear`` and, when a data calendar is given, converted to
+    suit it (see :func:`indices.match_threshold_calendar`).
 
     Parameters
     ----------
@@ -511,6 +517,11 @@ def _load_calday_threshold_pair(
         Variable name.
     member_num : int | None
         Optional ensemble member selector.
+    targ_calendar : str | None, optional
+        Calendar of the target data; None leaves the target threshold as is.
+    pred_calendar : str | None, optional
+        Calendar of the prediction data; None leaves the prediction threshold
+        as is.
 
     Returns
     -------
@@ -531,8 +542,138 @@ def _load_calday_threshold_pair(
             f"WARNING: expected at least 3 dimensions but got: {pred_ds[var].dims}"
         )
 
+    if targ_calendar is not None:
+        click.echo(f"Checking target threshold against the {targ_calendar!r} calendar")
+        targ_ds = indices.match_threshold_calendar(targ_ds, targ_calendar)
+    if pred_calendar is not None:
+        click.echo(f"Checking pred threshold against the {pred_calendar!r} calendar")
+        pred_ds = indices.match_threshold_calendar(pred_ds, pred_calendar)
+
     targ_ds, pred_ds, _ = align_dims(targ_ds, pred_ds, member=member_num)
     return targ_ds, pred_ds
+
+
+def _format_day_ranges(days: np.ndarray) -> str:
+    """Write sorted integer days as compact ranges, e.g. ``"1-3, 7, 10-12"``."""
+    values = [int(x) for x in days]
+    if not values:
+        return ""
+    parts: list[str] = []
+    start = prev = values[0]
+    for d in values[1:]:
+        if d == prev + 1:
+            prev = d
+            continue
+        parts.append(f"{start}" if start == prev else f"{start}-{prev}")
+        start = prev = d
+    parts.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ", ".join(parts)
+
+
+def _warn_threshold_nan_days(
+    threshold: xr.Dataset,
+    data: xr.Dataset,
+    var: str,
+    season: str | None,
+    label: str,
+) -> None:
+    """
+    Warn if ``data`` needs threshold days that are NaN over the whole grid.
+
+    Parameters
+    ----------
+    threshold : xr.Dataset
+        Day-of-year threshold applied to ``data``.
+    data : xr.Dataset
+        Daily data the threshold is applied to.
+    var : str
+        Variable name.
+    season : str | None
+        Season/month the metrics are computed for; only its days are checked.
+    label : str
+        Name of the threshold for the message, e.g. ``"target 90p"``.
+    """
+    if "time" not in data.dims or "dayofyear" not in threshold.dims:
+        return
+    time = filter_by_monthseason(data, season)["time"]
+    days, n_steps = indices.threshold_nan_days(threshold, time, var=var)
+    if len(days) == 0:
+        return
+    msg = (
+        f"WARNING: the {label} threshold is NaN over the whole grid on "
+        f"{len(days)} days of year the data needs "
+        f"(dayofyear {_format_day_ranges(days)}; "
+        f"{n_steps} of {time.size} time steps). No events are counted on "
+        "these days, which biases the metrics low; the threshold was probably "
+        "computed from data that did not cover them."
+    )
+    if threshold.sizes["dayofyear"] == 366:
+        msg += (
+            " Days are numbered on a leap year (60 = 29 Feb, 61 = 1 Mar, "
+            "366 = 31 Dec)."
+        )
+    click.echo(msg)
+
+
+def _warn_threshold_year_gaps(
+    threshold: xr.Dataset,
+    calendar: str | None,
+    var: str,
+    label: str,
+) -> None:
+    """
+    Warn if a newly computed threshold has no value on some days of the year.
+
+    Parameters
+    ----------
+    threshold : xr.Dataset
+        Day-of-year threshold from :func:`indices.calday_quantile`.
+    calendar : str | None
+        Calendar of the data the threshold was computed from; None skips the
+        check.
+    var : str
+        Variable name.
+    label : str
+        Name of the threshold for the message, e.g. ``"90p"``.
+    """
+    if calendar is None or "dayofyear" not in threshold.dims:
+        return
+    nan_days, absent = indices.threshold_year_gaps(threshold, calendar, var=var)
+    if nan_days.size == 0 and absent.size == 0:
+        return
+    gaps = []
+    if nan_days.size:
+        gaps.append(
+            f"is NaN over the whole grid on {nan_days.size} days of year "
+            f"(dayofyear {_format_day_ranges(nan_days)})"
+        )
+    if absent.size:
+        gaps.append(
+            f"has no values for {absent.size} days of year "
+            f"(dayofyear {_format_day_ranges(absent)})"
+        )
+    msg = (
+        f"WARNING: the {label} threshold {' and '.join(gaps)}, probably because "
+        "the input data does not cover them. cdextremes counts no events on "
+        "NaN days (and fails on days with no values), so restrict its data to "
+        "the days covered, e.g. with --season."
+    )
+    if threshold.sizes["dayofyear"] == 366:
+        msg += (
+            " Days are numbered on a leap year (60 = 29 Feb, 61 = 1 Mar, "
+            "366 = 31 Dec)."
+        )
+    click.echo(msg)
+
+
+def _data_calendar(ds: xr.Dataset) -> str | None:
+    """The calendar of ``ds``'s time axis, or None if it has no dated time axis."""
+    if "time" not in ds.dims:
+        return None
+    try:
+        return str(ds["time"].dt.calendar)
+    except (AttributeError, TypeError):  # time not decoded as dates
+        return None
 
 
 def _compute_calday_tail_metrics(
@@ -2929,6 +3070,8 @@ def cdquantiles(
         else:
             click.echo("Computing a separate threshold field per member")
 
+    x0_calendar = _data_calendar(x0_ds)
+
     # Compute 90th cal_day percentile: field
     click.echo("Computing 90th cal_day percentile: field... SLOW...")
 
@@ -2938,6 +3081,10 @@ def cdquantiles(
     var90p_quantile_path = _get_output_path(output, "quantile_var90p.nc")
     write_netcdf(var_quantile, var90p_quantile_path, var=var)
     click.echo(f"Saved 90th cal_day percentile to {var90p_quantile_path}")
+    # Check the written file, so a lazy (Dask) threshold is not computed twice
+    _warn_threshold_year_gaps(
+        load_dataset(var90p_quantile_path, chunks=None), x0_calendar, var, "90p"
+    )
 
     # Compute 10th cal_day percentile: field
     click.echo("Computing 10th cal_day percentile: field... SLOW...")
@@ -2948,6 +3095,10 @@ def cdquantiles(
     var10p_quantile_path = _get_output_path(output, "quantile_var10p.nc")
     write_netcdf(var_quantile, var10p_quantile_path, var=var)
     click.echo(f"Saved 10th cal_day percentile to {var10p_quantile_path}")
+    # Check the written file, so a lazy (Dask) threshold is not computed twice
+    _warn_threshold_year_gaps(
+        load_dataset(var10p_quantile_path, chunks=None), x0_calendar, var, "10p"
+    )
 
 
 @main.command()
@@ -3001,6 +3152,13 @@ def cdextremes(
 
     Computes bias of frequencies and spell lengths of extremes relative to
     calendar day percentile thresholds.
+
+    The calendar of each threshold file (inferred from its number of days of
+    year: 366, 365 or 360) is checked against the calendar of the data it is
+    applied to (the target threshold against x0, the prediction threshold
+    against x1, after x0 and x1 have been aligned) and converted if they
+    do not match, e.g. a threshold computed on "standard" data and applied
+    to "360_day" data.
 
     Parameters
     ----------
@@ -3062,9 +3220,20 @@ def cdextremes(
         thresh_path_pred_10p,
     )
 
+    # Threshold files carry no calendar: match each to its data's calendar
+    x0_calendar = _data_calendar(x0_ds)
+    x1_calendar = _data_calendar(x1_ds)
+
     targ_var90p_quantile, pred_var90p_quantile = _load_calday_threshold_pair(
-        calday_90p_path, calday_90p_pred_path, var, member_num
+        calday_90p_path,
+        calday_90p_pred_path,
+        var,
+        member_num,
+        targ_calendar=x0_calendar,
+        pred_calendar=x1_calendar,
     )
+    _warn_threshold_nan_days(targ_var90p_quantile, x0_ds, var, season, "target 90p")
+    _warn_threshold_nan_days(pred_var90p_quantile, x1_ds, var, season, "pred 90p")
     metrics_90p = _compute_calday_tail_metrics(
         x0_ds,
         x1_ds,
@@ -3078,8 +3247,15 @@ def cdextremes(
     )
 
     targ_var10p_quantile, pred_var10p_quantile = _load_calday_threshold_pair(
-        calday_10p_path, calday_10p_pred_path, var, member_num
+        calday_10p_path,
+        calday_10p_pred_path,
+        var,
+        member_num,
+        targ_calendar=x0_calendar,
+        pred_calendar=x1_calendar,
     )
+    _warn_threshold_nan_days(targ_var10p_quantile, x0_ds, var, season, "target 10p")
+    _warn_threshold_nan_days(pred_var10p_quantile, x1_ds, var, season, "pred 10p")
     metrics_10p = _compute_calday_tail_metrics(
         x0_ds,
         x1_ds,

@@ -240,11 +240,13 @@ def calday_quantile(
     return result
 
 
+_XarrayT = TypeVar("_XarrayT", xr.Dataset, xr.DataArray)
+
 # Day of year of 28 February
 _FEB28_DOY: int = 59
 
 
-def _noleap_to_leap_dayofyear(result: xr.Dataset) -> xr.Dataset:
+def _noleap_to_leap_dayofyear(result: _XarrayT) -> _XarrayT:
     """
     Put a 365-day ("noleap") day-of-year field onto a 366-day leap-year layout.
 
@@ -290,6 +292,261 @@ def threshold_dayofyear(
         return doy
     shift = (doy > _FEB28_DOY) & ~time.dt.is_leap_year
     return doy + shift.astype(doy.dtype)
+
+
+# Threshold lengths (days of year) that can be looked up on each calendar
+# with :func:`threshold_dayofyear`; the first is the one converted to.
+_THRESHOLD_DAYS_FOR_CALENDAR: dict[str, tuple[int, ...]] = {
+    **{cal: (366,) for cal in LEAP_DAY_CALENDARS},
+    "all_leap": (366,),
+    "366_day": (366,),
+    "noleap": (365, 366),
+    "365_day": (365, 366),
+    "360_day": (360,),
+}
+
+# Calendar implied by the length of a day-of-year threshold
+_THRESHOLD_CALENDAR_BY_DAYS: dict[int, str] = {
+    366: "366-day (leap-year layout)",
+    365: "noleap",
+    360: "360_day",
+}
+
+
+def _resample_dayofyear(threshold: _XarrayT, n_target: int) -> _XarrayT:
+    """
+    Map a day-of-year threshold onto a year of ``n_target`` days by year fraction.
+
+    Each target day takes the value of the source day covering the middle of
+    the same fraction of the year, as ``convert_calendar(align_on="year")``
+    does for dates: e.g. from 365 to 360 days five days are dropped, from 360
+    to 365 days five are repeated, spread through the year.
+    """
+    n_src = threshold.sizes["dayofyear"]
+    target_doy = np.arange(1, n_target + 1)
+    src_idx = np.floor((target_doy - 0.5) * n_src / n_target).astype(int)
+    out = threshold.isel(dayofyear=np.clip(src_idx, 0, n_src - 1))
+    return out.assign_coords(dayofyear=target_doy)
+
+
+def threshold_nan_days(
+    threshold: xr.Dataset | xr.DataArray,
+    time: xr.DataArray,
+    var: str | None = None,
+) -> tuple[np.ndarray, int]:
+    """
+    Days of year that the data on ``time`` needs but the threshold has as all NaN.
+
+    A day counts when the threshold is NaN at every point of every other
+    dimension (the whole lat/lon grid, and every member if it has one), as
+    for days missing from the data :func:`calday_quantile` was computed on.
+    Comparisons against such a day are False, so no events are counted on
+    it. Days are looked up as in :func:`threshold_dayofyear`; days absent
+    from the threshold's ``dayofyear`` coordinate are not reported here.
+
+    Parameters
+    ----------
+    threshold : xr.Dataset | xr.DataArray
+        Threshold with a ``dayofyear`` dimension.
+    time : xr.DataArray
+        Time coordinate of the data (already filtered to any season used).
+    var : str | None, optional
+        Variable to check when ``threshold`` is a Dataset; default: all of
+        its variables that have a ``dayofyear`` dimension, a day counting
+        only if it is all NaN in every one of them.
+
+    Returns
+    -------
+    tuple[np.ndarray, int]
+        The sorted days of year (threshold numbering) that are all NaN and
+        needed, and the number of time steps of the data that fall on them.
+    """
+    if "dayofyear" not in threshold.dims or time.size == 0:
+        return np.array([], dtype=int), 0
+    nan_days = _all_nan_days(threshold, var)
+    if nan_days.size == 0:
+        return nan_days, 0
+
+    needed = np.asarray(threshold_dayofyear(time, threshold).values)
+    hit = np.isin(needed, nan_days)
+    return np.unique(needed[hit]).astype(int), int(hit.sum())
+
+
+def _all_nan_days(
+    threshold: xr.Dataset | xr.DataArray, var: str | None = None
+) -> np.ndarray:
+    """
+    Days of year on which ``threshold`` is NaN at every point.
+
+    "Every point" means every element of every dimension other than
+    ``dayofyear`` and, for a Dataset, every variable checked (``var``, or all
+    variables with a ``dayofyear`` dimension).
+    """
+    if isinstance(threshold, xr.Dataset):
+        names = [var] if var is not None else list(threshold.data_vars)
+        arrays = [threshold[n] for n in names if "dayofyear" in threshold[n].dims]
+    else:
+        arrays = [threshold]
+    if not arrays:
+        return np.array([], dtype=int)
+
+    all_nan: np.ndarray | None = None
+    for da in arrays:
+        other = [d for d in da.dims if d != "dayofyear"]
+        nan_da = da.isnull().all(dim=other) if other else da.isnull()
+        nan_doy = np.asarray(nan_da.values, dtype=bool)
+        all_nan = nan_doy if all_nan is None else all_nan & nan_doy
+    assert all_nan is not None
+    return np.asarray(threshold["dayofyear"].values[all_nan]).astype(int)
+
+
+def threshold_year_gaps(
+    threshold: xr.Dataset | xr.DataArray,
+    calendar: str,
+    var: str | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Days of a whole year on ``calendar`` for which ``threshold`` has no value.
+
+    Use it on the output of :func:`calday_quantile` to see which days of
+    year data cannot be evaluated on. The year has 366 days (leap-year
+    layout) for calendars with 29 February, 365 for "noleap" and 360 for
+    "360_day", as :func:`calday_quantile` writes them.
+
+    Parameters
+    ----------
+    threshold : xr.Dataset | xr.DataArray
+        Threshold with a ``dayofyear`` dimension.
+    calendar : str
+        CF calendar of the data the threshold was computed from.
+    var : str | None, optional
+        Variable to check when ``threshold`` is a Dataset (see
+        :func:`threshold_nan_days`).
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        Sorted days of year that are NaN at every point, and sorted days of
+        year absent from the ``dayofyear`` coordinate (e.g. from one season
+        of "noleap" or "360_day" data). Both are empty if the threshold
+        covers the whole year.
+
+    Raises
+    ------
+    ValueError
+        If ``calendar`` is unknown.
+    """
+    if calendar not in _THRESHOLD_DAYS_FOR_CALENDAR:
+        raise ValueError(
+            f"Unknown calendar {calendar!r}; expected one of "
+            f"{sorted(_THRESHOLD_DAYS_FOR_CALENDAR)}."
+        )
+    if "dayofyear" not in threshold.dims:
+        return np.array([], dtype=int), np.array([], dtype=int)
+    n_year = _THRESHOLD_DAYS_FOR_CALENDAR[calendar][0]
+    present = np.asarray(threshold["dayofyear"].values)
+    absent = np.setdiff1d(np.arange(1, n_year + 1), present).astype(int)
+    return _all_nan_days(threshold, var), absent
+
+
+def match_threshold_calendar(threshold: _XarrayT, calendar: str) -> _XarrayT:
+    """
+    Convert a day-of-year threshold to suit data on ``calendar``.
+
+    Threshold files hold no time axis, so their calendar is inferred from the
+    length of ``dayofyear``, as written by :func:`calday_quantile`: 366 days
+    (leap-year layout, from calendars with 29 February or "all_leap"), 365
+    days ("noleap") or 360 days ("360_day"). If that length cannot be looked
+    up on ``calendar`` with :func:`threshold_dayofyear`, it is converted:
+
+    - to 366 days for calendars with 29 February ("standard", "julian",
+      "all_leap", ...): a 365-day threshold gets 29 February from 28
+      February, as in :func:`calday_quantile`.
+    - to 365 days for "noleap" from 360 days (366 days is already usable).
+    - to 360 days for "360_day": 29 February is dropped from a 366-day
+      threshold first.
+
+    Conversions to or from 360 days map days by fraction of the year (see
+    ``xarray.Dataset.convert_calendar`` with ``align_on="year"``), so a
+    value can move by up to 3 days from its calendar date. Thresholds without
+    a ``dayofyear`` dimension are returned unchanged, as are thresholds that
+    do not cover a whole year (e.g. computed by :func:`calday_quantile` from
+    one season of "noleap" or "360_day" data), whose calendar cannot be
+    inferred; a warning is printed for the latter.
+
+    Parameters
+    ----------
+    threshold : xr.Dataset | xr.DataArray
+        Threshold with a ``dayofyear`` dimension numbered 1 to its length.
+    calendar : str
+        CF calendar of the data the threshold is applied to.
+
+    Returns
+    -------
+    xr.Dataset | xr.DataArray
+        ``threshold``, converted if needed, with ``dayofyear`` numbered from 1.
+
+    Raises
+    ------
+    ValueError
+        If ``calendar`` is unknown, or ``dayofyear`` is not increasing days
+        of year within 1-366.
+    """
+    if "dayofyear" not in threshold.dims:
+        return threshold
+    if calendar not in _THRESHOLD_DAYS_FOR_CALENDAR:
+        raise ValueError(
+            f"Unknown calendar {calendar!r}; expected one of "
+            f"{sorted(_THRESHOLD_DAYS_FOR_CALENDAR)}."
+        )
+    n_src = threshold.sizes["dayofyear"]
+    doy = threshold["dayofyear"].values
+    if n_src not in _THRESHOLD_CALENDAR_BY_DAYS or not np.array_equal(
+        doy, np.arange(1, n_src + 1)
+    ):
+        if (
+            n_src > 0
+            and np.all(np.diff(doy) > 0)
+            and doy[0] >= 1
+            and doy[-1] <= max(_THRESHOLD_CALENDAR_BY_DAYS)
+        ):
+            # A threshold computed from part of the year (e.g. one season of
+            # "noleap" or "360_day" data) holds only those days, so its
+            # calendar cannot be inferred: use it as it is.
+            print(
+                f"WARNING: threshold covers only days of year {doy[0]}-{doy[-1]} "
+                f"({n_src} days), so its calendar cannot be checked against "
+                f"the {calendar!r} calendar of the data; using it unchanged."
+            )
+            return threshold
+        raise ValueError(
+            "Threshold dayofyear must be increasing days of year within "
+            f"1-{max(_THRESHOLD_CALENDAR_BY_DAYS)}; got {n_src} days "
+            f"from {doy[0] if n_src else None} to {doy[-1] if n_src else None}."
+        )
+    allowed = _THRESHOLD_DAYS_FOR_CALENDAR[calendar]
+    if n_src in allowed:
+        return threshold
+
+    n_target = allowed[0]
+    out = threshold
+    if n_src == 366:
+        # Drop 29 February (day 60) to get a noleap year
+        out = out.drop_sel(dayofyear=_FEB28_DOY + 1)
+        out = out.assign_coords(dayofyear=np.arange(1, 366))
+    if n_target == 360:
+        out = _resample_dayofyear(out, 360)
+    else:
+        if out.sizes["dayofyear"] == 360:
+            out = _resample_dayofyear(out, 365)
+        if n_target == 366:
+            out = _noleap_to_leap_dayofyear(out)
+    print(
+        f"Threshold converted from the {_THRESHOLD_CALENDAR_BY_DAYS[n_src]} "
+        f"calendar ({n_src} days) to {n_target} days for the {calendar!r} "
+        "calendar of the data."
+    )
+    return out
 
 
 # SPDX-FileCopyrightText: 2026 CORDEX
@@ -439,9 +696,6 @@ def ann_max_nday(
         annual_max = running.resample(time="1YE").max()
 
     return annual_max.mean(dim="time") if cmean else annual_max
-
-
-_XarrayT = TypeVar("_XarrayT", xr.Dataset, xr.DataArray)
 
 
 def _drop_nonfull_djf(

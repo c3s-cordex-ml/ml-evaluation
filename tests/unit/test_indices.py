@@ -12,6 +12,10 @@ from ml_evaluation.evaluation.indices import (
     season_quantile,
     calday_quantile,
     threshold_dayofyear,
+    match_threshold_calendar,
+    threshold_nan_days,
+    threshold_year_gaps,
+    _noleap_to_leap_dayofyear,
     ann_extrema,
     ann_freq_wrt_array,
     ann_maxspell_wrt_array,
@@ -305,6 +309,167 @@ def test_threshold_dayofyear_other_lengths_plain() -> None:
     )
     time = _daily_ds("noleap")["time"]
     xr.testing.assert_equal(threshold_dayofyear(time, thresh), time.dt.dayofyear)
+
+
+def _doy_threshold(n: int) -> xr.Dataset:
+    """Threshold whose value is its own day of year, on 2 latitudes."""
+    doy = np.arange(1, n + 1)
+    return xr.Dataset(
+        {"tas": (["dayofyear", "lat"], np.repeat(doy[:, None], 2, axis=1))},
+        coords={"dayofyear": doy, "lat": [0.0, 1.0]},
+    )
+
+
+@pytest.mark.parametrize(
+    "n_src, calendar",
+    [
+        (366, "standard"),
+        (366, "proleptic_gregorian"),
+        (366, "noleap"),
+        (365, "noleap"),
+        (366, "all_leap"),
+        (360, "360_day"),
+    ],
+)
+def test_match_threshold_calendar_unchanged(n_src: int, calendar: str) -> None:
+    """Thresholds already usable on the data calendar are returned as is."""
+    thresh = _doy_threshold(n_src)
+    assert match_threshold_calendar(thresh, calendar) is thresh
+
+
+@pytest.mark.parametrize("calendar", ["standard", "julian", "all_leap"])
+def test_match_threshold_calendar_noleap_to_leap(calendar: str) -> None:
+    """A 365-day threshold gets the 366-day layout of calday_quantile."""
+    thresh = _doy_threshold(365)
+    out = match_threshold_calendar(thresh, calendar)
+    xr.testing.assert_equal(out, _noleap_to_leap_dayofyear(thresh))
+    assert out.sizes["dayofyear"] == 366
+    assert out["tas"].sel(dayofyear=60, lat=0.0) == 59  # 29 Feb = 28 Feb
+
+
+def test_match_threshold_calendar_leap_to_360() -> None:
+    """A 366-day threshold drops 29 Feb, then is mapped by year fraction."""
+    out = match_threshold_calendar(_doy_threshold(366), "360_day")
+    assert out.sizes["dayofyear"] == 360
+    np.testing.assert_array_equal(out["dayofyear"], np.arange(1, 361))
+    vals = out["tas"].sel(lat=0.0).values
+    assert 60 not in vals  # 29 February dropped
+    assert vals[0] == 1 and vals[-1] == 366
+    assert np.all(np.diff(vals) >= 1)  # dates kept in order, none repeated
+
+
+def test_match_threshold_calendar_360_to_standard() -> None:
+    """A 360-day threshold is spread over 365 days, then given 29 February."""
+    out = match_threshold_calendar(_doy_threshold(360), "standard")
+    assert out.sizes["dayofyear"] == 366
+    vals = out["tas"].sel(lat=0.0).values
+    assert vals[0] == 1 and vals[-1] == 360
+    assert set(vals) == set(range(1, 361))  # every source day used
+    assert np.all(np.diff(vals) >= 0)
+
+
+def test_match_threshold_calendar_lookup_on_360_day_data() -> None:
+    """A standard-calendar threshold converted to 360_day is looked up on every date."""
+    time = _daily_ds("360_day")["time"]
+    out = match_threshold_calendar(_doy_threshold(366), "360_day")
+    looked_up = out.sel(dayofyear=threshold_dayofyear(time, out))
+    assert looked_up.sizes["time"] == time.sizes["time"]
+
+
+def test_match_threshold_calendar_no_dayofyear() -> None:
+    """Thresholds without a dayofyear dimension are unchanged."""
+    thresh = xr.Dataset({"tas": ("lat", [1.0, 2.0])}, coords={"lat": [0.0, 1.0]})
+    assert match_threshold_calendar(thresh, "360_day") is thresh
+
+
+def test_match_threshold_calendar_errors() -> None:
+    """Unknown calendars and threshold lengths are rejected."""
+    with pytest.raises(ValueError, match="Unknown calendar"):
+        match_threshold_calendar(_doy_threshold(365), "not_a_calendar")
+    bad = _doy_threshold(3).assign_coords(dayofyear=[1, 400, 401])
+    with pytest.raises(ValueError, match="increasing days of year"):
+        match_threshold_calendar(bad, "standard")
+
+
+@pytest.mark.parametrize("calendar", ["noleap", "360_day"])
+def test_match_threshold_calendar_partial_year_unchanged(
+    calendar: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A threshold from one season of data is used as it is, with a warning."""
+    ds = _daily_ds(calendar, start="2000-06-01", end="2001-08-30")
+    thresh = calday_quantile(ds.sel(time=ds["time"].dt.season == "JJA"), "tas", 0.9)
+    assert thresh.sizes["dayofyear"] < 360
+    for data_calendar in (calendar, "standard"):
+        assert match_threshold_calendar(thresh, data_calendar) is thresh
+        assert "cannot be checked" in capsys.readouterr().out
+
+
+def test_threshold_nan_days() -> None:
+    """Only days NaN over the whole grid and needed by the data are reported."""
+    thresh = _doy_threshold(366).astype(float)
+    thresh["tas"].loc[dict(dayofyear=[10, 11, 200])] = np.nan  # whole grid
+    thresh["tas"].loc[dict(dayofyear=20, lat=0.0)] = np.nan  # one point only
+    thresh["tas"].loc[dict(dayofyear=300)] = np.nan  # not needed below
+
+    time = _daily_ds("standard", start="2001-01-01", end="2001-08-31")["time"]
+    days, n_steps = threshold_nan_days(thresh, time, var="tas")
+    # 2001 is not a leap year: 19 July (doy 200 in 2001) is looked up as 201,
+    # so threshold day 200 (18 July) is needed by 18 July only
+    np.testing.assert_array_equal(days, [10, 11, 200])
+    assert n_steps == 3
+
+    full = _doy_threshold(366)
+    days, n_steps = threshold_nan_days(full, time, var="tas")
+    assert days.size == 0 and n_steps == 0
+
+
+def test_threshold_nan_days_members() -> None:
+    """With members, a day counts only if it is NaN for every member."""
+    thresh = (
+        _doy_threshold(365).astype(float).expand_dims(member=[0, 1]).copy(deep=True)
+    )
+    thresh["tas"].loc[dict(dayofyear=5)] = np.nan
+    thresh["tas"].loc[dict(dayofyear=6, member=0)] = np.nan
+    time = _daily_ds("noleap", start="2001-01-01", end="2001-01-31")["time"]
+    days, n_steps = threshold_nan_days(thresh, time, var="tas")
+    np.testing.assert_array_equal(days, [5])
+    assert n_steps == 1
+
+
+@pytest.mark.parametrize(
+    "calendar, nan_days, absent",
+    [
+        # Leap-day calendar: padded to 366 days, outside JJA is NaN
+        ("standard", np.r_[1:153, 245:367], np.array([], dtype=int)),
+        # Other calendars: only the days in the data are written
+        ("noleap", np.array([], dtype=int), np.r_[1:152, 244:366]),
+        ("360_day", np.array([], dtype=int), np.r_[1:151, 241:361]),
+    ],
+)
+def test_threshold_year_gaps_one_season(
+    calendar: str, nan_days: np.ndarray, absent: np.ndarray
+) -> None:
+    """A threshold from JJA data reports the rest of the year as NaN or absent."""
+    ds = _daily_ds(calendar, start="2000-01-01", end="2001-12-30")
+    thresh = calday_quantile(ds.sel(time=ds["time"].dt.season == "JJA"), "tas", 0.9)
+    got_nan, got_absent = threshold_year_gaps(thresh, calendar, var="tas")
+    np.testing.assert_array_equal(got_nan, nan_days)
+    np.testing.assert_array_equal(got_absent, absent)
+
+
+@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day"])
+def test_threshold_year_gaps_whole_year(calendar: str) -> None:
+    """A threshold from whole years has no gaps."""
+    end = "2001-12-30" if calendar == "360_day" else "2001-12-31"
+    thresh = calday_quantile(_daily_ds(calendar, end=end), "tas", 0.9)
+    got_nan, got_absent = threshold_year_gaps(thresh, calendar, var="tas")
+    assert got_nan.size == 0 and got_absent.size == 0
+
+
+def test_threshold_year_gaps_unknown_calendar() -> None:
+    """Unknown calendars are rejected."""
+    with pytest.raises(ValueError, match="Unknown calendar"):
+        threshold_year_gaps(_doy_threshold(365), "not_a_calendar")
 
 
 def test_season_quantile_members() -> None:

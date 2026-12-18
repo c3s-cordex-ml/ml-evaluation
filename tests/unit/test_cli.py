@@ -872,3 +872,175 @@ def test_cli_calendar_day_workflow(
     assert result_e.exit_code == 0
     assert "Using dask" in result_e.output
     assert os.path.exists(f"{output_prefix}_metrics_cdextremes.zarr")
+
+
+def _daily_calendar_nc(
+    path: pathlib.Path, calendar: str, start: str, end: str, offset: float = 0.0
+) -> str:
+    """Write a small daily tasmax file on ``calendar`` and return its path."""
+    times = xr.date_range(start, end, freq="D", calendar=calendar, use_cftime=True)
+    rng = np.random.default_rng(3)
+    data = 290.0 + 10.0 * rng.random((len(times), 2, 2)) + offset
+    xr.Dataset(
+        {"tasmax": (["time", "lat", "lon"], data)},
+        coords={"time": times, "lat": [45.0, 46.0], "lon": [10.0, 11.0]},
+    ).to_netcdf(path)
+    return str(path)
+
+
+def test_cli_cdextremes_converts_threshold_calendar(tmp_path: pathlib.Path) -> None:
+    """
+    Thresholds from standard-calendar data are converted for 360_day data.
+
+    cdquantiles on "standard" data gives 366-day thresholds; cdextremes on
+    "360_day" data converts them to 360 days instead of failing to look up
+    (or misplacing) days of year.
+    """
+    std = _daily_calendar_nc(
+        tmp_path / "std.nc", "standard", "2000-01-01", "2001-12-31"
+    )
+    x0 = _daily_calendar_nc(tmp_path / "x0.nc", "360_day", "2000-01-01", "2001-12-30")
+    x1 = _daily_calendar_nc(
+        tmp_path / "x1.nc", "360_day", "2000-01-01", "2001-12-30", offset=0.5
+    )
+    thresh_dir = str(tmp_path / "thresh")
+    os.makedirs(thresh_dir, exist_ok=True)
+
+    runner = CliRunner()
+    result_q = runner.invoke(
+        main,
+        ["cdquantiles", "--x0", std, "--var", "tasmax", "--output", thresh_dir],
+    )
+    assert result_q.exit_code == 0, result_q.output
+    with xr.open_dataset(os.path.join(thresh_dir, "quantile_var90p.nc")) as ds:
+        assert ds.sizes["dayofyear"] == 366
+
+    output_prefix = str(tmp_path / "eval_cal")
+    result_e = runner.invoke(
+        main,
+        [
+            "cdextremes",
+            "--x0",
+            x0,
+            "--x1",
+            x1,
+            "--var",
+            "tasmax",
+            "--output",
+            output_prefix,
+            "--thresh-path-90p",
+            os.path.join(thresh_dir, "quantile_var90p.nc"),
+            "--thresh-path-10p",
+            os.path.join(thresh_dir, "quantile_var10p.nc"),
+        ],
+    )
+    assert result_e.exit_code == 0, result_e.output
+    assert "'360_day' calendar" in result_e.output
+    metrics = xr.open_zarr(f"{output_prefix}_metrics_cdextremes.zarr")
+    assert len(metrics.data_vars) > 0
+
+
+def test_cli_cdextremes_warns_nan_threshold_days(tmp_path: pathlib.Path) -> None:
+    """
+    Thresholds from one season warn when the data needs the other days.
+
+    cdquantiles on June-August "standard" data gives a 366-day threshold that
+    is NaN outside those months; cdextremes on whole-year data warns about
+    them, but not when restricted to JJA.
+    """
+    jja = _daily_calendar_nc(
+        tmp_path / "jja.nc", "standard", "2000-01-01", "2001-12-31"
+    )
+    with xr.open_dataset(jja) as ds:
+        ds = ds.load()
+    jja_path = tmp_path / "jja_only.nc"
+    ds.sel(time=ds["time"].dt.season == "JJA").to_netcdf(jja_path)
+    x0 = _daily_calendar_nc(tmp_path / "x0.nc", "standard", "2000-01-01", "2001-12-31")
+    x1 = _daily_calendar_nc(
+        tmp_path / "x1.nc", "standard", "2000-01-01", "2001-12-31", offset=0.5
+    )
+    thresh_dir = str(tmp_path / "thresh")
+    os.makedirs(thresh_dir, exist_ok=True)
+
+    runner = CliRunner()
+    result_q = runner.invoke(
+        main,
+        [
+            "cdquantiles",
+            "--x0",
+            str(jja_path),
+            "--var",
+            "tasmax",
+            "--output",
+            thresh_dir,
+        ],
+    )
+    assert result_q.exit_code == 0, result_q.output
+    for label in ("90p", "10p"):
+        assert (
+            f"WARNING: the {label} threshold is NaN over the whole grid on 274 "
+            "days of year (dayofyear 1-152, 245-366)"
+        ) in result_q.output
+
+    def run(extra: list[str], name: str) -> str:
+        result = runner.invoke(
+            main,
+            [
+                "cdextremes",
+                "--x0",
+                x0,
+                "--x1",
+                x1,
+                "--var",
+                "tasmax",
+                "--output",
+                str(tmp_path / name),
+                "--thresh-path-90p",
+                os.path.join(thresh_dir, "quantile_var90p.nc"),
+                "--thresh-path-10p",
+                os.path.join(thresh_dir, "quantile_var10p.nc"),
+                *extra,
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    out = run([], "eval_ann")
+    for label in ("target 90p", "pred 90p", "target 10p", "pred 10p"):
+        assert f"WARNING: the {label} threshold is NaN over the whole grid" in out
+    # Leap-year numbering: JJA is days 153-244, so 1-152 and 245-366 are NaN
+    assert "dayofyear 1-152, 245-366" in out
+
+    out_jja = run(["--season", "JJA"], "eval_jja")
+    assert "NaN over the whole grid" not in out_jja
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_cli_cdquantiles_warns_year_gaps(
+    tmp_path: pathlib.Path, use_dask: bool
+) -> None:
+    """cdquantiles warns about days missing from one season of noleap data only."""
+    full = _daily_calendar_nc(
+        tmp_path / "full.nc", "noleap", "2000-01-01", "2001-12-31"
+    )
+    with xr.open_dataset(full) as ds:
+        ds = ds.load()
+    jja_path = tmp_path / "jja.nc"
+    ds.sel(time=ds["time"].dt.season == "JJA").to_netcdf(jja_path)
+
+    runner = CliRunner()
+    dask_args = ["--use-dask", "True"] if use_dask else []
+    for x0, expect_warning in ((str(jja_path), True), (full, False)):
+        thresh_dir = str(tmp_path / f"thresh_{expect_warning}")
+        os.makedirs(thresh_dir, exist_ok=True)
+        result = runner.invoke(
+            main,
+            ["cdquantiles", "--x0", x0, "--var", "tasmax", "--output", thresh_dir]
+            + dask_args,
+        )
+        assert result.exit_code == 0, result.output
+        warned = (
+            "has no values for 273 days of year (dayofyear 1-151, 244-365)"
+            in result.output
+        )
+        assert warned == expect_warning, result.output
