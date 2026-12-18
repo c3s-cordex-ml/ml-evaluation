@@ -2929,25 +2929,25 @@ def cdquantiles(
         else:
             click.echo("Computing a separate threshold field per member")
 
-    # Compute Bias of freq gt 90th cal_day percentile: field
-    click.echo("Computing Target 90th cal_day percentile: field... SLOW...")
+    # Compute 90th cal_day percentile: field
+    click.echo("Computing 90th cal_day percentile: field... SLOW...")
 
     var_quantile = indices.calday_quantile(
         x0_ds, var=var, q=0.9, padding=2, pool_dim=pool_dim
     )
     var90p_quantile_path = _get_output_path(output, "quantile_var90p.nc")
     write_netcdf(var_quantile, var90p_quantile_path, var=var)
-    click.echo(f"Saved Target 90th cal_day percentile to {var90p_quantile_path}")
+    click.echo(f"Saved 90th cal_day percentile to {var90p_quantile_path}")
 
-    # Compute time Bias of freq timesteps lt 10th cal_day percentile: field
-    click.echo("Computing Target 10th cal_day percentile: field... SLOW...")
+    # Compute 10th cal_day percentile: field
+    click.echo("Computing 10th cal_day percentile: field... SLOW...")
 
     var_quantile = indices.calday_quantile(
         x0_ds, var=var, q=0.1, padding=2, pool_dim=pool_dim
     )
     var10p_quantile_path = _get_output_path(output, "quantile_var10p.nc")
     write_netcdf(var_quantile, var10p_quantile_path, var=var)
-    click.echo(f"Saved Target 10th cal_day percentile to {var10p_quantile_path}")
+    click.echo(f"Saved 10th cal_day percentile to {var10p_quantile_path}")
 
 
 @main.command()
