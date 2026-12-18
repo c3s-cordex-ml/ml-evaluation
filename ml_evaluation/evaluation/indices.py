@@ -168,7 +168,10 @@ def calday_quantile(
     Compute a calendar-day quantile using a moving day-window.
 
     For each day of year, the quantile is taken over all years and over a
-    window of +/- ``padding`` days around that day.
+    window of +/- ``padding`` days around that day. The window follows the
+    dates: days missing from ``x`` (gaps, or before the first and after the
+    last time step) add nothing to it, and it does not wrap from the end of
+    the record to the start.
 
     If ``x`` is on a calendar with leap days ("standard", "gregorian",
     "proleptic_gregorian", "julian"), 29 February is dropped and the
@@ -207,6 +210,14 @@ def calday_quantile(
         x = x.convert_calendar("noleap")
 
     da = x[[var]]
+    # The day-window is built by shifting along the time axis by position, so
+    # missing days (e.g. a dropped month, or the months between seasons) are
+    # filled with NaN first, and ``padding`` NaN days are added at each end so
+    # the shift cannot wrap the last days of the record onto the first.
+    # Otherwise the window would take days far from the target day. Only the
+    # original time steps are kept afterwards, so thresholds are still only
+    # computed for days with data.
+    da_full = _fill_daily_gaps(da, pad=padding)
     # Private name for the day-window dimension so it cannot clash with an
     # existing ensemble "member" dimension (which is kept, giving per-member
     # thresholds).
@@ -214,7 +225,9 @@ def calday_quantile(
     n_window = padding * 2 + 1
     center = n_window // 2  # = 2
     shifts = [i - center for i in range(n_window)]  # [-2, -1, 0, 1, 2]
-    windows = [da.roll(time=s, roll_coords=False) for s in shifts]
+    windows = [
+        da_full.roll(time=s, roll_coords=False).sel(time=da["time"]) for s in shifts
+    ]
     da_windows = xr.concat(windows, dim=window_dim)
 
     quantile_dims = [window_dim, "time"]
@@ -241,6 +254,40 @@ def calday_quantile(
 
 
 _XarrayT = TypeVar("_XarrayT", xr.Dataset, xr.DataArray)
+
+
+def _fill_daily_gaps(x: _XarrayT, pad: int = 0) -> _XarrayT:
+    """
+    Reindex ``x`` onto a continuous daily time axis, filling missing days with NaN.
+
+    The axis runs, on ``x``'s own calendar, from ``pad`` days before its
+    first time step to ``pad`` days after its last. If ``x`` already has
+    every day of that axis, it is returned unchanged. If its time steps do
+    not all fall on that daily axis (e.g. not daily data, or times of day
+    that vary), a warning is printed and ``x`` is returned unchanged.
+    """
+    time = x.indexes["time"]
+    if time.size == 0:
+        return x
+    use_cftime = isinstance(time, xr.CFTimeIndex)
+    full = xr.date_range(
+        start=time[0] - timedelta(days=pad),
+        end=time[-1] + timedelta(days=pad),
+        freq="D",
+        calendar=str(x["time"].dt.calendar),
+        use_cftime=use_cftime,
+    )
+    if full.size == time.size:
+        return x
+    if not time.isin(full).all():
+        print(
+            "WARNING: the time axis is not on a regular daily grid, so missing "
+            "days are not filled; the day-window may reach across gaps and "
+            "wrap from the end of the record to the start."
+        )
+        return x
+    return x.reindex(time=full)
+
 
 # Day of year of 28 February
 _FEB28_DOY: int = 59

@@ -267,13 +267,56 @@ def test_calday_quantile_standard_drops_feb29() -> None:
     )
 
     # Dec 31 uses every year, not just leap years: +/-2 days around Dec 31
-    # (wrapping onto the start of the record for the last two days)
+    # (not wrapping onto the start of the record for the last Dec 31)
     noleap = ds.convert_calendar("noleap")["tas"].values[:, 0]
     dec31 = np.where(ds.convert_calendar("noleap")["time"].dt.dayofyear == 365)[0]
-    idx = np.concatenate([(dec31 + s) % len(noleap) for s in range(-2, 3)])
+    idx = np.concatenate([dec31 + s for s in range(-2, 3)])
+    idx = idx[idx < len(noleap)]
     np.testing.assert_allclose(
         res.sel(dayofyear=366).values[0], np.quantile(noleap[idx], 0.9)
     )
+
+
+@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day"])
+def test_calday_quantile_window_does_not_bridge_gaps(calendar: str) -> None:
+    """A missing month is NaN-filled, so the day-window stops at the gap."""
+    ds = _daily_ds(calendar)
+    # Value = month, so any day borrowed from across the gap shows up
+    ds["tas"] = ds["time"].dt.month.astype(float).broadcast_like(ds["tas"])
+    gappy = ds.sel(time=ds["time"].dt.month != 2)
+
+    hi = calday_quantile(gappy, "tas", q=1.0)["tas"].isel(lat=0)
+    lo = calday_quantile(gappy, "tas", q=0.0)["tas"].isel(lat=0)
+
+    jan_end = 30 if calendar == "360_day" else 31
+    mar1 = 60 if calendar == "noleap" else 61
+    # Last day of January only sees January; 1 March only sees March
+    assert float(hi.sel(dayofyear=jan_end)) == 1.0
+    assert float(lo.sel(dayofyear=mar1)) == 3.0
+    # The window reaches no further than 2 days: 3 Jan / 28 Feb unaffected
+    assert float(lo.sel(dayofyear=jan_end)) == 1.0
+    assert float(hi.sel(dayofyear=mar1)) == 3.0
+    # February has no threshold: NaN on a 366-day layout, else absent
+    feb = hi.reindex(dayofyear=np.arange(jan_end + 1, mar1))
+    assert feb.isnull().all()
+
+
+@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day"])
+def test_calday_quantile_window_does_not_wrap(calendar: str) -> None:
+    """The record's last days do not borrow its first days, nor the reverse."""
+    # Record ends on 30 Nov: wrapping would put January next to it
+    ds = _daily_ds(calendar, end="2003-11-30")
+    ds["tas"] = ds["time"].dt.month.astype(float).broadcast_like(ds["tas"])
+
+    hi = calday_quantile(ds, "tas", q=1.0)["tas"].isel(lat=0)
+    lo = calday_quantile(ds, "tas", q=0.0)["tas"].isel(lat=0)
+
+    jan1, nov30 = 1, {"standard": 335, "noleap": 334, "360_day": 330}[calendar]
+    # 30 Nov only sees November (+ early Dec of earlier years), never January
+    assert float(lo.sel(dayofyear=nov30)) == 11.0
+    # 1 Jan sees January and late December of earlier years, never November
+    assert float(lo.sel(dayofyear=jan1)) == 1.0
+    assert float(hi.sel(dayofyear=jan1)) == 12.0
 
 
 @pytest.mark.parametrize("calendar, n_doy", [("noleap", 365), ("360_day", 360)])
