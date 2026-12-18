@@ -11,6 +11,7 @@ from ml_evaluation.evaluation.indices import (
     mean,
     season_quantile,
     calday_quantile,
+    threshold_dayofyear,
     ann_extrema,
     ann_freq_wrt_array,
     ann_maxspell_wrt_array,
@@ -230,6 +231,80 @@ def test_calday_quantile_members() -> None:
     idx = np.concatenate([np.where(doy3)[0] + s for s in range(-2, 3)])
     expected = np.quantile(data[:, idx, 0, 0], 0.9)
     np.testing.assert_allclose(pooled["tasmax"].sel(dayofyear=3).values[0, 0], expected)
+
+
+def _daily_ds(calendar: str, start: str = "2000-01-01", end: str = "2003-12-30"):
+    times = xr.date_range(start, end, freq="D", calendar=calendar, use_cftime=True)
+    rng = np.random.default_rng(1)
+    return xr.Dataset(
+        {"tas": (["time", "lat"], rng.random((len(times), 2)))},
+        coords={"time": times, "lat": [0.0, 1.0]},
+    )
+
+
+def test_calday_quantile_standard_drops_feb29() -> None:
+    """Standard calendar: quantiles on a noleap year, 29 Feb copied from 28 Feb."""
+    ds = _daily_ds("standard", end="2003-12-31")
+    res = calday_quantile(ds, "tas", q=0.9)["tas"]
+    ref = calday_quantile(ds.convert_calendar("noleap"), "tas", q=0.9)["tas"]
+
+    assert res.sizes["dayofyear"] == 366
+    np.testing.assert_array_equal(res["dayofyear"], np.arange(1, 367))
+    # Up to 28 Feb unchanged, 29 Feb = 28 Feb, then shifted by one day
+    xr.testing.assert_equal(
+        res.sel(dayofyear=slice(1, 59)), ref.sel(dayofyear=slice(1, 59))
+    )
+    xr.testing.assert_equal(
+        res.sel(dayofyear=60, drop=True), ref.sel(dayofyear=59, drop=True)
+    )
+    np.testing.assert_array_equal(
+        res.sel(dayofyear=slice(61, 366)).values,
+        ref.sel(dayofyear=slice(60, 365)).values,
+    )
+
+    # Dec 31 uses every year, not just leap years: +/-2 days around Dec 31
+    # (wrapping onto the start of the record for the last two days)
+    noleap = ds.convert_calendar("noleap")["tas"].values[:, 0]
+    dec31 = np.where(ds.convert_calendar("noleap")["time"].dt.dayofyear == 365)[0]
+    idx = np.concatenate([(dec31 + s) % len(noleap) for s in range(-2, 3)])
+    np.testing.assert_allclose(
+        res.sel(dayofyear=366).values[0], np.quantile(noleap[idx], 0.9)
+    )
+
+
+@pytest.mark.parametrize("calendar, n_doy", [("noleap", 365), ("360_day", 360)])
+def test_calday_quantile_other_calendars_unchanged(calendar: str, n_doy: int) -> None:
+    """Calendars without leap days are not converted."""
+    res = calday_quantile(_daily_ds(calendar), "tas", q=0.9)
+    assert res.sizes["dayofyear"] == n_doy
+
+
+@pytest.mark.parametrize("calendar", ["standard", "noleap"])
+def test_threshold_dayofyear_matches_calendar_dates(calendar: str) -> None:
+    """A 366-day threshold is looked up by calendar date in any year."""
+    thresh = xr.DataArray(
+        np.arange(1, 367), dims="dayofyear", coords={"dayofyear": np.arange(1, 367)}
+    )
+    time = _daily_ds(calendar)["time"]
+    looked_up = thresh.sel(dayofyear=threshold_dayofyear(time, thresh))
+
+    # Expected: the day of year the same date has in leap year 2000
+    expected = [
+        xr.date_range(
+            f"2000-{m:02d}-{d:02d}", periods=1, calendar="standard", use_cftime=True
+        )[0].dayofyr
+        for m, d in zip(time.dt.month.values, time.dt.day.values)
+    ]
+    np.testing.assert_array_equal(looked_up.values, expected)
+
+
+def test_threshold_dayofyear_other_lengths_plain() -> None:
+    """Thresholds not of length 366 use the plain day of year."""
+    thresh = xr.DataArray(
+        np.zeros(365), dims="dayofyear", coords={"dayofyear": np.arange(1, 366)}
+    )
+    time = _daily_ds("noleap")["time"]
+    xr.testing.assert_equal(threshold_dayofyear(time, thresh), time.dt.dayofyear)
 
 
 def test_season_quantile_members() -> None:

@@ -16,7 +16,7 @@ from typing import TypeVar
 import numpy as np
 import xarray as xr
 
-from ml_evaluation.transformations import spatial_dims
+from ml_evaluation.transformations import LEAP_DAY_CALENDARS, spatial_dims
 
 from ml_evaluation.evaluation.utils import (
     filter_by_monthseason,
@@ -170,6 +170,16 @@ def calday_quantile(
     For each day of year, the quantile is taken over all years and over a
     window of +/- ``padding`` days around that day.
 
+    If ``x`` is on a calendar with leap days ("standard", "gregorian",
+    "proleptic_gregorian", "julian"), 29 February is dropped and the
+    quantiles are computed on a 365-day ("noleap") year, so every day of year
+    has the same sample size and the same calendar date in every year. The
+    result is then put back on a 366-day leap-year layout, with 29 February
+    (day 60) given the 28 February value. Look it up on a time axis with
+    :func:`threshold_dayofyear`, which maps 1 March to 31 December of
+    non-leap years onto days 61-366. Other calendars ("noleap", "360_day",
+    "all_leap", ...) are used as they are.
+
     Parameters
     ----------
     x : xr.Dataset
@@ -189,8 +199,13 @@ def calday_quantile(
     Returns
     -------
     xr.Dataset
-        Quantile field with a ``dayofyear`` dimension.
+        Quantile field with a ``dayofyear`` dimension: 1-366 for calendars
+        with leap days, else the length of the input calendar's year.
     """
+    has_leap_days = str(x["time"].dt.calendar) in LEAP_DAY_CALENDARS
+    if has_leap_days:
+        x = x.convert_calendar("noleap")
+
     da = x[[var]]
     # Private name for the day-window dimension so it cannot clash with an
     # existing ensemble "member" dimension (which is kept, giving per-member
@@ -220,7 +235,61 @@ def calday_quantile(
 
     if "quantile" in result.dims:
         result = result.sel(quantile=q)
+    if has_leap_days:
+        result = _noleap_to_leap_dayofyear(result)
     return result
+
+
+# Day of year of 28 February
+_FEB28_DOY: int = 59
+
+
+def _noleap_to_leap_dayofyear(result: xr.Dataset) -> xr.Dataset:
+    """
+    Put a 365-day ("noleap") day-of-year field onto a 366-day leap-year layout.
+
+    Days 1-59 (to 28 February) are kept, 29 February (day 60) takes the
+    28 February value and days 60-365 move to 61-366. Days with no data
+    (input shorter than a year) are NaN, so the result always has 366 days.
+    """
+    leap_doy = np.arange(1, 367)
+    noleap_doy = np.where(
+        leap_doy <= _FEB28_DOY + 1, np.minimum(leap_doy, _FEB28_DOY), leap_doy - 1
+    )
+    out = result.reindex(dayofyear=noleap_doy)
+    return out.assign_coords(dayofyear=leap_doy)
+
+
+def threshold_dayofyear(
+    time: xr.DataArray, threshold: xr.Dataset | xr.DataArray
+) -> xr.DataArray:
+    """
+    Day of year of each time step, for looking up a day-of-year threshold.
+
+    A threshold with 366 days of year from :func:`calday_quantile` is laid
+    out as a leap year. Days from 1 March onwards in years without 29
+    February (non-leap years, and every year of a "noleap" calendar) are
+    therefore moved up by one, so that each date gets the threshold of the
+    same calendar date. Any other threshold is looked up by the plain day of
+    year.
+
+    Parameters
+    ----------
+    time : xr.DataArray
+        Time coordinate of the data.
+    threshold : xr.Dataset | xr.DataArray
+        Threshold with a ``dayofyear`` dimension.
+
+    Returns
+    -------
+    xr.DataArray
+        Day of year along ``time``, to pass to ``threshold.sel(dayofyear=...)``.
+    """
+    doy = time.dt.dayofyear
+    if threshold.sizes["dayofyear"] != 366:
+        return doy
+    shift = (doy > _FEB28_DOY) & ~time.dt.is_leap_year
+    return doy + shift.astype(doy.dtype)
 
 
 # SPDX-FileCopyrightText: 2026 CORDEX
@@ -468,7 +537,9 @@ def _resolve_event_condition(
         sdims = spatial_dims(da, var)
         _validate_threshold_spatial_shape(da, threshold, sdims)
         if set(threshold.dims) - set(sdims):
-            threshold_new = threshold.sel(dayofyear=da["time"].dt.dayofyear)
+            threshold_new = threshold.sel(
+                dayofyear=threshold_dayofyear(da["time"], threshold)
+            )
 
     if relation not in _RELATION_OPS:
         print(f"WARNING: relation='{relation}' not in list: ")
@@ -809,7 +880,7 @@ def _resolve_sum_threshold(
     sdims = spatial_dims(x_filtered, var)
     _validate_threshold_spatial_shape(da, thresh_da, sdims)
     if "dayofyear" in thresh_da.dims:
-        return thresh_da.sel(dayofyear=da["time"].dt.dayofyear)
+        return thresh_da.sel(dayofyear=threshold_dayofyear(da["time"], thresh_da))
     return thresh_da
 
 
