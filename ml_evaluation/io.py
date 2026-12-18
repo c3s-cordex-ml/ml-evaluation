@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import glob
 import os
+import warnings
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,7 +14,7 @@ import xarray as xr
 
 from ml_evaluation.metadata import apply_cf_metadata
 from ml_evaluation.signature import sign_artifact
-from ml_evaluation.transformations import align_calendar
+from ml_evaluation.transformations import relabel_missing_leap_days
 
 dask_default_params: dict[str, Any] = dict(
     n_workers=4, threads_per_worker=1, memory_limit="4GiB"
@@ -81,15 +83,18 @@ def get_output_path(base: str, suffix: str) -> str:
 
 def load_dataset(
     path: str,
-    align_leap_days: str | None = None,
     chunks: str | dict[str, int] | None = None,
 ) -> xr.Dataset:
     """
     Load one or several NetCDF files into an xarray Dataset.
 
-    Reads a NetCDF dataset from the specified file path and optionally
-    aligns the dataset to a standard calendar by ensuring February 29th
-    is present and filled in leap years.
+    Reads a NetCDF dataset from the specified file path. A dataset labelled
+    with a leap-day calendar (e.g. "standard") but holding no 29 February is
+    relabelled "noleap" (see
+    :func:`ml_evaluation.transformations.relabel_missing_leap_days`). Other
+    calendars are not changed here:
+    :func:`ml_evaluation.transformations.align_dims` converts a reference and
+    a prediction to a common calendar.
 
     If ``path`` contains glob wildcards (``*``, ``?`` or ``[``), all matching
     files are opened with ``xr.open_mfdataset``, concatenated along ``time``
@@ -102,10 +107,6 @@ def load_dataset(
     path : str
         The absolute or relative path to the NetCDF file, or a glob pattern
         matching several NetCDF files.
-    align_leap_days : str | None
-        Whether to align the calendar by filling missing leap days (default is None).
-        "fill" : fill using February 28th
-        "remove" : remove February 29th
     chunks : str | dict[str, int] | None, optional
         Chunk sizes to use for Dask chunking (default is None).
 
@@ -143,8 +144,76 @@ def load_dataset(
             )
     else:
         dataset = xr.open_dataset(path, chunks=chunks)
-    dataset = align_calendar(dataset, align_leap_days=align_leap_days)
+    dataset = relabel_missing_leap_days(dataset, source=path)
+    warn_incomplete_years(dataset, source=path)
     return dataset
+
+
+def incomplete_years(dataset: xr.Dataset) -> dict[int, tuple[Any, Any]]:
+    """
+    Find calendar years that the time axis does not cover from start to end.
+
+    A year is complete when its first time step falls on its first day
+    (1 January) and its last time step falls on its last day (31 December, or
+    30 December in a 360-day calendar). Gaps inside a year are not checked.
+
+    Parameters
+    ----------
+    dataset : xr.Dataset
+        Dataset with a decoded ``time`` coordinate.
+
+    Returns
+    -------
+    dict[int, tuple[Any, Any]]
+        Incomplete years mapped to their first and last time steps. Empty if
+        every year is complete or there is no ``time`` index.
+    """
+    if "time" not in dataset.indexes or dataset.sizes["time"] == 0:
+        return {}
+    times = dataset.indexes["time"]
+    if not hasattr(times, "year"):  # time not decoded as dates
+        return {}
+    one_day = timedelta(days=1)
+    result: dict[int, tuple[Any, Any]] = {}
+    for year in sorted(set(times.year)):
+        in_year = times[times.year == year]
+        first, last = in_year.min(), in_year.max()
+        starts = (first - one_day).year != year
+        ends = (last + one_day).year != year
+        if not (starts and ends):
+            result[int(year)] = (first, last)
+    return result
+
+
+def warn_incomplete_years(dataset: xr.Dataset, source: str = "dataset") -> None:
+    """
+    Warn when the time axis contains incomplete calendar years.
+
+    Annual indices (annual extremes, counts, interannual variability, ...)
+    treat every calendar year present as a full year, so a partial year is
+    weighted like a full one and biases them.
+
+    Parameters
+    ----------
+    dataset : xr.Dataset
+        Dataset with a decoded ``time`` coordinate.
+    source : str, default "dataset"
+        Name of the data source used in the warning message.
+    """
+    partial = incomplete_years(dataset)
+    if not partial:
+        return
+    details = ", ".join(
+        f"{year} ({first.strftime('%Y-%m-%d')} to {last.strftime('%Y-%m-%d')})"
+        for year, (first, last) in partial.items()
+    )
+    warnings.warn(
+        f"{source} contains incomplete calendar years: {details}. Annual "
+        "indices count these as full years, which biases them; consider "
+        "restricting the data to whole years.",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def prepare_diagnostics(

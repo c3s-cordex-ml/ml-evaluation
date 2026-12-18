@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import warnings
+from typing import Literal, cast
 
-import numpy as np
-import xarray as xr
-import pandas as pd
 import cftime
+import numpy as np
+import pandas as pd
+import xarray as xr
 
 
 # Horizontal dimension names, most specific convention first. A regular grid
@@ -100,61 +101,217 @@ def spatial_dims_present(
         return ()
 
 
-def align_calendar(
-    dataset: xr.Dataset, align_leap_days: str | None = None
+# Mean days per year of each CF calendar, used to pick the calendar both
+# datasets are converted to. Calendars of equal length are not converted.
+CFCalendar = Literal[
+    "360_day",
+    "noleap",
+    "365_day",
+    "julian",
+    "standard",
+    "gregorian",
+    "proleptic_gregorian",
+    "all_leap",
+    "366_day",
+]
+CALENDAR_DAYS_PER_YEAR: dict[str, float] = {
+    "360_day": 360.0,
+    "noleap": 365.0,
+    "365_day": 365.0,
+    "julian": 365.25,
+    "standard": 365.2425,
+    "gregorian": 365.2425,
+    "proleptic_gregorian": 365.2425,
+    "all_leap": 366.0,
+    "366_day": 366.0,
+}
+
+
+def _time_calendar(dataset: xr.Dataset) -> str | None:
+    """The calendar of ``dataset``'s decoded time axis, or None if it has none."""
+    if "time" not in dataset.dims or dataset.sizes["time"] == 0:
+        return None
+    try:
+        return str(dataset["time"].dt.calendar)
+    except (AttributeError, TypeError):  # time not decoded as dates
+        return None
+
+
+# Calendars whose leap years have a 29 February.
+LEAP_DAY_CALENDARS = frozenset(
+    {"standard", "gregorian", "proleptic_gregorian", "julian"}
+)
+
+
+def relabel_missing_leap_days(
+    dataset: xr.Dataset, source: str = "dataset"
 ) -> xr.Dataset:
     """
-    Align the calendar of an xarray Dataset to a standard calendar.
+    Relabel a calendar with leap days as "noleap" if 29 February was removed.
 
-    Converts the dataset to a standard calendar, ensuring that either:
-    February 29th is present and filled (forward-filled from February 28th) in leap years.
-    February 29th is removed from datasets where present
+    Some datasets are written on a 365-day year but carry "standard" (or
+    "gregorian", "proleptic_gregorian", "julian") time stamps, so every leap
+    year jumps from 28 February to 1 March. Left as they are, they would be
+    treated as having gaps, and their day of year would shift by one after
+    28 February in leap years.
+
+    The dataset is converted to "noleap" when it has no 29 February at all
+    and at least one leap year contains both 28 February and 1 March. Data
+    values and dates are unchanged; only the calendar changes. Datasets with
+    29 February in some leap years but not others are left as they are.
 
     Parameters
     ----------
     dataset : xr.Dataset
-        The input xarray Dataset to be aligned.
-    align_leap_days : str | None
-        Whether to align the calendar by filling missing leap days (default is None).
-        "fill" : fill using February 28th
-        "remove" : remove February 29th
+        Dataset with a ``time`` dimension.
+    source : str, default "dataset"
+        Name of the data source used in the message.
 
     Returns
     -------
     xr.Dataset
-        The aligned xarray Dataset.
+        ``dataset``, with a "noleap" calendar if 29 February was missing.
     """
-    if align_leap_days == "fill":
-        t = dataset.time.to_index()
+    cal = _time_calendar(dataset)
+    if cal not in LEAP_DAY_CALENDARS:
+        return dataset
+    times = dataset.indexes["time"]
+    year = np.asarray(times.year)
+    month = np.asarray(times.month)
+    day = np.asarray(times.day)
+    if np.any((month == 2) & (day == 29)):
+        return dataset
+    feb28 = set(year[(month == 2) & (day == 28)].tolist())
+    mar1 = set(year[(month == 3) & (day == 1)].tolist())
+    leap_years = sorted(y for y in feb28 & mar1 if cftime.is_leap_year(y, cal))
+    if not leap_years:
+        return dataset
+    shown = ", ".join(str(y) for y in leap_years[:5])
+    if len(leap_years) > 5:
+        shown += ", ..."
+    print(
+        f"{source}: calendar is {cal!r} but there is no 29 February in leap "
+        f"years ({shown}); treating it as 'noleap'"
+    )
+    return dataset.convert_calendar("noleap")
 
-        if isinstance(t[0], cftime.datetime):
-            # Original code (cftime based)
-            try:
-                dataset = dataset.convert_calendar("standard", missing=np.nan)
-            except ValueError as e:
-                print("convert_calendar failed:", e)
-                dataset = dataset.convert_calendar("standard")
-            dataset = dataset.ffill(dim="time")
-        else:
-            # Alt numpy/pandas datetime64 for 365 day calendars with Gregorian timestamps?
-            # as found conflicting time frequency (1 day, but 2 days for 28 Feb to 1 mar)
-            full_time = pd.date_range(start=t[0], end=t[-1], freq="D")
 
-            dataset = dataset.reindex(time=full_time)
-            dataset = dataset.ffill(dim="time")
+def _at_most_daily(dataset: xr.Dataset) -> bool:
+    """Whether the median time step of ``dataset`` is one day or shorter."""
+    times = dataset.indexes["time"]
+    if len(times) < 2:
+        return True
+    steps = pd.to_timedelta(np.asarray(times[1:] - times[:-1]))
+    return bool(steps.median() <= pd.Timedelta(days=1))
 
-    elif align_leap_days == "remove":
-        dataset = dataset.sel(
-            time=~((dataset.time.dt.month == 2) & (dataset.time.dt.day == 29))
+
+PAIRED_TESTS_CAVEAT = (
+    "x0 and x1 use different calendars, so their time steps may not be the "
+    "same days: paired tests and scores comparing x0 and x1 day by day "
+    "(e.g. RMSE, correlation, paired significance tests) may not be suitable."
+)
+
+
+def _convert_calendars(
+    x0_ds: xr.Dataset, x1_ds: xr.Dataset
+) -> tuple[xr.Dataset, xr.Dataset, str | None]:
+    """Do the work of :func:`align_calendar`; also return its warning text."""
+    x0_ds = relabel_missing_leap_days(x0_ds, source="x0")
+    x1_ds = relabel_missing_leap_days(x1_ds, source="x1")
+    cal0, cal1 = _time_calendar(x0_ds), _time_calendar(x1_ds)
+    if cal0 is None or cal1 is None:
+        return x0_ds, x1_ds, None
+    for cal in (cal0, cal1):
+        if cal not in CALENDAR_DAYS_PER_YEAR:
+            raise ValueError(
+                f"Unknown calendar {cal!r}; expected one of "
+                f"{sorted(CALENDAR_DAYS_PER_YEAR)}."
+            )
+    days0, days1 = CALENDAR_DAYS_PER_YEAR[cal0], CALENDAR_DAYS_PER_YEAR[cal1]
+    if days0 == days1:
+        return x0_ds, x1_ds, None
+    if days0 < days1:
+        target, name, other, source, ds = cal0, "x1", "x0", cal1, x1_ds
+    else:
+        target, name, other, source, ds = cal1, "x0", "x1", cal0, x0_ds
+    align_on: Literal["year", "date"] = (
+        "year" if target == "360_day" and _at_most_daily(ds) else "date"
+    )
+    n_before = ds.sizes["time"]
+    ds = ds.convert_calendar(cast(CFCalendar, target), align_on=align_on)
+    n_dropped = n_before - ds.sizes["time"]
+    if align_on == "year":
+        detail = (
+            f"align_on='year': {n_dropped} of {n_before} time steps dropped, "
+            "the remaining dates moved by up to 3 days"
         )
-
-    elif align_leap_days is not None:
-        raise ValueError(
-            f"Invalid align_leap_days={align_leap_days!r}; "
-            'expected "fill", "remove", or None.'
+    else:
+        detail = (
+            f"align_on='date': {n_dropped} of {n_before} time steps dropped, "
+            "the remaining dates unchanged"
         )
+    message = (
+        f"{name} was converted from the {source!r} to the {target!r} calendar "
+        f"of {other} ({detail}). {PAIRED_TESTS_CAVEAT}"
+    )
+    if name == "x1":
+        return x0_ds, ds, message
+    return ds, x1_ds, message
 
-    return dataset
+
+def align_calendar(
+    x0_ds: xr.Dataset, x1_ds: xr.Dataset
+) -> tuple[xr.Dataset, xr.Dataset]:
+    """
+    Convert x0_ds and x1_ds to the shorter of their two calendars.
+
+    The calendar with the fewest days per year wins, so that no values have
+    to be invented: "standard" and "noleap" become "noleap" (29 February is
+    dropped, other dates are unchanged).
+
+    Conversions to "360_day" of daily or sub-daily data use
+    ``align_on="year"``: 5 days (6 in a leap year) spread evenly through the
+    year are dropped, and the remaining days are mapped onto the 360-day year
+    by their position in it, so every converted year has all 360 days and
+    none is missing against a native 360-day dataset. Dates move by up to
+    about 3 days. Coarser data (e.g. monthly) uses ``align_on="date"``
+    instead, which keeps day and month and drops dates a 360-day year lacks,
+    because ``"year"`` would move month-start stamps to the end of a month.
+
+    Dates that exist in only one dataset afterwards are removed by
+    :func:`align_time`.
+
+    A conversion raises a ``UserWarning`` saying which dataset was converted,
+    how, and how many time steps were dropped, and that paired tests may not
+    be suitable, since datasets in different calendars are unlikely to be
+    paired day by day.
+
+    A dataset labelled with a leap-day calendar but holding no 29 February
+    is first relabelled "noleap" (see :func:`relabel_missing_leap_days`).
+
+    Calendars of the same length (e.g. "standard" and "proleptic_gregorian",
+    or a cftime and a datetime64 axis) are left unchanged, as are datasets
+    without a decoded ``time`` dimension.
+
+    Parameters
+    ----------
+    x0_ds, x1_ds : xr.Dataset
+        Datasets to align.
+
+    Returns
+    -------
+    tuple of xr.Dataset
+        ``(x0_ds, x1_ds)`` on a common calendar.
+
+    Raises
+    ------
+    ValueError
+        If a calendar is not a known CF calendar.
+    """
+    x0_ds, x1_ds, message = _convert_calendars(x0_ds, x1_ds)
+    if message:
+        warnings.warn(message, UserWarning, stacklevel=2)
+    return x0_ds, x1_ds
 
 
 def convert_threshold_units(x0_ds, var):
@@ -408,11 +565,13 @@ def _time_overlap_message(k0: np.ndarray, k1: np.ndarray, common: np.ndarray) ->
         if line:
             lines.append(line)
     dropped = np.concatenate([np.setdiff1d(k0, common), np.setdiff1d(k1, common)])
-    n_feb29 = sum(d[5:10] == "02-29" for d in dropped)
+    # Only 29 Feb gaps inside the common period point at a calendar mismatch
+    inside = dropped[(dropped > common[0]) & (dropped < common[-1])]
+    n_feb29 = sum(d[5:10] == "02-29" for d in inside)
     if n_feb29:
         lines.append(
-            f"  {n_feb29} dropped steps are 29 Feb: x0 and x1 calendars may "
-            "differ; consider --align-leap-days."
+            f"  {n_feb29} dropped steps are 29 Feb: one dataset may lack leap "
+            "days while its time stamps use a calendar that has them."
         )
     return "\n".join(lines)
 
@@ -431,6 +590,35 @@ def _no_overlap_message(k0: np.ndarray, k1: np.ndarray) -> str:
             f"x1: {k1[0][11:]}); check the time-of-day convention."
         )
     return msg
+
+
+def _intersect_times(
+    x0_ds: xr.Dataset, x1_ds: xr.Dataset
+) -> tuple[xr.Dataset, xr.Dataset, str | None]:
+    """Do the work of :func:`align_time`; also return its warning text."""
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    k0 = x0_ds["time"].dt.strftime(fmt).values
+    k1 = x1_ds["time"].dt.strftime(fmt).values
+    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
+    if common.size == 0:
+        raise ValueError(_no_overlap_message(k0, k1))
+    message = None
+    if common.size < k0.size or common.size < k1.size:
+        message = _time_overlap_message(k0, k1, common)
+    if not np.array_equal(i0, np.arange(k0.size)):
+        x0_ds = x0_ds.isel(time=i0)
+    if not np.array_equal(i1, np.arange(k1.size)):
+        x1_ds = x1_ds.isel(time=i1)
+    if (
+        type(x0_ds.indexes["time"]) is not type(x1_ds.indexes["time"])
+        or x0_ds["time"].dt.calendar != x1_ds["time"].dt.calendar
+    ):
+        print(
+            "Warning: time coordinate types/calendars differ; "
+            "using x0_ds's time coordinate"
+        )
+        x1_ds = x1_ds.assign_coords(time=x0_ds["time"])
+    return x0_ds, x1_ds, message
 
 
 def align_time(x0_ds: xr.Dataset, x1_ds: xr.Dataset) -> tuple[xr.Dataset, xr.Dataset]:
@@ -462,27 +650,9 @@ def align_time(x0_ds: xr.Dataset, x1_ds: xr.Dataset) -> tuple[xr.Dataset, xr.Dat
     ValueError
         If the datasets share no time step.
     """
-    fmt = "%Y-%m-%dT%H:%M:%S"
-    k0 = x0_ds["time"].dt.strftime(fmt).values
-    k1 = x1_ds["time"].dt.strftime(fmt).values
-    common, i0, i1 = np.intersect1d(k0, k1, return_indices=True)
-    if common.size == 0:
-        raise ValueError(_no_overlap_message(k0, k1))
-    if common.size < k0.size or common.size < k1.size:
-        warnings.warn(_time_overlap_message(k0, k1, common), UserWarning, stacklevel=2)
-    if not np.array_equal(i0, np.arange(k0.size)):
-        x0_ds = x0_ds.isel(time=i0)
-    if not np.array_equal(i1, np.arange(k1.size)):
-        x1_ds = x1_ds.isel(time=i1)
-    if (
-        type(x0_ds.indexes["time"]) is not type(x1_ds.indexes["time"])
-        or x0_ds["time"].dt.calendar != x1_ds["time"].dt.calendar
-    ):
-        print(
-            "Warning: time coordinate types/calendars differ; "
-            "using x0_ds's time coordinate"
-        )
-        x1_ds = x1_ds.assign_coords(time=x0_ds["time"])
+    x0_ds, x1_ds, message = _intersect_times(x0_ds, x1_ds)
+    if message:
+        warnings.warn(message, UserWarning, stacklevel=2)
     return x0_ds, x1_ds
 
 
@@ -527,6 +697,11 @@ def align_dims(
     - Verifies the horizontal coordinates match (exactly or within tolerance),
       whatever their naming convention (see :func:`snap_horizontal_coords`),
       and snaps x1_ds's coords to x0_ds's if they're only "close".
+    - Converts both datasets to the shorter of their two calendars, e.g.
+      "standard" and "360_day" to "360_day" (see :func:`align_calendar`).
+      A conversion is reported in a single ``UserWarning``, which also
+      lists any time steps dropped afterwards, in place of the separate
+      "time steps differ" warning.
     - Subsets both datasets to their common time steps, so the returned
       datasets are time-aligned, even if one uses cftime and the other
       datetime64 (see :func:`align_time`).
@@ -551,9 +726,11 @@ def align_dims(
     Returns
     -------
     x0_ds : xr.Dataset
-        Possibly subset to the common time steps.
+        Possibly converted to x1_ds's calendar and subset to the common
+        time steps.
     x1_ds : xr.Dataset
-        Possibly subset to the common time steps, with coords aligned to x0_ds,
+        Possibly converted to x0_ds's calendar and subset to the common
+        time steps, with coords aligned to x0_ds,
         member dimension standardized if present, and optionally reduced to
         a single member or ensemble mean (dimension retained).
     member_dim : str or None
@@ -561,8 +738,15 @@ def align_dims(
     """
     x1_ds = snap_horizontal_coords(x0_ds, x1_ds, strict=True)
 
+    # Align calendars, then time steps: subset both datasets to their common times
     if "time" in x0_ds.dims and "time" in x1_ds.dims:
-        x0_ds, x1_ds = align_time(x0_ds, x1_ds)
+        # One warning: a calendar conversion, with any time steps dropped
+        # afterwards, replaces the "time steps differ" warning
+        x0_ds, x1_ds, calendar_msg = _convert_calendars(x0_ds, x1_ds)
+        x0_ds, x1_ds, overlap_msg = _intersect_times(x0_ds, x1_ds)
+        message = "\n".join(m for m in (calendar_msg, overlap_msg) if m)
+        if message:
+            warnings.warn(message, UserWarning, stacklevel=2)
 
     member_dim: str | None = None
     x0_dims = set(x0_ds.dims)
