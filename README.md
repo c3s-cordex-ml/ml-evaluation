@@ -259,7 +259,7 @@ Writes `metrics_prob_field.zarr` and `metrics_prob_float.zarr`.
 ml-eval cdquantiles --x0 <ref.nc> --var <variable> --output <prefix_or_dir> [--member-dim <name>] [--pool-members <bool>]
 ```
 
-`cdextremes` uses those calendar-day threshold files to compute biases in exceedance frequencies (`freq90p`, `freq10p`), warm/cold spell duration indices (`WSDI90p`, `CSDI10p`), and maximum spell lengths (`spell90p`, `spell10p`), writing `metrics_cdextremes.zarr`. Each threshold file should hold a single realisation, as the target does: the prediction threshold is applied to every prediction member. A per-member threshold file is reduced to its first member, with a warning.
+`cdextremes` uses those calendar-day threshold files to compute biases in exceedance frequencies (`freq90p`, `freq10p`), warm/cold spell duration indices (`WSDI90p`, `CSDI10p`), and maximum spell lengths (`spell90p`, `spell10p`), writing `metrics_cdextremes.zarr`. Each threshold file should hold a single realisation, as the target does: the prediction threshold is applied to every prediction member. A per-member prediction threshold file is reduced to the member selected with `--member-num` if it has that member, else to its first member, with a warning.
 
 ```bash
 ml-eval cdextremes --x0 <ref.nc> --x1 <pred.nc> --var <variable> --thresh-path-90p <q90.nc> --thresh-path-10p <q10.nc> [--thresh-path-pred-90p <pred_q90.nc>] [--thresh-path-pred-10p <pred_q10.nc>] --output <prefix_or_dir> [--season <season>]

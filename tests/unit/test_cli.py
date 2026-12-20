@@ -941,13 +941,16 @@ def test_cli_cdextremes_converts_threshold_calendar(tmp_path: pathlib.Path) -> N
 
 
 def _run_cdextremes_with_member_threshold(
-    tmp_path: pathlib.Path, member_offsets: list[float]
+    tmp_path: pathlib.Path,
+    member_offsets: list[float],
+    extra_args: list[str] | None = None,
 ) -> tuple[Result, str]:
     """
     Run cdextremes with a prediction threshold that has a member dimension.
 
     Member ``k`` of the prediction threshold is the pooled threshold plus
-    ``member_offsets[k]``. Returns the result and the metrics store path.
+    ``member_offsets[k]``; ``extra_args`` are appended to the cdextremes
+    command. Returns the result and the metrics store path.
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
     x0 = _daily_calendar_nc(tmp_path / "x0.nc", "noleap", "2000-01-01", "2001-12-31")
@@ -991,6 +994,7 @@ def _run_cdextremes_with_member_threshold(
             pred_paths["90p"],
             "--thresh-path-pred-10p",
             pred_paths["10p"],
+            *(extra_args or []),
         ],
     )
     return result, f"{output_prefix}_metrics_cdextremes.zarr"
@@ -1015,6 +1019,45 @@ def test_cli_cdextremes_uses_first_member_threshold(tmp_path: pathlib.Path) -> N
     actual = xr.open_zarr(metrics_path)
     assert "member" not in actual.dims
     xr.testing.assert_allclose(actual, xr.open_zarr(single_path))
+
+
+def test_cli_cdextremes_member_num_selects_threshold_member(
+    tmp_path: pathlib.Path,
+) -> None:
+    """
+    --member-num picks the matching member of a per-member threshold file.
+
+    Member 1 is offset by +50 K, so the metrics only match those from a
+    single-member file with that offset if member 1 is used.
+    """
+    result, metrics_path = _run_cdextremes_with_member_threshold(
+        tmp_path / "multi", [0.0, 50.0], ["--member-num", "1"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "using member 1 to match --member-num" in result.output
+    assert "Using the first member only" not in result.output
+
+    _, single_path = _run_cdextremes_with_member_threshold(tmp_path / "single", [50.0])
+    actual = xr.open_zarr(metrics_path)
+    assert "member" not in actual.dims
+    xr.testing.assert_allclose(actual, xr.open_zarr(single_path))
+
+
+@pytest.mark.parametrize("member_num", ["5", "-1"])
+def test_cli_cdextremes_member_num_without_match_uses_first_member(
+    tmp_path: pathlib.Path, member_num: str
+) -> None:
+    """A --member-num the threshold file has no member for falls back to the first."""
+    result, metrics_path = _run_cdextremes_with_member_threshold(
+        tmp_path / "multi", [0.0, 50.0], ["--member-num", member_num]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Using the first member only" in result.output
+    if member_num == "5":
+        assert "--member-num 5 has no matching threshold member" in result.output
+
+    _, single_path = _run_cdextremes_with_member_threshold(tmp_path / "single", [0.0])
+    xr.testing.assert_allclose(xr.open_zarr(metrics_path), xr.open_zarr(single_path))
 
 
 def test_cli_cdextremes_drops_size1_member_threshold(tmp_path: pathlib.Path) -> None:

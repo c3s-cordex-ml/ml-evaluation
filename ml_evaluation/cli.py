@@ -493,17 +493,22 @@ def _resolve_calday_threshold_paths(
 
 
 def _single_realisation_threshold(
-    threshold: xr.Dataset, var: str, path: str
+    threshold: xr.Dataset, var: str, path: str, member_num: int | None = None
 ) -> xr.Dataset:
     """
-    Reduce a threshold to a single realisation, keeping the first member.
+    Reduce a threshold to a single realisation.
 
     A threshold should only have ``dayofyear`` and the horizontal dimensions.
     Per-member thresholds (from ``cdquantiles --pool-members False``) are
-    reduced to their first member, with a warning: the target has a single
-    realisation, so comparing it with one threshold per prediction member
-    would not be like for like, and broadcasting them against the data takes
-    a lot of memory. Size-1 extra dimensions are dropped.
+    reduced to one member: the target has a single realisation, so comparing
+    it with one threshold per prediction member would not be like for like,
+    and broadcasting them against the data takes a lot of memory.
+
+    The member kept is ``member_num`` (by position, as ``--member-num``
+    selects the data member) if it matches: ``member_num >= 0``, the
+    threshold has a single dimension with more than one member, and
+    ``member_num`` is within its size. Otherwise the first member is kept,
+    with a warning. Size-1 extra dimensions are dropped.
 
     Parameters
     ----------
@@ -513,29 +518,48 @@ def _single_realisation_threshold(
         Variable name.
     path : str
         Path of the threshold file, for the messages.
+    member_num : int | None, optional
+        Member of the data being evaluated (``--member-num``); None or -1
+        (ensemble mean) keep the first member.
 
     Returns
     -------
     xr.Dataset
-        ``threshold`` at the first position of every extra dimension, with
+        ``threshold`` at the selected position of every extra dimension, with
         those dimensions dropped.
     """
     keep = {"dayofyear", *spatial_dims_present(threshold, var)}
     extra = [d for d in threshold[var].dims if d not in keep]
     if not extra:
         return threshold
+    select = {d: 0 for d in extra}
     multi = {d: threshold.sizes[d] for d in extra if threshold.sizes[d] > 1}
-    if multi:
-        click.echo(
-            f"WARNING: threshold file {path} has more than one realisation "
-            f"(dimensions {multi}), but cdextremes uses a single threshold "
-            "field, as for the target. Using the first member only; compute "
-            "it with cdquantiles --pool-members True (the default) to pool "
-            "the members instead."
-        )
-    else:
+    if not multi:
         click.echo(f"Dropping size-1 dimensions {extra} from threshold file {path}")
-    return threshold.isel({d: 0 for d in extra}, drop=True)
+        return threshold.isel(select, drop=True)
+
+    if member_num is not None and member_num >= 0 and len(multi) == 1:
+        dim, size = next(iter(multi.items()))
+        if member_num < size:
+            click.echo(
+                f"Threshold file {path} has one threshold per member "
+                f"({dim}: {size}); using member {member_num} to match "
+                "--member-num."
+            )
+            select[dim] = member_num
+            return threshold.isel(select, drop=True)
+
+    reason = ""
+    if member_num is not None and member_num >= 0:
+        reason = f" (--member-num {member_num} has no matching threshold member)"
+    click.echo(
+        f"WARNING: threshold file {path} has more than one realisation "
+        f"(dimensions {multi}), but cdextremes uses a single threshold "
+        f"field, as for the target. Using the first member only{reason}; "
+        "compute it with cdquantiles --pool-members True (the default) to "
+        "pool the members instead, or pass --member-num to pick one."
+    )
+    return threshold.isel(select, drop=True)
 
 
 def _load_calday_threshold_pair(
@@ -544,6 +568,7 @@ def _load_calday_threshold_pair(
     var: str,
     targ_calendar: str | None = None,
     pred_calendar: str | None = None,
+    member_num: int | None = None,
 ) -> tuple[xr.Dataset, xr.Dataset]:
     """
     Load and align a target/prediction calendar-day percentile threshold pair.
@@ -551,7 +576,8 @@ def _load_calday_threshold_pair(
     Each threshold is reduced to a single realisation, with no member
     dimension (see :func:`_single_realisation_threshold`): the prediction
     threshold is applied to every prediction member, as the target threshold
-    is to the target.
+    is to the target. A per-member prediction threshold is reduced to the
+    member matching ``member_num`` if there is one, else its first member.
 
     Threshold files have no time axis: their calendar is inferred from the
     length of ``dayofyear`` and, when a data calendar is given, converted to
@@ -570,6 +596,9 @@ def _load_calday_threshold_pair(
     pred_calendar : str | None, optional
         Calendar of the prediction data; None leaves the prediction threshold
         as is.
+    member_num : int | None, optional
+        Prediction member evaluated (``--member-num``), used to pick the
+        matching member of a per-member prediction threshold.
 
     Returns
     -------
@@ -586,7 +615,9 @@ def _load_calday_threshold_pair(
 
     pred_ds = load_dataset(pred_path, chunks=None)
     click.echo(f"Loaded pred threshold file: {pred_path}")
-    pred_ds = _single_realisation_threshold(pred_ds, var, pred_path)
+    pred_ds = _single_realisation_threshold(
+        pred_ds, var, pred_path, member_num=member_num
+    )
     if len(pred_ds[var].dims) < 3:
         click.echo(
             f"WARNING: expected at least 3 dimensions but got: {pred_ds[var].dims}"
@@ -3052,8 +3083,8 @@ def prob(
     default=True,
     help="If True (default), pool all ensemble members into one threshold; "
     "if False, compute a separate threshold per member, e.g. to study the "
-    "ensemble spread separately (cdextremes uses only the first member of "
-    "such a file).",
+    "ensemble spread separately (cdextremes uses the member given by "
+    "--member-num, else the first member of such a file).",
 )
 @_OPT_RUNTIME
 def cdquantiles(
@@ -3086,8 +3117,9 @@ def cdquantiles(
         If True, pool all members into one threshold field; if False, compute
         one threshold field per member. Ignored when there is no "member"
         dimension. Per-member thresholds can be used to study the ensemble
-        spread separately; cdextremes uses only the first member of a
-        per-member threshold, with a warning.
+        spread separately; cdextremes uses the member given by
+        --member-num if the file has it, else the first member, with a
+        warning.
     force_load : bool
         Option to load data into memory for quick testing of small datasets.
     use_dask : bool
@@ -3210,9 +3242,10 @@ def cdextremes(
     Each threshold file should hold a single realisation (no member
     dimension; a size-1 one is dropped): the prediction threshold is applied
     to every prediction member, as the single target threshold is to the
-    target. Per-member thresholds are reduced to their first member with a
-    warning, as they would not be a like for like comparison with the target
-    and use a lot of memory.
+    target. Per-member prediction thresholds are reduced to the member
+    selected with ``member_num`` if the file has it, else to their first
+    member with a warning, as they would not be a like for like comparison
+    with the target and use a lot of memory.
 
     The calendar of each threshold file (inferred from its number of days of
     year: 366, 365 or 360) is checked against the calendar of the data it is
@@ -3291,6 +3324,7 @@ def cdextremes(
         var,
         targ_calendar=x0_calendar,
         pred_calendar=x1_calendar,
+        member_num=member_num,
     )
     _warn_threshold_nan_days(targ_var90p_quantile, x0_ds, var, season, "target 90p")
     _warn_threshold_nan_days(pred_var90p_quantile, x1_ds, var, season, "pred 90p")
@@ -3312,6 +3346,7 @@ def cdextremes(
         var,
         targ_calendar=x0_calendar,
         pred_calendar=x1_calendar,
+        member_num=member_num,
     )
     _warn_threshold_nan_days(targ_var10p_quantile, x0_ds, var, season, "target 10p")
     _warn_threshold_nan_days(pred_var10p_quantile, x1_ds, var, season, "pred 10p")
