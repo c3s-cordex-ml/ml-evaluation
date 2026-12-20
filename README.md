@@ -253,17 +253,46 @@ Writes `metrics_prob_field.zarr` and `metrics_prob_float.zarr`.
 
 ### 7. Calendar-Day Quantiles (`cdquantiles`) and Extremes (`cdextremes`)
 
-`cdquantiles` computes the 90th and 10th calendar-day percentiles (`quantile_var90p.nc` and `quantile_var10p.nc`) from a reference (or prediction) NetCDF file, optionally pooling or separating ensemble members (`--member-dim`, `--pool-members`).
+`cdquantiles` computes the 90th and 10th calendar-day percentiles (`quantile_var90p.nc` and `quantile_var10p.nc`) from a reference (or prediction) NetCDF file. Ensemble members are pooled into a single threshold by default (`--member-dim`, `--pool-members True`); `--pool-members False` writes one threshold per member instead, e.g. to study the ensemble spread separately.
 
 ```bash
 ml-eval cdquantiles --x0 <ref.nc> --var <variable> --output <prefix_or_dir> [--member-dim <name>] [--pool-members <bool>]
 ```
 
-`cdextremes` uses those calendar-day threshold files to compute biases in exceedance frequencies (`freq90p`, `freq10p`), warm/cold spell duration indices (`WSDI90p`, `CSDI10p`), and maximum spell lengths (`spell90p`, `spell10p`), writing `metrics_cdextremes.zarr`.
+`cdextremes` uses those calendar-day threshold files to compute biases in exceedance frequencies (`freq90p`, `freq10p`), warm/cold spell duration indices (`WSDI90p`, `CSDI10p`), and maximum spell lengths (`spell90p`, `spell10p`), writing `metrics_cdextremes.zarr`. Each threshold file should hold a single realisation, as the target does: the prediction threshold is applied to every prediction member. A per-member prediction threshold file is reduced to the member selected with `--member-num` if it has that member, else to its first member, with a warning.
 
 ```bash
 ml-eval cdextremes --x0 <ref.nc> --x1 <pred.nc> --var <variable> --thresh-path-90p <q90.nc> --thresh-path-10p <q10.nc> [--thresh-path-pred-90p <pred_q90.nc>] [--thresh-path-pred-10p <pred_q10.nc>] --output <prefix_or_dir> [--season <season>]
 ```
+
+#### Calendars, gaps and threshold files
+
+Each percentile is taken over all years and a window of ±2 days around each day of year. The window follows the dates: missing days (gaps, or the months outside a season) add nothing to it, and it does not wrap from the end of the record to the start.
+
+The length of the `dayofyear` dimension in the threshold files depends on the calendar of the input data:
+
+| Data calendar | `dayofyear` | Notes |
+|---|---|---|
+| `standard`, `gregorian`, `proleptic_gregorian`, `julian` | 1–366 | Computed on a 365-day year with 29 February dropped, so every day has the same sample size, then laid out as a leap year: day 60 (29 February) takes the 28 February value, and 1 March is day 61 in every year. |
+| `all_leap`, `366_day` | 1–366 | Used as they are. |
+| `noleap`, `365_day` | 1–365 | Used as they are. |
+| `360_day` | 1–360 | Used as they are. |
+
+Days of the year that the input does not cover (e.g. when it holds one season only) are NaN in a 366-day threshold, and are left out of the others. `cdquantiles` warns about such days.
+
+Threshold files carry no calendar, so `cdextremes` infers it from the length of `dayofyear`. It checks the target threshold against the calendar of `--x0` and the prediction threshold against the calendar of `--x1` (after `--x0` and `--x1` have been aligned), and converts a threshold that does not fit:
+
+- to 366 days for calendars with 29 February, giving 29 February the 28 February value;
+- to 365 days for `noleap` data from a 360-day threshold (a 366-day threshold is used as it is);
+- to 360 days for `360_day` data, dropping 29 February first.
+
+Conversions to or from 360 days map days by fraction of the year (as `convert_calendar(align_on="year")` does), so a value can move by up to about 3 days from its calendar date. A threshold that covers only part of the year cannot be checked, so it is used unchanged, with a warning.
+
+`cdextremes` warns if the data needs days of year on which a threshold is NaN over the whole grid: no events are counted on those days, which biases the metrics low. It fails if the data needs days that are missing from a 365- or 360-day threshold. In both cases, restrict the evaluation to the days covered with `--season`.
+
+Threshold files computed from data with 29 February by earlier versions of `cdquantiles` used a different day-of-year layout, which is read about one day out from March onwards. Recompute them.
+
+In Python, `indices.threshold_dayofyear(time, threshold)` gives the `dayofyear` to look up for each time step, and `indices.match_threshold_calendar(threshold, calendar)` converts a threshold to suit a calendar. The indices that take a day-of-year threshold (`ann_freq_wrt_array`, `ann_spellfreq_wrt_array`, `ann_maxspell_wrt_array`, `ann_sum_wrt_array`) and the Brier score `diagnostics.bs_xr` use `threshold_dayofyear` themselves.
 
 ### 8. Binary-Event Workflow (`binaryevents`)
 

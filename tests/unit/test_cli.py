@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 import pytest
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from ml_evaluation.cli import main
 
 
@@ -872,3 +872,305 @@ def test_cli_calendar_day_workflow(
     assert result_e.exit_code == 0
     assert "Using dask" in result_e.output
     assert os.path.exists(f"{output_prefix}_metrics_cdextremes.zarr")
+
+
+def _daily_calendar_nc(
+    path: pathlib.Path, calendar: str, start: str, end: str, offset: float = 0.0
+) -> str:
+    """Write a small daily tasmax file on ``calendar`` and return its path."""
+    times = xr.date_range(start, end, freq="D", calendar=calendar, use_cftime=True)
+    rng = np.random.default_rng(3)
+    data = 290.0 + 10.0 * rng.random((len(times), 2, 2)) + offset
+    xr.Dataset(
+        {"tasmax": (["time", "lat", "lon"], data)},
+        coords={"time": times, "lat": [45.0, 46.0], "lon": [10.0, 11.0]},
+    ).to_netcdf(path)
+    return str(path)
+
+
+def test_cli_cdextremes_converts_threshold_calendar(tmp_path: pathlib.Path) -> None:
+    """
+    Thresholds from standard-calendar data are converted for 360_day data.
+
+    cdquantiles on "standard" data gives 366-day thresholds; cdextremes on
+    "360_day" data converts them to 360 days instead of failing to look up
+    (or misplacing) days of year.
+    """
+    std = _daily_calendar_nc(
+        tmp_path / "std.nc", "standard", "2000-01-01", "2001-12-31"
+    )
+    x0 = _daily_calendar_nc(tmp_path / "x0.nc", "360_day", "2000-01-01", "2001-12-30")
+    x1 = _daily_calendar_nc(
+        tmp_path / "x1.nc", "360_day", "2000-01-01", "2001-12-30", offset=0.5
+    )
+    thresh_dir = str(tmp_path / "thresh")
+    os.makedirs(thresh_dir, exist_ok=True)
+
+    runner = CliRunner()
+    result_q = runner.invoke(
+        main,
+        ["cdquantiles", "--x0", std, "--var", "tasmax", "--output", thresh_dir],
+    )
+    assert result_q.exit_code == 0, result_q.output
+    with xr.open_dataset(os.path.join(thresh_dir, "quantile_var90p.nc")) as ds:
+        assert ds.sizes["dayofyear"] == 366
+
+    output_prefix = str(tmp_path / "eval_cal")
+    result_e = runner.invoke(
+        main,
+        [
+            "cdextremes",
+            "--x0",
+            x0,
+            "--x1",
+            x1,
+            "--var",
+            "tasmax",
+            "--output",
+            output_prefix,
+            "--thresh-path-90p",
+            os.path.join(thresh_dir, "quantile_var90p.nc"),
+            "--thresh-path-10p",
+            os.path.join(thresh_dir, "quantile_var10p.nc"),
+        ],
+    )
+    assert result_e.exit_code == 0, result_e.output
+    assert "'360_day' calendar" in result_e.output
+    metrics = xr.open_zarr(f"{output_prefix}_metrics_cdextremes.zarr")
+    assert len(metrics.data_vars) > 0
+
+
+def _run_cdextremes_with_member_threshold(
+    tmp_path: pathlib.Path,
+    member_offsets: list[float],
+    extra_args: list[str] | None = None,
+) -> tuple[Result, str]:
+    """
+    Run cdextremes with a prediction threshold that has a member dimension.
+
+    Member ``k`` of the prediction threshold is the pooled threshold plus
+    ``member_offsets[k]``; ``extra_args`` are appended to the cdextremes
+    command. Returns the result and the metrics store path.
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    x0 = _daily_calendar_nc(tmp_path / "x0.nc", "noleap", "2000-01-01", "2001-12-31")
+    x1 = _daily_calendar_nc(
+        tmp_path / "x1.nc", "noleap", "2000-01-01", "2001-12-31", offset=0.5
+    )
+    thresh_dir = str(tmp_path / "thresh")
+    os.makedirs(thresh_dir, exist_ok=True)
+    runner = CliRunner()
+    result_q = runner.invoke(
+        main, ["cdquantiles", "--x0", x0, "--var", "tasmax", "--output", thresh_dir]
+    )
+    assert result_q.exit_code == 0, result_q.output
+
+    pred_paths = {}
+    for q in ("90p", "10p"):
+        with xr.open_dataset(os.path.join(thresh_dir, f"quantile_var{q}.nc")) as ds:
+            ds = ds.load()
+        ds = xr.concat([ds + off for off in member_offsets], dim="member")
+        pred_paths[q] = str(tmp_path / f"pred_quantile_var{q}.nc")
+        ds.to_netcdf(pred_paths[q])
+
+    output_prefix = str(tmp_path / "eval_mem")
+    result = runner.invoke(
+        main,
+        [
+            "cdextremes",
+            "--x0",
+            x0,
+            "--x1",
+            x1,
+            "--var",
+            "tasmax",
+            "--output",
+            output_prefix,
+            "--thresh-path-90p",
+            os.path.join(thresh_dir, "quantile_var90p.nc"),
+            "--thresh-path-10p",
+            os.path.join(thresh_dir, "quantile_var10p.nc"),
+            "--thresh-path-pred-90p",
+            pred_paths["90p"],
+            "--thresh-path-pred-10p",
+            pred_paths["10p"],
+            *(extra_args or []),
+        ],
+    )
+    return result, f"{output_prefix}_metrics_cdextremes.zarr"
+
+
+def test_cli_cdextremes_uses_first_member_threshold(tmp_path: pathlib.Path) -> None:
+    """
+    A threshold file with several members is reduced to its first, with a warning.
+
+    The second member is far off (+50 K), so the metrics only match those
+    from a single-member file if the first member alone is used.
+    """
+    result, metrics_path = _run_cdextremes_with_member_threshold(
+        tmp_path / "multi", [0.0, 50.0]
+    )
+    assert result.exit_code == 0, result.output
+    assert "WARNING: threshold file" in result.output
+    assert "pred_quantile_var90p.nc has more than one realisation" in result.output
+    assert "Using the first member only" in result.output
+
+    _, single_path = _run_cdextremes_with_member_threshold(tmp_path / "single", [0.0])
+    actual = xr.open_zarr(metrics_path)
+    assert "member" not in actual.dims
+    xr.testing.assert_allclose(actual, xr.open_zarr(single_path))
+
+
+def test_cli_cdextremes_member_num_selects_threshold_member(
+    tmp_path: pathlib.Path,
+) -> None:
+    """
+    --member-num picks the matching member of a per-member threshold file.
+
+    Member 1 is offset by +50 K, so the metrics only match those from a
+    single-member file with that offset if member 1 is used.
+    """
+    result, metrics_path = _run_cdextremes_with_member_threshold(
+        tmp_path / "multi", [0.0, 50.0], ["--member-num", "1"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "using member 1 to match --member-num" in result.output
+    assert "Using the first member only" not in result.output
+
+    _, single_path = _run_cdextremes_with_member_threshold(tmp_path / "single", [50.0])
+    actual = xr.open_zarr(metrics_path)
+    assert "member" not in actual.dims
+    xr.testing.assert_allclose(actual, xr.open_zarr(single_path))
+
+
+@pytest.mark.parametrize("member_num", ["5", "-1"])
+def test_cli_cdextremes_member_num_without_match_uses_first_member(
+    tmp_path: pathlib.Path, member_num: str
+) -> None:
+    """A --member-num the threshold file has no member for falls back to the first."""
+    result, metrics_path = _run_cdextremes_with_member_threshold(
+        tmp_path / "multi", [0.0, 50.0], ["--member-num", member_num]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Using the first member only" in result.output
+    if member_num == "5":
+        assert "--member-num 5 has no matching threshold member" in result.output
+
+    _, single_path = _run_cdextremes_with_member_threshold(tmp_path / "single", [0.0])
+    xr.testing.assert_allclose(xr.open_zarr(metrics_path), xr.open_zarr(single_path))
+
+
+def test_cli_cdextremes_drops_size1_member_threshold(tmp_path: pathlib.Path) -> None:
+    """A threshold file with a single member is used as a single realisation."""
+    result, metrics_path = _run_cdextremes_with_member_threshold(tmp_path, [0.0])
+    assert result.exit_code == 0, result.output
+    assert "Dropping size-1 dimensions ['member']" in result.output
+    assert "more than one realisation" not in result.output
+    metrics = xr.open_zarr(metrics_path)
+    assert "member" not in metrics.dims
+
+
+def test_cli_cdextremes_warns_nan_threshold_days(tmp_path: pathlib.Path) -> None:
+    """
+    Thresholds from one season warn when the data needs the other days.
+
+    cdquantiles on June-August "standard" data gives a 366-day threshold that
+    is NaN outside those months; cdextremes on whole-year data warns about
+    them, but not when restricted to JJA.
+    """
+    jja = _daily_calendar_nc(
+        tmp_path / "jja.nc", "standard", "2000-01-01", "2001-12-31"
+    )
+    with xr.open_dataset(jja) as ds:
+        ds = ds.load()
+    jja_path = tmp_path / "jja_only.nc"
+    ds.sel(time=ds["time"].dt.season == "JJA").to_netcdf(jja_path)
+    x0 = _daily_calendar_nc(tmp_path / "x0.nc", "standard", "2000-01-01", "2001-12-31")
+    x1 = _daily_calendar_nc(
+        tmp_path / "x1.nc", "standard", "2000-01-01", "2001-12-31", offset=0.5
+    )
+    thresh_dir = str(tmp_path / "thresh")
+    os.makedirs(thresh_dir, exist_ok=True)
+
+    runner = CliRunner()
+    result_q = runner.invoke(
+        main,
+        [
+            "cdquantiles",
+            "--x0",
+            str(jja_path),
+            "--var",
+            "tasmax",
+            "--output",
+            thresh_dir,
+        ],
+    )
+    assert result_q.exit_code == 0, result_q.output
+    for label in ("90p", "10p"):
+        assert (
+            f"WARNING: the {label} threshold is NaN over the whole grid on 274 "
+            "days of year (dayofyear 1-152, 245-366)"
+        ) in result_q.output
+
+    def run(extra: list[str], name: str) -> str:
+        result = runner.invoke(
+            main,
+            [
+                "cdextremes",
+                "--x0",
+                x0,
+                "--x1",
+                x1,
+                "--var",
+                "tasmax",
+                "--output",
+                str(tmp_path / name),
+                "--thresh-path-90p",
+                os.path.join(thresh_dir, "quantile_var90p.nc"),
+                "--thresh-path-10p",
+                os.path.join(thresh_dir, "quantile_var10p.nc"),
+                *extra,
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    out = run([], "eval_ann")
+    for label in ("target 90p", "pred 90p", "target 10p", "pred 10p"):
+        assert f"WARNING: the {label} threshold is NaN over the whole grid" in out
+    # Leap-year numbering: JJA is days 153-244, so 1-152 and 245-366 are NaN
+    assert "dayofyear 1-152, 245-366" in out
+
+    out_jja = run(["--season", "JJA"], "eval_jja")
+    assert "NaN over the whole grid" not in out_jja
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_cli_cdquantiles_warns_year_gaps(
+    tmp_path: pathlib.Path, use_dask: bool
+) -> None:
+    """cdquantiles warns about days missing from one season of noleap data only."""
+    full = _daily_calendar_nc(
+        tmp_path / "full.nc", "noleap", "2000-01-01", "2001-12-31"
+    )
+    with xr.open_dataset(full) as ds:
+        ds = ds.load()
+    jja_path = tmp_path / "jja.nc"
+    ds.sel(time=ds["time"].dt.season == "JJA").to_netcdf(jja_path)
+
+    runner = CliRunner()
+    dask_args = ["--use-dask", "True"] if use_dask else []
+    for x0, expect_warning in ((str(jja_path), True), (full, False)):
+        thresh_dir = str(tmp_path / f"thresh_{expect_warning}")
+        os.makedirs(thresh_dir, exist_ok=True)
+        result = runner.invoke(
+            main,
+            ["cdquantiles", "--x0", x0, "--var", "tasmax", "--output", thresh_dir]
+            + dask_args,
+        )
+        assert result.exit_code == 0, result.output
+        warned = (
+            "has no values for 273 days of year (dayofyear 1-151, 244-365)"
+            in result.output
+        )
+        assert warned == expect_warning, result.output

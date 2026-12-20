@@ -492,14 +492,96 @@ def _resolve_calday_threshold_paths(
     return thresh_path_90p, resolved_preds[0], thresh_path_10p, resolved_preds[1]
 
 
+def _single_realisation_threshold(
+    threshold: xr.Dataset, var: str, path: str, member_num: int | None = None
+) -> xr.Dataset:
+    """
+    Reduce a threshold to a single realisation.
+
+    A threshold should only have ``dayofyear`` and the horizontal dimensions.
+    Per-member thresholds (from ``cdquantiles --pool-members False``) are
+    reduced to one member: the target has a single realisation, so comparing
+    it with one threshold per prediction member would not be like for like,
+    and broadcasting them against the data takes a lot of memory.
+
+    The member kept is ``member_num`` (by position, as ``--member-num``
+    selects the data member) if it matches: ``member_num >= 0``, the
+    threshold has a single dimension with more than one member, and
+    ``member_num`` is within its size. Otherwise the first member is kept,
+    with a warning. Size-1 extra dimensions are dropped.
+
+    Parameters
+    ----------
+    threshold : xr.Dataset
+        Threshold dataset as loaded from ``path``.
+    var : str
+        Variable name.
+    path : str
+        Path of the threshold file, for the messages.
+    member_num : int | None, optional
+        Member of the data being evaluated (``--member-num``); None or -1
+        (ensemble mean) keep the first member.
+
+    Returns
+    -------
+    xr.Dataset
+        ``threshold`` at the selected position of every extra dimension, with
+        those dimensions dropped.
+    """
+    keep = {"dayofyear", *spatial_dims_present(threshold, var)}
+    extra = [d for d in threshold[var].dims if d not in keep]
+    if not extra:
+        return threshold
+    select = {d: 0 for d in extra}
+    multi = {d: threshold.sizes[d] for d in extra if threshold.sizes[d] > 1}
+    if not multi:
+        click.echo(f"Dropping size-1 dimensions {extra} from threshold file {path}")
+        return threshold.isel(select, drop=True)
+
+    if member_num is not None and member_num >= 0 and len(multi) == 1:
+        dim, size = next(iter(multi.items()))
+        if member_num < size:
+            click.echo(
+                f"Threshold file {path} has one threshold per member "
+                f"({dim}: {size}); using member {member_num} to match "
+                "--member-num."
+            )
+            select[dim] = member_num
+            return threshold.isel(select, drop=True)
+
+    reason = ""
+    if member_num is not None and member_num >= 0:
+        reason = f" (--member-num {member_num} has no matching threshold member)"
+    click.echo(
+        f"WARNING: threshold file {path} has more than one realisation "
+        f"(dimensions {multi}), but cdextremes uses a single threshold "
+        f"field, as for the target. Using the first member only{reason}; "
+        "compute it with cdquantiles --pool-members True (the default) to "
+        "pool the members instead, or pass --member-num to pick one."
+    )
+    return threshold.isel(select, drop=True)
+
+
 def _load_calday_threshold_pair(
     targ_path: str,
     pred_path: str,
     var: str,
-    member_num: int | None,
+    targ_calendar: str | None = None,
+    pred_calendar: str | None = None,
+    member_num: int | None = None,
 ) -> tuple[xr.Dataset, xr.Dataset]:
     """
     Load and align a target/prediction calendar-day percentile threshold pair.
+
+    Each threshold is reduced to a single realisation, with no member
+    dimension (see :func:`_single_realisation_threshold`): the prediction
+    threshold is applied to every prediction member, as the target threshold
+    is to the target. A per-member prediction threshold is reduced to the
+    member matching ``member_num`` if there is one, else its first member.
+
+    Threshold files have no time axis: their calendar is inferred from the
+    length of ``dayofyear`` and, when a data calendar is given, converted to
+    suit it (see :func:`indices.match_threshold_calendar`).
 
     Parameters
     ----------
@@ -509,8 +591,14 @@ def _load_calday_threshold_pair(
         Prediction threshold NetCDF path.
     var : str
         Variable name.
-    member_num : int | None
-        Optional ensemble member selector.
+    targ_calendar : str | None, optional
+        Calendar of the target data; None leaves the target threshold as is.
+    pred_calendar : str | None, optional
+        Calendar of the prediction data; None leaves the prediction threshold
+        as is.
+    member_num : int | None, optional
+        Prediction member evaluated (``--member-num``), used to pick the
+        matching member of a per-member prediction threshold.
 
     Returns
     -------
@@ -519,6 +607,7 @@ def _load_calday_threshold_pair(
     """
     targ_ds = load_dataset(targ_path, chunks=None)
     click.echo(f"Loaded target threshold file: {targ_path}")
+    targ_ds = _single_realisation_threshold(targ_ds, var, targ_path)
     if len(targ_ds[var].dims) < 3:
         click.echo(
             f"WARNING: expected at least 3 dimensions but got: {targ_ds[var].dims}"
@@ -526,13 +615,146 @@ def _load_calday_threshold_pair(
 
     pred_ds = load_dataset(pred_path, chunks=None)
     click.echo(f"Loaded pred threshold file: {pred_path}")
+    pred_ds = _single_realisation_threshold(
+        pred_ds, var, pred_path, member_num=member_num
+    )
     if len(pred_ds[var].dims) < 3:
         click.echo(
             f"WARNING: expected at least 3 dimensions but got: {pred_ds[var].dims}"
         )
 
-    targ_ds, pred_ds, _ = align_dims(targ_ds, pred_ds, member=member_num)
+    if targ_calendar is not None:
+        click.echo(f"Checking target threshold against the {targ_calendar!r} calendar")
+        targ_ds = indices.match_threshold_calendar(targ_ds, targ_calendar)
+    if pred_calendar is not None:
+        click.echo(f"Checking pred threshold against the {pred_calendar!r} calendar")
+        pred_ds = indices.match_threshold_calendar(pred_ds, pred_calendar)
+
+    targ_ds, pred_ds, _ = align_dims(targ_ds, pred_ds)
     return targ_ds, pred_ds
+
+
+def _format_day_ranges(days: np.ndarray) -> str:
+    """Write sorted integer days as compact ranges, e.g. ``"1-3, 7, 10-12"``."""
+    values = [int(x) for x in days]
+    if not values:
+        return ""
+    parts: list[str] = []
+    start = prev = values[0]
+    for d in values[1:]:
+        if d == prev + 1:
+            prev = d
+            continue
+        parts.append(f"{start}" if start == prev else f"{start}-{prev}")
+        start = prev = d
+    parts.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ", ".join(parts)
+
+
+def _warn_threshold_nan_days(
+    threshold: xr.Dataset,
+    data: xr.Dataset,
+    var: str,
+    season: str | None,
+    label: str,
+) -> None:
+    """
+    Warn if ``data`` needs threshold days that are NaN over the whole grid.
+
+    Parameters
+    ----------
+    threshold : xr.Dataset
+        Day-of-year threshold applied to ``data``.
+    data : xr.Dataset
+        Daily data the threshold is applied to.
+    var : str
+        Variable name.
+    season : str | None
+        Season/month the metrics are computed for; only its days are checked.
+    label : str
+        Name of the threshold for the message, e.g. ``"target 90p"``.
+    """
+    if "time" not in data.dims or "dayofyear" not in threshold.dims:
+        return
+    time = filter_by_monthseason(data, season)["time"]
+    days, n_steps = indices.threshold_nan_days(threshold, time, var=var)
+    if len(days) == 0:
+        return
+    msg = (
+        f"WARNING: the {label} threshold is NaN over the whole grid on "
+        f"{len(days)} days of year the data needs "
+        f"(dayofyear {_format_day_ranges(days)}; "
+        f"{n_steps} of {time.size} time steps). No events are counted on "
+        "these days, which biases the metrics low; the threshold was probably "
+        "computed from data that did not cover them."
+    )
+    if threshold.sizes["dayofyear"] == 366:
+        msg += (
+            " Days are numbered on a leap year (60 = 29 Feb, 61 = 1 Mar, "
+            "366 = 31 Dec)."
+        )
+    click.echo(msg)
+
+
+def _warn_threshold_year_gaps(
+    threshold: xr.Dataset,
+    calendar: str | None,
+    var: str,
+    label: str,
+) -> None:
+    """
+    Warn if a newly computed threshold has no value on some days of the year.
+
+    Parameters
+    ----------
+    threshold : xr.Dataset
+        Day-of-year threshold from :func:`indices.calday_quantile`.
+    calendar : str | None
+        Calendar of the data the threshold was computed from; None skips the
+        check.
+    var : str
+        Variable name.
+    label : str
+        Name of the threshold for the message, e.g. ``"90p"``.
+    """
+    if calendar is None or "dayofyear" not in threshold.dims:
+        return
+    nan_days, absent = indices.threshold_year_gaps(threshold, calendar, var=var)
+    if nan_days.size == 0 and absent.size == 0:
+        return
+    gaps = []
+    if nan_days.size:
+        gaps.append(
+            f"is NaN over the whole grid on {nan_days.size} days of year "
+            f"(dayofyear {_format_day_ranges(nan_days)})"
+        )
+    if absent.size:
+        gaps.append(
+            f"has no values for {absent.size} days of year "
+            f"(dayofyear {_format_day_ranges(absent)})"
+        )
+    msg = (
+        f"WARNING: the {label} threshold {' and '.join(gaps)}, probably because "
+        "the input data does not cover them. cdextremes counts no events on "
+        "NaN days (and fails on days with no values), so restrict its data to "
+        "the days covered, e.g. with --season."
+    )
+    if threshold.sizes["dayofyear"] == 366:
+        msg += (
+            " Days are numbered on a leap year (60 = 29 Feb, 61 = 1 Mar, "
+            "366 = 31 Dec)."
+        )
+    click.echo(msg)
+
+
+def _data_calendar(ds: xr.Dataset) -> str | None:
+    """The calendar of ``ds``'s time axis, or None if it has no dated time axis."""
+    if "time" not in ds.dims:
+        return None
+    try:
+        return str(ds["time"].dt.calendar)
+    except (AttributeError, TypeError):  # time not decoded as dates
+        return None
 
 
 def _compute_calday_tail_metrics(
@@ -2860,7 +3082,9 @@ def prob(
     type=bool,
     default=True,
     help="If True (default), pool all ensemble members into one threshold; "
-    "if False, compute a separate threshold per member.",
+    "if False, compute a separate threshold per member, e.g. to study the "
+    "ensemble spread separately (cdextremes uses the member given by "
+    "--member-num, else the first member of such a file).",
 )
 @_OPT_RUNTIME
 def cdquantiles(
@@ -2892,7 +3116,10 @@ def cdquantiles(
     pool_members : bool
         If True, pool all members into one threshold field; if False, compute
         one threshold field per member. Ignored when there is no "member"
-        dimension.
+        dimension. Per-member thresholds can be used to study the ensemble
+        spread separately; cdextremes uses the member given by
+        --member-num if the file has it, else the first member, with a
+        warning.
     force_load : bool
         Option to load data into memory for quick testing of small datasets.
     use_dask : bool
@@ -2929,25 +3156,35 @@ def cdquantiles(
         else:
             click.echo("Computing a separate threshold field per member")
 
-    # Compute Bias of freq gt 90th cal_day percentile: field
-    click.echo("Computing Target 90th cal_day percentile: field... SLOW...")
+    x0_calendar = _data_calendar(x0_ds)
+
+    # Compute 90th cal_day percentile: field
+    click.echo("Computing 90th cal_day percentile: field... SLOW...")
 
     var_quantile = indices.calday_quantile(
         x0_ds, var=var, q=0.9, padding=2, pool_dim=pool_dim
     )
     var90p_quantile_path = _get_output_path(output, "quantile_var90p.nc")
     write_netcdf(var_quantile, var90p_quantile_path, var=var)
-    click.echo(f"Saved Target 90th cal_day percentile to {var90p_quantile_path}")
+    click.echo(f"Saved 90th cal_day percentile to {var90p_quantile_path}")
+    # Check the written file, so a lazy (Dask) threshold is not computed twice
+    _warn_threshold_year_gaps(
+        load_dataset(var90p_quantile_path, chunks=None), x0_calendar, var, "90p"
+    )
 
-    # Compute time Bias of freq timesteps lt 10th cal_day percentile: field
-    click.echo("Computing Target 10th cal_day percentile: field... SLOW...")
+    # Compute 10th cal_day percentile: field
+    click.echo("Computing 10th cal_day percentile: field... SLOW...")
 
     var_quantile = indices.calday_quantile(
         x0_ds, var=var, q=0.1, padding=2, pool_dim=pool_dim
     )
     var10p_quantile_path = _get_output_path(output, "quantile_var10p.nc")
     write_netcdf(var_quantile, var10p_quantile_path, var=var)
-    click.echo(f"Saved Target 10th cal_day percentile to {var10p_quantile_path}")
+    click.echo(f"Saved 10th cal_day percentile to {var10p_quantile_path}")
+    # Check the written file, so a lazy (Dask) threshold is not computed twice
+    _warn_threshold_year_gaps(
+        load_dataset(var10p_quantile_path, chunks=None), x0_calendar, var, "10p"
+    )
 
 
 @main.command()
@@ -3001,6 +3238,21 @@ def cdextremes(
 
     Computes bias of frequencies and spell lengths of extremes relative to
     calendar day percentile thresholds.
+
+    Each threshold file should hold a single realisation (no member
+    dimension; a size-1 one is dropped): the prediction threshold is applied
+    to every prediction member, as the single target threshold is to the
+    target. Per-member prediction thresholds are reduced to the member
+    selected with ``member_num`` if the file has it, else to their first
+    member with a warning, as they would not be a like for like comparison
+    with the target and use a lot of memory.
+
+    The calendar of each threshold file (inferred from its number of days of
+    year: 366, 365 or 360) is checked against the calendar of the data it is
+    applied to (the target threshold against x0, the prediction threshold
+    against x1, after x0 and x1 have been aligned) and converted if they
+    do not match, e.g. a threshold computed on "standard" data and applied
+    to "360_day" data.
 
     Parameters
     ----------
@@ -3062,9 +3314,20 @@ def cdextremes(
         thresh_path_pred_10p,
     )
 
+    # Threshold files carry no calendar: match each to its data's calendar
+    x0_calendar = _data_calendar(x0_ds)
+    x1_calendar = _data_calendar(x1_ds)
+
     targ_var90p_quantile, pred_var90p_quantile = _load_calday_threshold_pair(
-        calday_90p_path, calday_90p_pred_path, var, member_num
+        calday_90p_path,
+        calday_90p_pred_path,
+        var,
+        targ_calendar=x0_calendar,
+        pred_calendar=x1_calendar,
+        member_num=member_num,
     )
+    _warn_threshold_nan_days(targ_var90p_quantile, x0_ds, var, season, "target 90p")
+    _warn_threshold_nan_days(pred_var90p_quantile, x1_ds, var, season, "pred 90p")
     metrics_90p = _compute_calday_tail_metrics(
         x0_ds,
         x1_ds,
@@ -3078,8 +3341,15 @@ def cdextremes(
     )
 
     targ_var10p_quantile, pred_var10p_quantile = _load_calday_threshold_pair(
-        calday_10p_path, calday_10p_pred_path, var, member_num
+        calday_10p_path,
+        calday_10p_pred_path,
+        var,
+        targ_calendar=x0_calendar,
+        pred_calendar=x1_calendar,
+        member_num=member_num,
     )
+    _warn_threshold_nan_days(targ_var10p_quantile, x0_ds, var, season, "target 10p")
+    _warn_threshold_nan_days(pred_var10p_quantile, x1_ds, var, season, "pred 10p")
     metrics_10p = _compute_calday_tail_metrics(
         x0_ds,
         x1_ds,

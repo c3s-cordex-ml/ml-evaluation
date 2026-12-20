@@ -29,6 +29,7 @@ from ml_evaluation.evaluation.utils import (
     filter_by_monthseason,
     xr_spearman_corr,
 )
+from ml_evaluation.evaluation.indices import threshold_dayofyear
 from ml_evaluation.transformations import spatial_dims
 
 # Reference index values with a magnitude below this are treated as zero when
@@ -2361,7 +2362,7 @@ def data_to_binary(
             threshold_new = thresh_da
         else:
             # Broadcast the threshold back onto actual time axis via dayofyear
-            doy = x["time"].dt.dayofyear
+            doy = threshold_dayofyear(x["time"], thresh_da)
             threshold_new = thresh_da.sel(dayofyear=doy)
     else:
         threshold_new = threshold
