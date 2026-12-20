@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 import pytest
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from ml_evaluation.cli import main
 
 
@@ -938,6 +938,93 @@ def test_cli_cdextremes_converts_threshold_calendar(tmp_path: pathlib.Path) -> N
     assert "'360_day' calendar" in result_e.output
     metrics = xr.open_zarr(f"{output_prefix}_metrics_cdextremes.zarr")
     assert len(metrics.data_vars) > 0
+
+
+def _run_cdextremes_with_member_threshold(
+    tmp_path: pathlib.Path, member_offsets: list[float]
+) -> tuple[Result, str]:
+    """
+    Run cdextremes with a prediction threshold that has a member dimension.
+
+    Member ``k`` of the prediction threshold is the pooled threshold plus
+    ``member_offsets[k]``. Returns the result and the metrics store path.
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    x0 = _daily_calendar_nc(tmp_path / "x0.nc", "noleap", "2000-01-01", "2001-12-31")
+    x1 = _daily_calendar_nc(
+        tmp_path / "x1.nc", "noleap", "2000-01-01", "2001-12-31", offset=0.5
+    )
+    thresh_dir = str(tmp_path / "thresh")
+    os.makedirs(thresh_dir, exist_ok=True)
+    runner = CliRunner()
+    result_q = runner.invoke(
+        main, ["cdquantiles", "--x0", x0, "--var", "tasmax", "--output", thresh_dir]
+    )
+    assert result_q.exit_code == 0, result_q.output
+
+    pred_paths = {}
+    for q in ("90p", "10p"):
+        with xr.open_dataset(os.path.join(thresh_dir, f"quantile_var{q}.nc")) as ds:
+            ds = ds.load()
+        ds = xr.concat([ds + off for off in member_offsets], dim="member")
+        pred_paths[q] = str(tmp_path / f"pred_quantile_var{q}.nc")
+        ds.to_netcdf(pred_paths[q])
+
+    output_prefix = str(tmp_path / "eval_mem")
+    result = runner.invoke(
+        main,
+        [
+            "cdextremes",
+            "--x0",
+            x0,
+            "--x1",
+            x1,
+            "--var",
+            "tasmax",
+            "--output",
+            output_prefix,
+            "--thresh-path-90p",
+            os.path.join(thresh_dir, "quantile_var90p.nc"),
+            "--thresh-path-10p",
+            os.path.join(thresh_dir, "quantile_var10p.nc"),
+            "--thresh-path-pred-90p",
+            pred_paths["90p"],
+            "--thresh-path-pred-10p",
+            pred_paths["10p"],
+        ],
+    )
+    return result, f"{output_prefix}_metrics_cdextremes.zarr"
+
+
+def test_cli_cdextremes_uses_first_member_threshold(tmp_path: pathlib.Path) -> None:
+    """
+    A threshold file with several members is reduced to its first, with a warning.
+
+    The second member is far off (+50 K), so the metrics only match those
+    from a single-member file if the first member alone is used.
+    """
+    result, metrics_path = _run_cdextremes_with_member_threshold(
+        tmp_path / "multi", [0.0, 50.0]
+    )
+    assert result.exit_code == 0, result.output
+    assert "WARNING: threshold file" in result.output
+    assert "pred_quantile_var90p.nc has more than one realisation" in result.output
+    assert "Using the first member only" in result.output
+
+    _, single_path = _run_cdextremes_with_member_threshold(tmp_path / "single", [0.0])
+    actual = xr.open_zarr(metrics_path)
+    assert "member" not in actual.dims
+    xr.testing.assert_allclose(actual, xr.open_zarr(single_path))
+
+
+def test_cli_cdextremes_drops_size1_member_threshold(tmp_path: pathlib.Path) -> None:
+    """A threshold file with a single member is used as a single realisation."""
+    result, metrics_path = _run_cdextremes_with_member_threshold(tmp_path, [0.0])
+    assert result.exit_code == 0, result.output
+    assert "Dropping size-1 dimensions ['member']" in result.output
+    assert "more than one realisation" not in result.output
+    metrics = xr.open_zarr(metrics_path)
+    assert "member" not in metrics.dims
 
 
 def test_cli_cdextremes_warns_nan_threshold_days(tmp_path: pathlib.Path) -> None:
