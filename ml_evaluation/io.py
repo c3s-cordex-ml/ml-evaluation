@@ -97,10 +97,11 @@ def load_dataset(
     a prediction to a common calendar.
 
     If ``path`` contains glob wildcards (``*``, ``?`` or ``[``), all matching
-    files are opened with ``xr.open_mfdataset``, concatenated along ``time``
-    and sorted by time, e.g. to evaluate several test periods (2041-2060 and
-    2080-2099) at once. The resulting arrays
-    are always Dask-backed (lazy).
+    files are concatenated along ``time`` and sorted by time, e.g. to
+    evaluate several test periods (2041-2060 and 2080-2099) at once. As for a
+    single file, the arrays are Dask-backed only when ``chunks`` is given
+    (``xr.open_mfdataset``); with ``chunks=None`` the files are opened with
+    ``xr.open_dataset`` and combined without Dask.
 
     Parameters
     ----------
@@ -127,16 +128,24 @@ def load_dataset(
         files = sorted(glob.glob(path))
         if not files:
             raise FileNotFoundError(f"No files match the pattern: {path}")
-        dataset = xr.open_mfdataset(
-            files,
-            combine="nested",
+        combine_kwargs: dict[str, Any] = dict(
             concat_dim="time",
-            chunks=chunks,
             data_vars="minimal",
             coords="minimal",
             compat="override",
             join="exact",
-        ).sortby("time")
+        )
+        if chunks is None:
+            # open_mfdataset always returns Dask arrays, even with
+            # chunks=None: combine plain (non-Dask) datasets instead
+            dataset = xr.combine_nested(
+                [xr.open_dataset(f) for f in files], **combine_kwargs
+            )
+        else:
+            dataset = xr.open_mfdataset(
+                files, combine="nested", chunks=chunks, **combine_kwargs
+            )
+        dataset = dataset.sortby("time")
         if "time" in dataset.indexes and not dataset.indexes["time"].is_unique:
             raise ValueError(
                 f"Duplicated time stamps after combining {len(files)} files "

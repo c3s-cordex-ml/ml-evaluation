@@ -361,3 +361,17 @@ def test_load_dataset_glob_whole_year_periods_no_warning(
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         load_dataset(str(tmp_path / "*" / "tas.nc"))
+
+
+@pytest.mark.parametrize("chunks", [None, "auto"])
+def test_load_dataset_glob_dask_only_with_chunks(
+    tmp_path: pathlib.Path, chunks: str | None
+) -> None:
+    """A glob pattern gives Dask arrays only when chunks are requested."""
+    _write_period(tmp_path / "a.nc", "2041-01-01", "2041-01-10")
+    _write_period(tmp_path / "b.nc", "2080-01-01", "2080-01-10")
+
+    loaded = load_dataset(str(tmp_path / "*.nc"), chunks=chunks)
+
+    assert loaded.sizes["time"] == 20
+    assert (loaded["pr"].chunks is not None) == (chunks is not None)
