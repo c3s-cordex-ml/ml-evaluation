@@ -22,7 +22,6 @@ from numpy import fft
 from scipy.stats import (
     wasserstein_distance as scipy_wasserstein_distance,
 )
-from scipy.signal import coherence, welch
 from scipy.spatial.distance import jensenshannon
 
 from ml_evaluation.evaluation.utils import (
@@ -1048,12 +1047,215 @@ def _spherical_weights(da: xr.DataArray, sdims: tuple[str, ...]) -> xr.DataArray
     return xr.DataArray(1.0)
 
 
-def _welch_frequencies(
-    ntime: int, fs: float, welch_kwargs: dict[str, Any]
+def _welch_segment_params(
+    ntime: int, nperseg: int | None, noverlap: int | None
+) -> tuple[int, int]:
+    """
+    Resolve the Welch segment length and overlap as scipy.signal.welch does.
+
+    Parameters
+    ----------
+    ntime : int
+        Length of the time series.
+    nperseg : int or None
+        Requested segment length (scipy default 256 when None).
+    noverlap : int or None
+        Requested overlap (scipy default nperseg // 2 when None).
+
+    Returns
+    -------
+    tuple[int, int]
+        The (nperseg, noverlap) actually used.
+    """
+    if nperseg is None:
+        nperseg = 256
+    if nperseg < 1:
+        raise ValueError("nperseg must be a positive integer")
+    if nperseg > ntime:
+        warnings.warn(
+            f"nperseg = {nperseg} is greater than input length = {ntime}, "
+            f"using nperseg = {ntime}",
+            stacklevel=3,
+        )
+        nperseg = ntime
+    if noverlap is None:
+        noverlap = nperseg // 2
+    if noverlap >= nperseg:
+        raise ValueError("noverlap must be less than nperseg.")
+    return nperseg, noverlap
+
+
+def _welch_segment_fft(
+    x: np.ndarray,
+    nperseg: int,
+    noverlap: int,
+    win: np.ndarray,
+    detrend: str | bool,
 ) -> np.ndarray:
-    """Frequencies returned by a Welch estimate on a series of length ntime."""
-    freqs, _ = welch(np.zeros(ntime), fs=fs, **welch_kwargs)
-    return freqs
+    """
+    One-sided FFTs of the detrended, windowed Welch segments of x.
+
+    Segments are taken along the last axis exactly as scipy.signal.welch
+    takes them (no padding or boundary extension). The result has shape
+    ``x.shape[:-1] + (nsegments, nperseg // 2 + 1)``.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Input with time on the last axis (computed in float64).
+    nperseg : int
+        Segment length.
+    noverlap : int
+        Points of overlap between segments.
+    win : np.ndarray
+        Window of length nperseg.
+    detrend : str or bool
+        "constant", "linear" or False.
+
+    Returns
+    -------
+    np.ndarray
+        Complex segment spectra.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    step = nperseg - noverlap
+    # Strided view: no copy until the detrend below
+    seg = np.lib.stride_tricks.sliding_window_view(x, nperseg, axis=-1)[..., ::step, :]
+    if detrend == "constant":
+        seg = seg - seg.mean(axis=-1, keepdims=True)
+    elif detrend == "linear":
+        # Closed-form least-squares line (as scipy.signal.detrend) on a centred
+        # time axis; unlike scipy it lets NaN propagate instead of raising.
+        t = np.arange(nperseg, dtype=np.float64) - (nperseg - 1) / 2.0
+        denom = t @ t
+        slope = (seg @ t)[..., None] / denom if denom > 0 else 0.0
+        seg = seg - seg.mean(axis=-1, keepdims=True) - slope * t
+    elif detrend is False or detrend is None:
+        seg = seg.copy()
+    else:
+        raise ValueError(f"Unsupported detrend: {detrend!r}")
+    seg *= win
+    return sp.fft.rfft(seg, axis=-1)
+
+
+def _welch_chunk(
+    da: xr.DataArray,
+    whole_dims: set[Hashable],
+    mem_factor: int,
+) -> xr.DataArray:
+    """
+    Rechunk ``da`` for a blockwise Welch estimate.
+
+    ``whole_dims`` (always the time dim, which Welch needs entire) become
+    single chunks; the remaining dims are auto-chunked against
+    ``array.chunk-size // mem_factor`` (at least 1 MiB), because the
+    overlapping segments and their complex FFTs hold several times the
+    input, so an input chunk of the usual size would blow worker memory.
+
+    Parameters
+    ----------
+    da : xr.DataArray
+        Array to rechunk.
+    whole_dims : set
+        Dims to keep in a single chunk.
+    mem_factor : int
+        Approximate peak task memory as a multiple of the input chunk.
+
+    Returns
+    -------
+    xr.DataArray
+        The rechunked array.
+    """
+    import dask
+    from dask.utils import parse_bytes
+
+    limit = parse_bytes(dask.config.get("array.chunk-size")) // mem_factor
+    with dask.config.set({"array.chunk-size": max(limit, 1 << 20)}):
+        return da.chunk({d: (-1 if d in whole_dims else "auto") for d in da.dims})
+
+
+def _welch_psd_block(
+    x: np.ndarray,
+    fs: float,
+    nperseg: int,
+    noverlap: int,
+    win: np.ndarray,
+    detrend: str | bool,
+) -> np.ndarray:
+    """
+    One-sided Welch PSD (density scaling, mean over segments) along the last axis.
+
+    Equal to ``scipy.signal.welch(x, fs, ...)[1]`` but NaN-safe with linear
+    detrending and always computed in float64.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Input with time on the last axis.
+    fs : float
+        Sampling frequency.
+    nperseg, noverlap : int
+        Resolved segment length and overlap (see _welch_segment_params).
+    win : np.ndarray
+        Window of length nperseg.
+    detrend : str or bool
+        "constant", "linear" or False.
+
+    Returns
+    -------
+    np.ndarray
+        PSD with shape ``x.shape[:-1] + (nperseg // 2 + 1,)``.
+    """
+    fx = _welch_segment_fft(x, nperseg, noverlap, win, detrend)
+    pxx = (fx.real**2 + fx.imag**2).mean(axis=-2)
+    pxx /= fs * (win @ win)
+    # One-sided: fold negative-frequency power onto every bin except DC
+    # (and Nyquist, which has no mirror, when nperseg is even)
+    pxx[..., 1 : None if nperseg % 2 else -1] *= 2.0
+    return pxx
+
+
+def _chunk_for_welch(
+    x0_da: xr.DataArray,
+    x1_da: xr.DataArray,
+    time_dim: str,
+    extra_dims: set[Hashable],
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """
+    Rechunk a (x0, x1) pair for a blockwise Welch cross-spectral estimate.
+
+    Time becomes a single chunk (Welch needs whole series) and x1's extra
+    (member) dim stays whole, so x0's spectra are shared by all members of
+    a block. The remaining dims are auto-chunked against a budget well below
+    ``array.chunk-size``: the segment FFTs hold several times the input, so
+    an input chunk of the usual size would blow the worker memory. x0 then
+    reuses x1's chunks on the shared dims, so no extra rechunk is needed to
+    align the blocks.
+
+    Parameters
+    ----------
+    x0_da, x1_da : xr.DataArray
+        Reference and comparison arrays (x1 may carry one extra dim).
+    time_dim : str
+        Name of the time dimension.
+    extra_dims : set
+        Dims of x1 that are absent from x0.
+
+    Returns
+    -------
+    tuple[xr.DataArray, xr.DataArray]
+        The rechunked (x0, x1).
+    """
+    # Peak per-task memory is ~ 2 inputs x (overlapping segments + complex
+    # FFTs + float64 upcast), roughly 8x one input chunk
+    x1_da = _welch_chunk(x1_da, {time_dim, *extra_dims}, mem_factor=8)
+    x0_da = x0_da.chunk(
+        {
+            d: (-1 if d == time_dim else x1_da.chunksizes.get(d, "auto"))
+            for d in x0_da.dims
+        }
+    )
+    return x0_da, x1_da
 
 
 def temporal_psd(
@@ -1130,35 +1332,29 @@ def temporal_psd(
     Grid points containing NaN (e.g. masked ocean) yield NaN spectra and are
     excluded from the spatial mean.
     """
-    welch_kwargs = dict(
-        nperseg=nperseg, noverlap=noverlap, window=window, detrend=detrend
-    )
-
     x0_da = filter_by_monthseason(x0, season)[var]
     x1_da = filter_by_monthseason(x1, season)[var]
 
-    freqs = _welch_frequencies(x0_da.sizes[time_dim], fs, welch_kwargs)
-
-    def _psd_1d(arr: np.ndarray) -> np.ndarray:
-        _, pxx = welch(arr, fs=fs, axis=-1, **welch_kwargs)
-        return pxx
+    nperseg, noverlap = _welch_segment_params(x0_da.sizes[time_dim], nperseg, noverlap)
+    freqs = sp.fft.rfftfreq(nperseg, d=1.0 / fs)
+    win = sp.signal.get_window(window, nperseg)
 
     def _apply(da: xr.DataArray) -> xr.DataArray:
         if da.chunks is not None:
-            # Welch needs the whole time axis per chunk: shrink the other dims
-            # so a chunk stays small instead of holding the full array.
-            da = da.chunk({d: (-1 if d == time_dim else "auto") for d in da.dims})
+            # Welch needs the whole time axis per chunk; the other dims are
+            # shrunk so segments + FFTs (~4x the input) fit in memory.
+            da = _welch_chunk(da, {time_dim}, mem_factor=4)
         out = xr.apply_ufunc(
-            _psd_1d,
+            _welch_psd_block,
             da,
             input_core_dims=[[time_dim]],
             output_core_dims=[["frequency"]],
+            kwargs=dict(
+                fs=fs, nperseg=nperseg, noverlap=noverlap, win=win, detrend=detrend
+            ),
             dask="parallelized",
-            output_dtypes=[float],
-            dask_gufunc_kwargs={
-                "output_sizes": {"frequency": freqs.size},
-                "allow_rechunk": True,
-            },
+            output_dtypes=[np.float64],
+            dask_gufunc_kwargs={"output_sizes": {"frequency": freqs.size}},
         ).assign_coords(frequency=freqs)
         if norm_psd:
             out = out / out.sum("frequency")
@@ -1327,10 +1523,6 @@ def temporal_coherence(
     if len(extra_dim) > 1:
         raise ValueError(_ERR_EXTRA_DIMS)
 
-    welch_kwargs = dict(
-        nperseg=nperseg, noverlap=noverlap, window=window, detrend=detrend
-    )
-
     x0_da = filter_by_monthseason(x0, season)[var]
     x1_da = filter_by_monthseason(x1, season)[var]
 
@@ -1340,29 +1532,40 @@ def temporal_coherence(
             "(align them first, e.g. with transformations.align_dims)"
         )
 
-    freqs = _welch_frequencies(x0_da.sizes[time_dim], fs, welch_kwargs)
+    nperseg, noverlap = _welch_segment_params(x0_da.sizes[time_dim], nperseg, noverlap)
+    freqs = sp.fft.rfftfreq(nperseg, d=1.0 / fs)
+    win = sp.signal.get_window(window, nperseg)
 
-    def _coh_1d(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        a, b = np.broadcast_arrays(a, b)
+    if x0_da.chunks is not None or x1_da.chunks is not None:
+        x0_da, x1_da = _chunk_for_welch(x0_da, x1_da, time_dim, extra_dim)
+
+    def _coh_block(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        # a and b broadcast against each other (x0 has a length-1 member axis
+        # when only x1 carries members): each segment FFT is taken once, so
+        # x0's spectrum is shared by every member instead of recomputed.
+        fa = _welch_segment_fft(a, nperseg, noverlap, win, detrend)
+        fb = _welch_segment_fft(b, nperseg, noverlap, win, detrend)
+        # Averages over segments (axis -2). Welch's density scaling and
+        # one-sided doubling multiply Sxy, Sxx and Syy alike and cancel.
+        sxy = np.einsum("...sf,...sf->...f", fa.conj(), fb)
+        sxx = np.einsum("...sf,...sf->...f", fa.conj(), fa).real
+        syy = np.einsum("...sf,...sf->...f", fb.conj(), fb).real
         with np.errstate(divide="ignore", invalid="ignore"):
-            _, cxy = coherence(a, b, fs=fs, axis=-1, **welch_kwargs)
+            cxy = (sxy.real**2 + sxy.imag**2) / (sxx * syy)
         # Rounding can push exactly-coherent values a few ulps outside [0, 1]
         # (NaNs are preserved by np.clip)
         return np.clip(cxy, 0.0, 1.0)
 
     coh = xr.apply_ufunc(
-        _coh_1d,
+        _coh_block,
         x0_da,
         x1_da,
         input_core_dims=[[time_dim], [time_dim]],
         output_core_dims=[["frequency"]],
         join="exact",
         dask="parallelized",
-        output_dtypes=[float],
-        dask_gufunc_kwargs={
-            "output_sizes": {"frequency": freqs.size},
-            "allow_rechunk": True,
-        },
+        output_dtypes=[np.float64],
+        dask_gufunc_kwargs={"output_sizes": {"frequency": freqs.size}},
     ).assign_coords(frequency=freqs)
 
     sdims = spatial_dims(coh)

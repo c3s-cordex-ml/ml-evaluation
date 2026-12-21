@@ -722,3 +722,202 @@ def test_sal_thresholds_reject_unsupported_min_fac() -> None:
     field = np.ones((4, 4))
     with pytest.raises(TypeError, match="minFac"):
         _resolve_sal_thresholds(field, field, None, None, None, None, [0.1])  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# temporal_coherence
+# ---------------------------------------------------------------------------
+
+
+def _coherence_pair(
+    ntime: int = 200, nmem: int = 3, ny: int = 4, nx: int = 5
+) -> tuple[xr.Dataset, xr.Dataset]:
+    """x0 (time, lat, lon) and a partly coherent x1 (member, time, lat, lon)."""
+    rng = np.random.default_rng(0)
+    time = pd.date_range("2000-01-01", periods=ntime, freq="D")
+    coords = {"time": time, "lat": np.linspace(40, 50, ny), "lon": np.arange(nx)}
+    a = rng.standard_normal((ntime, ny, nx))
+    a[:, 0, 0] = np.nan  # missing point
+    a[:, 0, 1] = 3.0  # constant (zero-power) point
+    b = 0.7 * a[None] + rng.standard_normal((nmem, ntime, ny, nx))
+    x0 = xr.Dataset({"pr": (("time", "lat", "lon"), a)}, coords=coords)
+    x1 = xr.Dataset(
+        {"pr": (("member", "time", "lat", "lon"), b)},
+        coords={**coords, "member": [f"m{i}" for i in range(nmem)]},
+    )
+    return x0, x1
+
+
+@pytest.mark.parametrize("detrend", ["constant", "linear", False])
+@pytest.mark.parametrize("nperseg,noverlap", [(32, None), (50, 10), (31, 0)])
+def test_temporal_coherence_matches_scipy(
+    detrend: str | bool, nperseg: int, noverlap: int | None
+) -> None:
+    """Per-point coherence equals scipy.signal.coherence on every series."""
+    from scipy.signal import coherence
+
+    from ml_evaluation.evaluation.diagnostics import temporal_coherence
+
+    x0, x1 = _coherence_pair()
+    out = temporal_coherence(
+        x0,
+        x1,
+        var="pr",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        detrend=detrend,
+        fs=2.0,
+        aggregate=False,
+    )["pr"]
+    assert out.dims == ("member", "lat", "lon", "frequency")
+
+    a = x0["pr"].transpose("lat", "lon", "time").values[None]
+    b = x1["pr"].transpose("member", "lat", "lon", "time").values
+    a = np.broadcast_to(a, b.shape)
+    if detrend == "linear":  # scipy.signal.detrend raises on NaN
+        a, b = np.nan_to_num(a), np.nan_to_num(b)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f, ref = coherence(
+            a, b, fs=2.0, nperseg=nperseg, noverlap=noverlap, detrend=detrend
+        )
+    np.testing.assert_allclose(out["frequency"].values, f)
+    # Compare away from the missing point (scipy's linear detrend can't take
+    # NaN) and, unless mean-removed, the constant point (its spectrum is pure
+    # rounding noise there: 0/0 vs tiny/tiny depends on the FFT).
+    keep = np.ones(out.shape[1:3], dtype=bool)
+    keep[0, 0] = False
+    keep[0, 1] = detrend == "constant"
+    np.testing.assert_allclose(
+        out.values[:, keep], np.clip(ref, 0, 1)[:, keep], atol=1e-12
+    )
+    assert np.isnan(out.values[:, 0, 0]).all()  # missing point
+    if detrend == "constant":
+        assert np.isnan(out.values[:, 0, 1]).all()  # zero-power point
+
+
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_temporal_coherence_dask_matches_numpy(aggregate: bool) -> None:
+    """The lazy path (time chunked on input) matches the in-memory one."""
+    pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import temporal_coherence
+
+    x0, x1 = _coherence_pair()
+    kw: dict[str, Any] = dict(var="pr", nperseg=40, aggregate=aggregate)
+    ref = temporal_coherence(x0, x1, **kw)
+    out = temporal_coherence(
+        x0.chunk(time=30, lat=2), x1.chunk(time=50, member=1, lon=2), **kw
+    )
+    assert out["pr"].chunks is not None  # still lazy
+    xr.testing.assert_allclose(out.compute(), ref)
+
+
+def test_temporal_coherence_paired_members_dask() -> None:
+    """x0 and x1 sharing a member dim are paired, also on the lazy path."""
+    pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import temporal_coherence
+
+    x0, x1 = _coherence_pair()
+    x0 = x1.isel(member=[2, 0, 1]).assign_coords(member=x1["member"])
+    ref = temporal_coherence(x0, x1, var="pr", nperseg=40, aggregate=False)
+    out = temporal_coherence(
+        x0.chunk(time=25),
+        x1.chunk(member=1, lat=3),
+        var="pr",
+        nperseg=40,
+        aggregate=False,
+    )
+    xr.testing.assert_allclose(out.compute(), ref)
+
+
+def test_chunk_for_welch_layout() -> None:
+    """Time and member are single chunks; x0 reuses x1's spatial chunks."""
+    dask = pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import _chunk_for_welch
+
+    x0, x1 = _coherence_pair(ntime=400, nmem=4, ny=64, nx=64)
+    with dask.config.set({"array.chunk-size": "8MiB"}):
+        a, b = _chunk_for_welch(
+            x0["pr"].chunk(time=10), x1["pr"].chunk(time=10), "time", {"member"}
+        )
+    assert len(a.chunks[a.get_axis_num("time")]) == 1
+    assert len(b.chunks[b.get_axis_num("time")]) == 1
+    assert len(b.chunks[b.get_axis_num("member")]) == 1
+    for d in ("lat", "lon"):
+        assert a.chunksizes[d] == b.chunksizes[d]
+    # Chunk budget is a fraction of array.chunk-size (8 MiB / 8 = 1 MiB)
+    assert b.data.chunksize and np.prod(b.data.chunksize) * 8 <= 1 << 20
+
+
+# ---------------------------------------------------------------------------
+# temporal_psd
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("detrend", ["constant", "linear", False])
+@pytest.mark.parametrize(
+    "nperseg,noverlap,window",
+    [(32, None, "hann"), (51, 10, "hamming"), (300, 0, "boxcar")],
+)
+def test_temporal_psd_matches_scipy(
+    detrend: str | bool, nperseg: int, noverlap: int | None, window: str
+) -> None:
+    """Per-point spectra equal scipy.signal.welch (odd/even nperseg, clipping)."""
+    from scipy.signal import welch
+
+    from ml_evaluation.evaluation.diagnostics import temporal_psd
+
+    x0, x1 = _coherence_pair()
+    kw: dict[str, Any] = dict(
+        nperseg=nperseg, noverlap=noverlap, window=window, detrend=detrend
+    )
+    ctx = (
+        pytest.warns(UserWarning, match="nperseg")
+        if nperseg > x0.sizes["time"]
+        else warnings.catch_warnings()
+    )
+    with ctx:
+        out0, out1 = temporal_psd(x0, x1, var="pr", fs=2.0, spatial_mean=False, **kw)
+    for out, ds in ((out0, x0), (out1, x1)):
+        da = out["pr"]
+        assert da.dims[-1] == "frequency"
+        arr = ds["pr"].transpose(*da.dims[:-1], "time").values
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            f, ref = welch(np.nan_to_num(arr), fs=2.0, **kw)
+        np.testing.assert_allclose(da["frequency"].values, f)
+        keep = np.ones(da.shape[:-1], dtype=bool)
+        keep[..., 0, 0] = False  # missing point (scipy linear detrend can't take NaN)
+        np.testing.assert_allclose(da.values[keep], ref[keep], rtol=1e-10, atol=1e-14)
+        assert np.isnan(da.values[..., 0, 0, :]).all()
+
+
+@pytest.mark.parametrize("spatial_mean", [False, True])
+@pytest.mark.parametrize("norm_psd", [False, True])
+def test_temporal_psd_dask_matches_numpy(spatial_mean: bool, norm_psd: bool) -> None:
+    """The lazy path (time chunked on input) matches the in-memory one."""
+    pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import temporal_psd
+
+    x0, x1 = _coherence_pair()
+    kw: dict[str, Any] = dict(
+        var="pr", nperseg=40, spatial_mean=spatial_mean, norm_psd=norm_psd
+    )
+    ref0, ref1 = temporal_psd(x0, x1, **kw)
+    out0, out1 = temporal_psd(
+        x0.chunk(time=30, lat=2), x1.chunk(time=50, member=1), **kw
+    )
+    assert out1["pr"].chunks is not None  # still lazy
+    xr.testing.assert_allclose(out0.compute(), ref0)
+    xr.testing.assert_allclose(out1.compute(), ref1)
+
+
+def test_welch_chunk_layout() -> None:
+    """Whole dims are single chunks; others fit array.chunk-size // mem_factor."""
+    dask = pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import _welch_chunk
+
+    _, x1 = _coherence_pair(ntime=400, nmem=4, ny=64, nx=64)
+    with dask.config.set({"array.chunk-size": "16MiB"}):
+        out = _welch_chunk(x1["pr"].chunk(time=10), {"time"}, mem_factor=4)
+    assert len(out.chunks[out.get_axis_num("time")]) == 1
+    assert np.prod(out.data.chunksize) * 8 <= 4 << 20
