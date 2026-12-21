@@ -935,8 +935,10 @@ _OPT_MEMBER_NUM = click.option(
 _OPT_RUNTIME = click.option(
     "--use-dask",
     type=bool,
-    default=False,
-    help="Option to use Dask for parallel processing.",
+    default=True,
+    show_default=True,
+    help="Use a Dask distributed client for parallel processing; "
+    "pass False to run without Dask.",
 )
 _OPT_STANDARD_PAIR = _compose_options(
     _OPT_X0,

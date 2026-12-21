@@ -370,6 +370,7 @@ These optional flags are shared across most `ml-eval` subcommands (see `--help` 
                             #   ensemble mean (-1 or omitted). Ignored with a warning if no member
                             #   dimension is present. Not available on `prob`, `benchmark`, or `cdquantiles`.
 --use-dask <bool>          # Use a Dask distributed client for parallel processing
+                            #   (default: True; pass False to run without Dask)
 ```
 
 Calendars are aligned automatically. A file labelled `standard` (or `gregorian`) that has no 29 February in its leap years is first treated as `noleap`. Then, when `--x0` and `--x1` use different calendars, both are converted to the one with the fewest days per year: `standard` and `noleap` become `noleap` (29 February is dropped); `standard` or `noleap` and `360_day` become `360_day`. Daily and sub-daily data are converted to `360_day` with `align_on="year"`: 5 or 6 days spread through each year are dropped and the rest are spread over the 360-day year, so no day is missing (dates move by up to about 3 days). Coarser data keeps its day and month. Only the time steps present in both datasets are evaluated.

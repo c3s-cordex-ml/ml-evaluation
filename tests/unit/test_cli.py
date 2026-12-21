@@ -85,6 +85,18 @@ def test_cli_help() -> None:
     )
 
 
+def test_cli_use_dask_defaults_to_true() -> None:
+    """Every subcommand with a ``--use-dask`` option uses Dask by default."""
+    defaults = {
+        name: param.default
+        for name, command in main.commands.items()
+        for param in command.params
+        if param.name == "use_dask"
+    }
+    assert defaults
+    assert all(default is True for default in defaults.values()), defaults
+
+
 def test_cli_fast_workflow(
     temp_nc_files: tuple[str, str], tmp_path: pathlib.Path
 ) -> None:
@@ -112,6 +124,8 @@ def test_cli_fast_workflow(
         main,
         [
             "fast",
+            "--use-dask",
+            "False",
             "--x0",
             x0,
             "--x1",
@@ -172,6 +186,8 @@ def test_cli_benchmark_workflow(
         main,
         [
             "benchmark",
+            "--use-dask",
+            "False",
             "--x0",
             str(x0_path),
             "--x1",
@@ -219,6 +235,8 @@ def test_cli_benchmark_ensemble(max_members: int, tmp_path: pathlib.Path) -> Non
         main,
         [
             "benchmark",
+            "--use-dask",
+            "False",
             "--x0",
             str(x0_path),
             "--x1",
@@ -296,6 +314,8 @@ def _run_benchmark_members(
     output_prefix = str(tmp_path / "benchmark_tasmax")
     args = [
         "benchmark",
+        "--use-dask",
+        "False",
         "--x0",
         str(tmp_path / "ref.nc"),
         "--x1",
@@ -455,6 +475,8 @@ def test_cli_signal_workflow(
         main,
         [
             "signal",
+            "--use-dask",
+            "False",
             "--hist",
             p["x0_hist"],
             "--fut",
@@ -526,6 +548,8 @@ def test_cli_slow_workflow(
         main,
         [
             "slow",
+            "--use-dask",
+            "False",
             "--x0",
             x0,
             "--x1",
@@ -702,6 +726,8 @@ def test_cli_multivar_workflow(
         main,
         [
             "multivar",
+            "--use-dask",
+            "False",
             "--x0",
             x0,
             "--x1",
@@ -776,7 +802,18 @@ def test_cli_multivar_separate_var2_files(
     out_both = str(tmp_path / "mv_both")
     result = runner.invoke(
         main,
-        ["multivar", "--x0", x0, "--x1", x1, *common, "--output", out_both],
+        [
+            "multivar",
+            "--use-dask",
+            "False",
+            "--x0",
+            x0,
+            "--x1",
+            x1,
+            *common,
+            "--output",
+            out_both,
+        ],
     )
     assert result.exit_code == 0, result.output
 
@@ -785,6 +822,8 @@ def test_cli_multivar_separate_var2_files(
         main,
         [
             "multivar",
+            "--use-dask",
+            "False",
             "--x0",
             paths["x0"],
             "--x1",
@@ -909,7 +948,17 @@ def test_cli_cdextremes_converts_threshold_calendar(tmp_path: pathlib.Path) -> N
     runner = CliRunner()
     result_q = runner.invoke(
         main,
-        ["cdquantiles", "--x0", std, "--var", "tasmax", "--output", thresh_dir],
+        [
+            "cdquantiles",
+            "--use-dask",
+            "False",
+            "--x0",
+            std,
+            "--var",
+            "tasmax",
+            "--output",
+            thresh_dir,
+        ],
     )
     assert result_q.exit_code == 0, result_q.output
     with xr.open_dataset(os.path.join(thresh_dir, "quantile_var90p.nc")) as ds:
@@ -920,6 +969,8 @@ def test_cli_cdextremes_converts_threshold_calendar(tmp_path: pathlib.Path) -> N
         main,
         [
             "cdextremes",
+            "--use-dask",
+            "False",
             "--x0",
             x0,
             "--x1",
@@ -961,7 +1012,18 @@ def _run_cdextremes_with_member_threshold(
     os.makedirs(thresh_dir, exist_ok=True)
     runner = CliRunner()
     result_q = runner.invoke(
-        main, ["cdquantiles", "--x0", x0, "--var", "tasmax", "--output", thresh_dir]
+        main,
+        [
+            "cdquantiles",
+            "--use-dask",
+            "False",
+            "--x0",
+            x0,
+            "--var",
+            "tasmax",
+            "--output",
+            thresh_dir,
+        ],
     )
     assert result_q.exit_code == 0, result_q.output
 
@@ -978,6 +1040,8 @@ def _run_cdextremes_with_member_threshold(
         main,
         [
             "cdextremes",
+            "--use-dask",
+            "False",
             "--x0",
             x0,
             "--x1",
@@ -1097,6 +1161,8 @@ def test_cli_cdextremes_warns_nan_threshold_days(tmp_path: pathlib.Path) -> None
         main,
         [
             "cdquantiles",
+            "--use-dask",
+            "False",
             "--x0",
             str(jja_path),
             "--var",
@@ -1117,6 +1183,8 @@ def test_cli_cdextremes_warns_nan_threshold_days(tmp_path: pathlib.Path) -> None
             main,
             [
                 "cdextremes",
+                "--use-dask",
+                "False",
                 "--x0",
                 x0,
                 "--x1",
@@ -1159,7 +1227,7 @@ def test_cli_cdquantiles_warns_year_gaps(
     ds.sel(time=ds["time"].dt.season == "JJA").to_netcdf(jja_path)
 
     runner = CliRunner()
-    dask_args = ["--use-dask", "True"] if use_dask else []
+    dask_args = ["--use-dask", str(use_dask)]
     for x0, expect_warning in ((str(jja_path), True), (full, False)):
         thresh_dir = str(tmp_path / f"thresh_{expect_warning}")
         os.makedirs(thresh_dir, exist_ok=True)
