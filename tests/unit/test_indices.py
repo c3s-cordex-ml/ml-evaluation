@@ -326,6 +326,18 @@ def test_calday_quantile_other_calendars_unchanged(calendar: str, n_doy: int) ->
     assert res.sizes["dayofyear"] == n_doy
 
 
+@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day"])
+def test_calday_quantile_several_q_match_single_calls(calendar: str) -> None:
+    """A list of quantiles gives a quantile dimension matching one call per q."""
+    ds = _daily_ds(calendar)
+    both = calday_quantile(ds, "tas", q=[0.9, 0.1])["tas"]
+    assert list(both["quantile"].values) == [0.9, 0.1]
+    for q in (0.9, 0.1):
+        single = calday_quantile(ds, "tas", q=q)["tas"]
+        assert "quantile" not in single.dims
+        xr.testing.assert_identical(both.sel(quantile=q), single)
+
+
 @pytest.mark.parametrize("calendar", ["standard", "noleap"])
 def test_threshold_dayofyear_matches_calendar_dates(calendar: str) -> None:
     """A 366-day threshold is looked up by calendar date in any year."""

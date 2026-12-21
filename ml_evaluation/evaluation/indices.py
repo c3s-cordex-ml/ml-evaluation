@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 import operator
 from typing import TypeVar
@@ -160,7 +160,7 @@ def season_std(x: xr.Dataset, var: str, season: str | None = None) -> xr.Dataset
 def calday_quantile(
     x: xr.Dataset,
     var: str,
-    q: float,
+    q: float | Sequence[float],
     padding: int = 2,
     pool_dim: str | None = None,
 ) -> xr.Dataset:
@@ -189,8 +189,10 @@ def calday_quantile(
         Dataset containing the daily variable.
     var : str
         Name of the daily variable.
-    q : float
-        Quantile to compute (0-1).
+    q : float | Sequence[float]
+        Quantile to compute (0-1), or several quantiles. Several quantiles
+        are computed in one pass, which takes about the same time as one,
+        so ask for them together rather than one call each.
     padding : int, default 2
         Half-width of the day-window (window length is ``2 * padding + 1``).
     pool_dim : str | None, optional
@@ -203,7 +205,9 @@ def calday_quantile(
     -------
     xr.Dataset
         Quantile field with a ``dayofyear`` dimension: 1-366 for calendars
-        with leap days, else the length of the input calendar's year.
+        with leap days, else the length of the input calendar's year. For a
+        single ``q`` it has a scalar ``quantile`` coordinate; for a sequence,
+        a ``quantile`` dimension in the order given.
     """
     has_leap_days = str(x["time"].dt.calendar) in LEAP_DAY_CALENDARS
     if has_leap_days:
@@ -246,7 +250,7 @@ def calday_quantile(
         q, dim=tuple(quantile_dims), skipna=True
     )
 
-    if "quantile" in result.dims:
+    if "quantile" in result.dims and np.ndim(q) == 0:
         result = result.sel(quantile=q)
     if has_leap_days:
         result = _noleap_to_leap_dayofyear(result)

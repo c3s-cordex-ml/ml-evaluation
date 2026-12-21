@@ -3105,33 +3105,25 @@ def cdquantiles(
 
     x0_calendar = _data_calendar(x0_ds)
 
-    # Compute 90th cal_day percentile: field
-    click.echo("Computing 90th cal_day percentile: field... SLOW...")
+    # Compute the 90th and 10th cal_day percentiles together: the slow part is
+    # a per-grid-point loop in the quantile, which costs the same for two
+    # quantiles as for one, and the day-window stack is built only once.
+    click.echo("Computing 90th and 10th cal_day percentiles: field... SLOW...")
 
-    var_quantile = indices.calday_quantile(
-        x0_ds, var=var, q=0.9, padding=2, pool_dim=pool_dim
+    var_quantiles = indices.calday_quantile(
+        x0_ds, var=var, q=[0.9, 0.1], padding=2, pool_dim=pool_dim
     )
-    var90p_quantile_path = _get_output_path(output, "quantile_var90p.nc")
-    write_netcdf(var_quantile, var90p_quantile_path, var=var)
-    click.echo(f"Saved 90th cal_day percentile to {var90p_quantile_path}")
-    # Check the written file, so a lazy (Dask) threshold is not computed twice
-    _warn_threshold_year_gaps(
-        load_dataset(var90p_quantile_path, chunks=None), x0_calendar, var, "90p"
-    )
+    if use_dask:
+        # Compute once, so the two writes below do not each run the whole graph
+        var_quantiles = var_quantiles.compute()
 
-    # Compute 10th cal_day percentile: field
-    click.echo("Computing 10th cal_day percentile: field... SLOW...")
-
-    var_quantile = indices.calday_quantile(
-        x0_ds, var=var, q=0.1, padding=2, pool_dim=pool_dim
-    )
-    var10p_quantile_path = _get_output_path(output, "quantile_var10p.nc")
-    write_netcdf(var_quantile, var10p_quantile_path, var=var)
-    click.echo(f"Saved 10th cal_day percentile to {var10p_quantile_path}")
-    # Check the written file, so a lazy (Dask) threshold is not computed twice
-    _warn_threshold_year_gaps(
-        load_dataset(var10p_quantile_path, chunks=None), x0_calendar, var, "10p"
-    )
+    for q, label, ordinal in ((0.9, "90p", "90th"), (0.1, "10p", "10th")):
+        quantile_path = _get_output_path(output, f"quantile_var{label}.nc")
+        write_netcdf(var_quantiles.sel(quantile=q), quantile_path, var=var)
+        click.echo(f"Saved {ordinal} cal_day percentile to {quantile_path}")
+        _warn_threshold_year_gaps(
+            load_dataset(quantile_path, chunks=None), x0_calendar, var, label
+        )
 
 
 @main.command()
@@ -3381,7 +3373,7 @@ def binaryevents(
     x1_da = x1_ds[var]
 
     # -------------------
-    # pr specific (SAL)
+    # pr specific (SFSS and SAL)
     # -------------------
 
     if var == "pr":
