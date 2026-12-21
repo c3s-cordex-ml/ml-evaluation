@@ -6,6 +6,7 @@ from __future__ import annotations
 import glob
 import os
 import warnings
+from collections.abc import Hashable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -272,10 +273,12 @@ def _prepare_annotated_dataset(
     var: str | None,
 ) -> xr.Dataset:
     """
-    Normalize input diagnostics into an in-memory CF-annotated ``xr.Dataset``.
+    Normalize input diagnostics into a CF-annotated ``xr.Dataset``.
 
-    Converts diagnostic dictionaries and DataArrays to a consolidated Dataset,
-    loads lazy arrays into memory, and applies CF-1.8 metadata attributes.
+    Converts diagnostic dictionaries and DataArrays to a consolidated Dataset
+    and applies CF-1.8 metadata attributes. Lazy (Dask-backed) arrays stay
+    lazy: the metadata only touches attributes and coordinates, so the writers
+    can stream the data chunk by chunk instead of gathering it in memory.
 
     Parameters
     ----------
@@ -288,7 +291,7 @@ def _prepare_annotated_dataset(
     Returns
     -------
     xr.Dataset
-        Loaded Dataset annotated with CF-1.8 metadata.
+        Dataset annotated with CF-1.8 metadata.
     """
     if isinstance(dataset, dict):
         if var is None:
@@ -300,7 +303,82 @@ def _prepare_annotated_dataset(
         ds = xr.Dataset({"value": dataset})
     else:
         ds = dataset
-    return apply_cf_metadata(ds.load(), original_var=var)
+    return apply_cf_metadata(ds, original_var=var)
+
+
+def _regular_dask_chunks(ds: xr.Dataset, skip: tuple[str, ...] = ()) -> xr.Dataset:
+    """
+    Rechunk Dask-backed variables to regular chunks, as Zarr requires.
+
+    Each dimension of a variable is rechunked to its largest Dask chunk, so
+    only the last chunk along it may be smaller. NumPy-backed variables,
+    index coordinates and the variables named in ``skip`` are left as they
+    are.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Dataset to rechunk.
+    skip : tuple[str, ...], optional
+        Names of variables to leave unchanged.
+
+    Returns
+    -------
+    xr.Dataset
+        Dataset whose Dask-backed variables have regular chunks.
+    """
+
+    def _regular(da: xr.DataArray) -> xr.DataArray:
+        assert da.chunks is not None
+        return da.chunk({dim: max(sizes) for dim, sizes in zip(da.dims, da.chunks)})
+
+    def _needs_rechunk(name: Hashable) -> bool:
+        return (
+            name not in skip and name not in ds.indexes and ds[name].chunks is not None
+        )
+
+    data_vars = {n: _regular(ds[n]) for n in ds.data_vars if _needs_rechunk(n)}
+    coords = {n: _regular(ds[n]) for n in ds.coords if _needs_rechunk(n)}
+    return ds.assign(data_vars).assign_coords(coords)
+
+
+def _zarr_ready(
+    dataset: xr.Dataset | xr.DataArray | dict[str, Any],
+    var: str | None,
+) -> tuple[xr.Dataset, dict[str, dict[str, Any]]]:
+    """
+    Annotate ``dataset`` and build its Zarr encoding, keeping it lazy.
+
+    The ``value`` variable gets the chunks from :func:`get_optimized_chunks`;
+    if it is Dask-backed it is rechunked to them, so each Dask chunk writes
+    whole Zarr chunks. Other Dask-backed variables get regular chunks.
+
+    Parameters
+    ----------
+    dataset : xr.Dataset | xr.DataArray | dict[str, Any]
+        The dataset, dataarray, or diagnostic dictionary to write.
+    var : str | None
+        The variable name to extract if ``dataset`` is a dictionary.
+
+    Returns
+    -------
+    tuple[xr.Dataset, dict[str, dict[str, Any]]]
+        The dataset to write and its ``encoding`` for ``to_zarr``.
+    """
+    from ml_evaluation.chunking import get_optimized_chunks
+
+    ds = _prepare_annotated_dataset(dataset, var)
+
+    encoding: dict[str, dict[str, Any]] = {}
+    if "value" in ds:
+        chunks = get_optimized_chunks(ds, "value")
+        encoding["value"] = {
+            "chunks": chunks,
+            "compressors": [{"name": "zstd", "configuration": {"level": 5}}],
+        }
+        if ds["value"].chunks is not None:
+            ds = ds.assign(value=ds["value"].chunk(dict(zip(ds["value"].dims, chunks))))
+    return _regular_dask_chunks(ds, skip=("value",)), encoding
 
 
 def write_netcdf(
@@ -314,6 +392,7 @@ def write_netcdf(
     Writes the provided dataset (or dictionary of diagnostics) to the
     designated file path in NetCDF format, with optimized chunks
     and compression, and generates a sibling ``.sig`` HMAC signature file.
+    Dask-backed data are written chunk by chunk, not loaded first.
 
     Parameters
     ----------
@@ -341,6 +420,51 @@ def write_netcdf(
     sign_artifact(Path(path))
 
 
+def write_zarr_many(
+    stores: Mapping[str, xr.Dataset | xr.DataArray | dict[str, Any]],
+    mode: Literal["w", "w-", "a", "a-", "r+", "r"] = "w",
+    var: str | None = None,
+) -> None:
+    """
+    Save several datasets to Zarr stores, computing them in one pass.
+
+    All the datasets are first computed together (``dask.persist``), so work
+    they share -- reading the inputs, or an index or spectrum used by several
+    diagnostics -- is done once rather than once per store. The results stay
+    Dask-backed (on the workers when a distributed client is running), and
+    each store is then written chunk by chunk from them, without gathering it
+    in the main process. Each store gets a sibling ``.sig`` HMAC signature
+    file once it is written. NumPy-backed datasets are written as they are.
+
+    Parameters
+    ----------
+    stores : Mapping[str, xr.Dataset | xr.DataArray | dict[str, Any]]
+        Output Zarr store path mapped to the dataset, dataarray, or diagnostic
+        dictionary to write there. Stores are written in this order.
+    mode : str, default 'w'
+        The persistence mode to use when writing the stores.
+    var : str | None, optional
+        The variable name to extract if a dataset is a dictionary (default is
+        None).
+
+    Returns
+    -------
+    None
+    """
+    import dask
+
+    paths = list(stores)
+    prepared = [_zarr_ready(stores[path], var) for path in paths]
+    datasets = list(dask.persist(*(ds for ds, _ in prepared)))
+    encodings = [encoding for _, encoding in prepared]
+    del prepared  # hold only the persisted results, not the unevaluated graphs
+
+    for path, encoding in zip(paths, encodings):
+        # Pop each result so it is released once it is on disk
+        datasets.pop(0).to_zarr(path, encoding=encoding, mode=mode)
+        sign_artifact(Path(path))
+
+
 def write_zarr(
     dataset: xr.Dataset | xr.DataArray | dict[str, Any],
     path: str,
@@ -353,6 +477,8 @@ def write_zarr(
     Writes the provided dataset (or dictionary of diagnostics) to the
     designated file path in Zarr format, with optimized chunks
     and compression, and generates a sibling ``.sig`` HMAC signature file.
+    Dask-backed data are written chunk by chunk, not loaded first. To write
+    several stores that share work, use :func:`write_zarr_many`.
 
     Parameters
     ----------
@@ -369,20 +495,7 @@ def write_zarr(
     -------
     None
     """
-    from ml_evaluation.chunking import get_optimized_chunks
-
-    ds = _prepare_annotated_dataset(dataset, var)
-
-    encoding = {}
-    if "value" in ds:
-        chunks = get_optimized_chunks(ds, "value")
-        encoding["value"] = {
-            "chunks": chunks,
-            "compressors": [{"name": "zstd", "configuration": {"level": 5}}],
-        }
-
-    ds.to_zarr(path, encoding=encoding, mode=mode)
-    sign_artifact(Path(path))
+    write_zarr_many({path: dataset}, mode=mode, var=var)
 
 
 def _coerce_scalar_json_value(name: str, item: Any, var: str | None) -> float | None:
@@ -462,9 +575,14 @@ def write_json(
     if attrs is not None and "attrs" in metrics:
         raise ValueError("'attrs' is reserved for metadata, not a diagnostic name.")
 
+    import dask
+
+    # Compute all the diagnostics together, so work they share (e.g. reading
+    # the inputs) is done once rather than once per diagnostic
+    computed = dask.compute(*metrics.values())
     values: dict[str, Any] = {
         name: _coerce_scalar_json_value(name, item, var)
-        for name, item in metrics.items()
+        for name, item in zip(metrics, computed)
     }
     if attrs is not None:
         values["attrs"] = attrs

@@ -186,6 +186,90 @@ def test_write_json(tmp_path: pathlib.Path) -> None:
         write_json({"attrs": 1.0}, str(path), attrs={"member": 0})
 
 
+def _counted_field(calls: list[tuple[int, ...]]) -> xr.DataArray:
+    """A lazy (time, lat, lon) field that records each block it computes."""
+    import dask.array as dsa
+
+    def _record(block: np.ndarray) -> np.ndarray:
+        calls.append(block.shape)
+        return block
+
+    data = dsa.from_array(
+        np.arange(6 * 4 * 4, dtype=float).reshape(6, 4, 4), chunks=(2, 4, 4)
+    ).map_blocks(_record, meta=np.array((), dtype=float))
+    return xr.DataArray(
+        data,
+        dims=("time", "lat", "lon"),
+        coords={"lat": [1.0, 2.0, 3.0, 4.0], "lon": [5.0, 6.0, 7.0, 8.0]},
+    )
+
+
+def test_write_zarr_many_computes_shared_work_once(tmp_path: pathlib.Path) -> None:
+    """Stores derived from the same lazy input read it once, not once per store."""
+    from ml_evaluation.io import write_zarr_many
+
+    calls: list[tuple[int, ...]] = []
+    field = _counted_field(calls)
+    path_a = str(tmp_path / "a.zarr")
+    path_b = str(tmp_path / "b.zarr")
+
+    write_zarr_many(
+        {
+            path_a: {"mean_field": field.mean("time"), "max_field": field.max("time")},
+            path_b: {"std_field": field.std("time")},
+        },
+        mode="w",
+        var="tas",
+    )
+
+    assert len(calls) == 3  # the 3 time blocks, each computed once
+    expected = field.values  # computing again here is not counted below
+    a = xr.open_zarr(path_a)["value"]
+    b = xr.open_zarr(path_b)["value"]
+    np.testing.assert_allclose(a.sel(diagnostic="mean_field"), expected.mean(0))
+    np.testing.assert_allclose(a.sel(diagnostic="max_field"), expected.max(0))
+    np.testing.assert_allclose(b.sel(diagnostic="std_field"), expected.std(0))
+    assert (tmp_path / "a.zarr.sig").is_file()
+    assert (tmp_path / "b.zarr.sig").is_file()
+
+
+def test_write_zarr_streams_irregular_dask_chunks(tmp_path: pathlib.Path) -> None:
+    """Dask data with irregular chunks are written without loading them first."""
+    from ml_evaluation.io import write_zarr
+
+    calls: list[tuple[int, ...]] = []
+    field = _counted_field(calls).chunk({"time": (1, 3, 2)})
+    expected = field.values
+
+    # A diagnostics bundle: "value" is rechunked to the Zarr encoding chunks
+    bundle_path = tmp_path / "bundle.zarr"
+    write_zarr({"tas_series": field}, str(bundle_path), mode="w", var="tas")
+    np.testing.assert_allclose(
+        xr.open_zarr(str(bundle_path))["value"].sel(diagnostic="tas_series"),
+        expected,
+    )
+
+    # A plain Dataset: its Dask variables get regular chunks
+    plain_path = tmp_path / "plain.zarr"
+    write_zarr(xr.Dataset({"tas": field}), str(plain_path), mode="w")
+    np.testing.assert_allclose(xr.open_zarr(str(plain_path))["tas"], expected)
+
+
+def test_write_json_computes_shared_work_once(tmp_path: pathlib.Path) -> None:
+    """Scalars derived from the same lazy input read it once, not once each."""
+    import json
+    from ml_evaluation.io import write_json
+
+    calls: list[tuple[int, ...]] = []
+    field = _counted_field(calls)
+    path = tmp_path / "m.json"
+
+    write_json({"mean": field.mean(), "max": field.max()}, str(path))
+
+    assert len(calls) == 3
+    assert json.loads(path.read_text()) == {"mean": 47.5, "max": 95.0}
+
+
 def _write_period(path: pathlib.Path, start: str, end: str) -> None:
     """Write a small daily NetCDF file (pr in mm/day) on a 2x2 grid."""
     times = xr.date_range(start, end, calendar="standard", freq="D")

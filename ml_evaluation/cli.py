@@ -43,6 +43,7 @@ from ml_evaluation.io import (
     write_json,
     write_netcdf,
     write_zarr,
+    write_zarr_many,
 )
 from ml_evaluation.transformations import (
     align_dims,
@@ -1335,21 +1336,20 @@ def fast(
 
     # Store metrics to Zarr
 
+    # Computed together, so work the stores share (reading x0/x1, the PSDs
+    # behind both the RALSD/TLSD floats and the PSD stores) is done once
     metrics_path_field = _get_output_path(output, "metrics_fast_field.zarr")
-    write_zarr(metrics_field, metrics_path_field, mode="w", var=var)
-
-    metrics_path_float = _get_output_path(output, "metrics_fast_float.zarr")
-    write_zarr(metrics_float, metrics_path_float, mode="w", var=var)
-
+    stores: dict[str, dict[str, Any]] = {
+        metrics_path_field: metrics_field,
+        _get_output_path(output, "metrics_fast_float.zarr"): metrics_float,
+    }
     if var == "pr":
-        metrics_pr_path = _get_output_path(output, "metrics_fast_pr_field.zarr")
-        write_zarr(metrics_pr_field, metrics_pr_path, mode="w", var=var)
-
-    metrics_psd_path = _get_output_path(output, "metrics_fast_psd.zarr")
-    write_zarr(metrics_psd, metrics_psd_path, mode="w", var=var)
-
-    metrics_tpsd_path = _get_output_path(output, "metrics_fast_tpsd.zarr")
-    write_zarr(metrics_tpsd, metrics_tpsd_path, mode="w", var=var)
+        stores[_get_output_path(output, "metrics_fast_pr_field.zarr")] = (
+            metrics_pr_field
+        )
+    stores[_get_output_path(output, "metrics_fast_psd.zarr")] = metrics_psd
+    stores[_get_output_path(output, "metrics_fast_tpsd.zarr")] = metrics_tpsd
+    write_zarr_many(stores, mode="w", var=var)
 
     click.echo(f"Saved all fast-track metrics to {metrics_path_field} etc...")
 
@@ -1747,13 +1747,17 @@ def signal(
 
     click.echo(_MSG_COMBINING_SAVING)
     field_path = _get_output_path(output, "metrics_signal_field.zarr")
-    write_zarr(field, field_path, mode="w", var=var)
-    series_path = _get_output_path(output, "metrics_signal_series.zarr")
-    write_zarr(series, series_path, mode="w", var=var)
-    month_path = _get_output_path(output, "metrics_signal_month.zarr")
-    write_zarr(month, month_path, mode="w", var=var)
-    float_path = _get_output_path(output, "metrics_signal_float.zarr")
-    write_zarr(flt, float_path, mode="w", var=var)
+    # Computed together, so the hist/fut reads they share are done once
+    write_zarr_many(
+        {
+            field_path: field,
+            _get_output_path(output, "metrics_signal_series.zarr"): series,
+            _get_output_path(output, "metrics_signal_month.zarr"): month,
+            _get_output_path(output, "metrics_signal_float.zarr"): flt,
+        },
+        mode="w",
+        var=var,
+    )
 
     click.echo(f"Saved all signal metrics to {field_path} etc...")
     click.echo("Climate-change-signal workflow complete.")
@@ -2468,29 +2472,27 @@ def slow(
         "tcoh_series": temp_coh,
     }
 
+    # Computed together, so the x0/x1 reads the stores share are done once
     metrics_path_field = _get_output_path(output, "metrics_slow_field.zarr")
-    write_zarr(metrics, metrics_path_field, mode="w", var=var)
-
-    metrics_path_series = _get_output_path(output, "metrics_slow_series.zarr")
-    write_zarr(metrics_series, metrics_path_series, mode="w", var=var)
-
-    metrics_tcoh_path = _get_output_path(output, "metrics_slow_tcoh.zarr")
-    write_zarr(metrics_tcoh, metrics_tcoh_path, mode="w", var=var)
-
+    stores: dict[str, dict[str, Any]] = {
+        metrics_path_field: metrics,
+        _get_output_path(output, "metrics_slow_series.zarr"): metrics_series,
+        _get_output_path(output, "metrics_slow_tcoh.zarr"): metrics_tcoh,
+    }
     if var == "pr":
-        metrics_pr_path = _get_output_path(output, "metrics_slow_pr_field.zarr")
-        write_zarr(metrics_pr_field, metrics_pr_path, mode="w", var=var)
-
+        stores[_get_output_path(output, "metrics_slow_pr_field.zarr")] = (
+            metrics_pr_field
+        )
     if var == "tasmax":
-        metrics_tx_path = _get_output_path(output, "metrics_slow_tasmax_field.zarr")
-        write_zarr(metrics_tasmax, metrics_tx_path, mode="w", var=var)
-
+        stores[_get_output_path(output, "metrics_slow_tasmax_field.zarr")] = (
+            metrics_tasmax
+        )
     if var == "tasmin":
-        metrics_tn_path = _get_output_path(output, "metrics_slow_tasmin_field.zarr")
-        write_zarr(metrics_tasmin, metrics_tn_path, mode="w", var=var)
-
-    metrics_hist_path = _get_output_path(output, "metrics_slow_hist.zarr")
-    write_zarr(metrics_hist, metrics_hist_path, mode="w", var=var)
+        stores[_get_output_path(output, "metrics_slow_tasmin_field.zarr")] = (
+            metrics_tasmin
+        )
+    stores[_get_output_path(output, "metrics_slow_hist.zarr")] = metrics_hist
+    write_zarr_many(stores, mode="w", var=var)
 
     click.echo(f"Saved all slow-track metrics to {metrics_path_field} etc...")
 
@@ -2724,20 +2726,19 @@ def multivar(
         "lhd_float": lhd_ds,
     }
 
+    # Computed together, so the x0/x1 reads the stores share are done once
     metrics_path = _get_output_path(output, "metrics_mv_field.zarr")
-    write_zarr(metrics, metrics_path, mode="w", var=f"{var}_{var2}")
-
-    metrics_path_float = _get_output_path(output, "metrics_mv_float.zarr")
-    write_zarr(metrics_float, metrics_path_float, mode="w", var=f"{var}_{var2}")
-
+    stores: dict[str, dict[str, Any]] = {
+        metrics_path: metrics,
+        _get_output_path(output, "metrics_mv_float.zarr"): metrics_float,
+    }
     if {var, var2} == {"tasmax", "tasmin"}:
-        metrics_dtr = {
+        stores[_get_output_path(output, "metrics_dtr_field.zarr")] = {
             "targ_maxdtr_field": targf_maxdtr_ds,
             "pred_maxdtr_field": predf_maxdtr_ds,
             "bias_maxdtr_field": biasf_maxdtr_ds,
         }
-        metrics_dtr_path = _get_output_path(output, "metrics_dtr_field.zarr")
-        write_zarr(metrics_dtr, metrics_dtr_path, mode="w", var=f"{var}_{var2}")
+    write_zarr_many(stores, mode="w", var=f"{var}_{var2}")
 
     click.echo(f"Saved all multi-variate metrics to {metrics_path} etc...")
 
@@ -3014,11 +3015,16 @@ def prob(
 
     click.echo(_MSG_COMBINING_SAVING)
 
+    # Computed together, so the x0/x1 reads the stores share are done once
     metrics_path_field = _get_output_path(output, "metrics_prob_field.zarr")
-    write_zarr(metrics_field, metrics_path_field, mode="w", var=var)
-
-    metrics_path_float = _get_output_path(output, "metrics_prob_float.zarr")
-    write_zarr(metrics_float, metrics_path_float, mode="w", var=var)
+    write_zarr_many(
+        {
+            metrics_path_field: metrics_field,
+            _get_output_path(output, "metrics_prob_float.zarr"): metrics_float,
+        },
+        mode="w",
+        var=var,
+    )
 
     click.echo(f"Saved all probabilistic based metrics to {metrics_path_field} etc...")
 
