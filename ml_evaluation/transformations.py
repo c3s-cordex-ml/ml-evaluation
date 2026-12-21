@@ -314,6 +314,23 @@ def align_calendar(
     return x0_ds, x1_ds
 
 
+# Precipitation ``units`` labels, lower case: fluxes and daily amounts
+PRECIP_FLUX_UNITS: frozenset[str] = frozenset(
+    {
+        "kg m-2 s-1",
+        "kg/m2/s",
+        "kg m^-2 s^-1",
+        "kg.m-2.s-1",
+        "kg m**-2 s**-1",
+        "mm/s",
+        "mm s-1",
+    }
+)
+PRECIP_DAILY_UNITS: frozenset[str] = frozenset(
+    {"mm/day", "mm day-1", "mm d-1", "mm.day-1", "mm/d", "mm"}
+)
+
+
 def convert_threshold_units(x0_ds, var):
     """
     Hardcoded index functions thresholds assume units:
@@ -388,16 +405,6 @@ def standardize_precip_units(ds: xr.Dataset, var: str) -> xr.Dataset:
 
     SECONDS_PER_DAY = 86400.0
     THRESHOLD = 0.1
-    PRECIP_FLUX_UNITS = {
-        "kg m-2 s-1",
-        "kg/m2/s",
-        "kg m^-2 s^-1",
-        "kg.m-2.s-1",
-        "kg m**-2 s**-1",
-        "mm/s",
-        "mm s-1",
-    }
-    PRECIP_DAILY_UNITS = {"mm/day", "mm day-1", "mm d-1", "mm.day-1", "mm/d", "mm"}
 
     attrs = dict(ds[var].attrs)
     raw_units = attrs.get("units")

@@ -46,6 +46,8 @@ from ml_evaluation.io import (
     write_zarr_many,
 )
 from ml_evaluation.transformations import (
+    PRECIP_DAILY_UNITS,
+    PRECIP_FLUX_UNITS,
     align_dims,
     convert_threshold_units,
     spatial_dims,
@@ -65,6 +67,7 @@ _MSG_PR_FLUX_TO_MM: str = (
 )
 _MSG_COMBINING_SAVING: str = "Combining and saving metrics..."
 _NON_NEGATIVE_VARS: frozenset[str] = frozenset({"pr", "hurs", "rlds", "rsds"})
+_PR_UNITS_BY_KIND: dict[str, str] = {"flux": "kg m-2 s-1", "daily": "mm/day"}
 
 
 def _get_output_path(base: str, default_name: str) -> str:
@@ -211,6 +214,51 @@ def _maybe_start_dask(
     return client
 
 
+def _pr_units_kind(units: Any) -> str | None:
+    """
+    Classify a ``pr`` ``units`` label as ``"flux"``, ``"daily"`` or None.
+
+    None means the label is missing or not one of the recognised spellings
+    (:data:`PRECIP_FLUX_UNITS`, :data:`PRECIP_DAILY_UNITS`).
+    """
+    label = "" if units is None else str(units).strip().lower()
+    if label in PRECIP_FLUX_UNITS:
+        return "flux"
+    if label in PRECIP_DAILY_UNITS:
+        return "daily"
+    return None
+
+
+def _warn_pr_units_label(name: str, units: Any, max_value: float) -> None:
+    """
+    Warn when a ``pr`` units label disagrees with the magnitude of the data.
+
+    Daily amounts (mm/day) reach well above 1 and fluxes (kg m-2 s-1) stay far
+    below it, so a maximum above 1 under a flux label, or below 1 under a
+    daily label, suggests the label is wrong. Unrecognised or missing labels,
+    and data whose maximum is NaN, 0 (all dry) or exactly 1, are not judged.
+
+    Parameters
+    ----------
+    name : str
+        Dataset name used in the message (e.g. ``"x0"``).
+    units : Any
+        The ``units`` attribute of the ``pr`` variable, or None.
+    max_value : float
+        Maximum of the ``pr`` data.
+    """
+    kind = _pr_units_kind(units)
+    if kind is None or not max_value > 0 or max_value == 1:
+        return
+    looks_like = "daily" if max_value > 1 else "flux"
+    if looks_like != kind:
+        click.echo(
+            f"WARNING: {name} pr is labelled '{units}', but its maximum "
+            f"({max_value:.3g}) suggests {_PR_UNITS_BY_KIND[looks_like]}: "
+            "the units label may be wrong"
+        )
+
+
 def _harmonize_pr_units(
     x0_ds: xr.Dataset,
     x1_ds: xr.Dataset,
@@ -218,6 +266,17 @@ def _harmonize_pr_units(
 ) -> None:
     """
     Convert ``x1_ds['pr']`` units to match ``x0_ds['pr']`` when they differ.
+
+    The units are told apart by magnitude (a maximum above or below 1), not by
+    the ``units`` attribute, so a wrong label cannot cause a wrong conversion.
+    The labels are still read: a warning is printed for each dataset whose
+    label disagrees with the magnitude of its data. After a conversion, x1's
+    ``units`` attribute is set to the units it was converted to.
+
+    Both maxima are computed in a single pass. Call it after
+    :func:`align_dims`, so only the aligned time steps and the selected member
+    are read, but before any season filter, which could leave too few wet days
+    for the magnitude test.
 
     Parameters
     ----------
@@ -234,12 +293,22 @@ def _harmonize_pr_units(
     """
     if "pr" not in var_names:
         return
-    if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
+    import dask
+
+    x0_max, x1_max = (
+        float(m) for m in dask.compute(x0_ds["pr"].max(), x1_ds["pr"].max())
+    )
+    _warn_pr_units_label("x0", x0_ds["pr"].attrs.get("units"), x0_max)
+    _warn_pr_units_label("x1", x1_ds["pr"].attrs.get("units"), x1_max)
+
+    if x1_max > 1 and x0_max < 1:
         click.echo(_MSG_PR_MM_TO_FLUX)
         x1_ds["pr"] = x1_ds["pr"] / 86400.0
-    if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
+        x1_ds["pr"].attrs["units"] = _PR_UNITS_BY_KIND["flux"]
+    elif x1_max < 1 and x0_max > 1:
         click.echo(_MSG_PR_FLUX_TO_MM)
         x1_ds["pr"] = x1_ds["pr"] * 86400.0
+        x1_ds["pr"].attrs["units"] = _PR_UNITS_BY_KIND["daily"]
 
 
 def _clip_physical_bounds(
@@ -311,10 +380,10 @@ def _load_and_prepare_univariate_pair(
     click.echo(f"Loading prediction: {x1}")
     x1_ds = load_dataset(x1, chunks=chunks)[[var]]
 
-    _harmonize_pr_units(x0_ds, x1_ds, (var,))
     _clip_physical_bounds(x1_ds, (var,))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
+    _harmonize_pr_units(x0_ds, x1_ds, (var,))
     sdims = spatial_dims(x1_ds, var)
 
     if season_prefilter is not None:
@@ -2591,10 +2660,10 @@ def multivar(
     x0_ds = x0_ds[[var, var2]]
     x1_ds = x1_ds[[var, var2]]
 
-    _harmonize_pr_units(x0_ds, x1_ds, (var, var2))
     _clip_physical_bounds(x1_ds, (var, var2))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
+    _harmonize_pr_units(x0_ds, x1_ds, (var, var2))
     sdims = spatial_dims(x1_ds, var)
 
     scale, shift = convert_threshold_units(x0_ds, var)
