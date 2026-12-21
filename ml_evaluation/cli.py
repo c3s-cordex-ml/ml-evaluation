@@ -197,6 +197,12 @@ def _maybe_start_dask(
 
     cfg = params if params is not None else dask_default_params
     client = Client(**cfg)
+    # Close the client (and the LocalCluster it owns) when the Click command
+    # finishes, whether it returns normally or raises. Outside a Click context
+    # (e.g. direct calls from tests) the caller is responsible for closing it.
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        ctx.call_on_close(client.close)
     if announce_workers:
         click.echo(f"{_MSG_USING_DASK} ({cfg['n_workers']} workers)")
     else:
