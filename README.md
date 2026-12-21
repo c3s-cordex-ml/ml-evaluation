@@ -369,7 +369,6 @@ These optional flags are shared across most `ml-eval` subcommands (see `--help` 
 --member-num <int>         # Evaluate a single ensemble member (>=0, selected by position) or the
                             #   ensemble mean (-1 or omitted). Ignored with a warning if no member
                             #   dimension is present. Not available on `prob`, `benchmark`, or `cdquantiles`.
---force-load <bool>        # Load data fully into memory up front (useful for quick tests on small data)
 --use-dask <bool>          # Use a Dask distributed client for parallel processing
 ```
 

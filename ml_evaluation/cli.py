@@ -272,12 +272,11 @@ def _load_and_prepare_univariate_pair(
     x1: str,
     var: str,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
     season_prefilter: str | None = None,
 ) -> tuple[xr.Dataset, xr.Dataset, str | None, tuple[str, str], float, float]:
     """
-    Load, harmonize, clip, align, and optionally load a univariate ``(x0, x1)`` pair.
+    Load, harmonize, clip, and align a univariate ``(x0, x1)`` pair.
 
     Parameters
     ----------
@@ -289,8 +288,6 @@ def _load_and_prepare_univariate_pair(
         Variable name to select and prepare.
     member_num : int | None
         Optional ensemble member selector passed to ``align_dims``.
-    force_load : bool
-        If True, eagerly load both datasets into memory.
     use_dask : bool
         Whether Dask auto-chunking is enabled.
     season_prefilter : str | None, optional
@@ -317,10 +314,6 @@ def _load_and_prepare_univariate_pair(
         click.echo(f"Filtering data to season/month '{season_prefilter}'...")
         x0_ds = filter_by_monthseason(x0_ds, season_prefilter)
         x1_ds = filter_by_monthseason(x1_ds, season_prefilter)
-
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
 
     scale, shift = convert_threshold_units(x0_ds, var)
     return x0_ds, x1_ds, member_dim, sdims, scale, shift
@@ -939,19 +932,11 @@ _OPT_MEMBER_NUM = click.option(
     default=None,
     help="Option to load just a single member (for ensemble predictions).",
 )
-_OPT_RUNTIME = _compose_options(
-    click.option(
-        "--force-load",
-        type=bool,
-        default=False,
-        help="Option to load data into memory for quick testing of small datasets.",
-    ),
-    click.option(
-        "--use-dask",
-        type=bool,
-        default=False,
-        help="Option to use Dask for parallel processing.",
-    ),
+_OPT_RUNTIME = click.option(
+    "--use-dask",
+    type=bool,
+    default=False,
+    help="Option to use Dask for parallel processing.",
 )
 _OPT_STANDARD_PAIR = _compose_options(
     _OPT_X0,
@@ -973,7 +958,6 @@ def fast(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -999,8 +983,6 @@ def fast(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -1012,7 +994,7 @@ def fast(
 
     click.echo(f"Running fast-track evaluation for variable '{var}'...")
     x0_ds, x1_ds, member_dim, sdims, scale, shift = _load_and_prepare_univariate_pair(
-        x0, x1, var, member_num, force_load, use_dask
+        x0, x1, var, member_num, use_dask
     )
 
     # -------------------
@@ -1416,7 +1398,6 @@ def benchmark(
     output: str,
     season: str | None,
     max_members: int,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """Compute scalar CORDEX-ML-Bench comparison metrics for 'pr' or 'tasmax'.
@@ -1438,8 +1419,6 @@ def benchmark(
     max_members : int
         Maximum number of ensemble members (randomly selected) used when x1 is
         an ensemble. Use 1 to evaluate a single random member.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -1481,10 +1460,6 @@ def benchmark(
         x1_ds = standardize_precip_units(x1_ds, var)
 
     _clip_physical_bounds(x1_ds, (var,))
-
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
 
     # Ensemble mean and single member. The same in deterministic models
     if member_dim is not None:
@@ -1691,7 +1666,6 @@ def signal(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -1725,8 +1699,6 @@ def signal(
         - member >= 0  : select that single member by integer position.
         None (default) also collapses any member dimension to the ensemble mean.
         Ignored (with a warning) if the data has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -1748,10 +1720,6 @@ def signal(
     fut_ds = _select_member(fut_ds, var, member_num)
     # Snap the future grid to the historical one so field arithmetic lines up.
     fut_ds = snap_grid(hist_ds, fut_ds)
-
-    if force_load:
-        hist_ds.load()
-        fut_ds.load()
 
     _clip_physical_bounds(hist_ds, (var,), label="hist")
     _clip_physical_bounds(fut_ds, (var,), label="fut")
@@ -1792,7 +1760,6 @@ def slow(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -1819,8 +1786,6 @@ def slow(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -1832,7 +1797,7 @@ def slow(
 
     click.echo(f"Running slow-track evaluation for variable '{var}'...")
     x0_ds, x1_ds, member_dim, sdims, scale, shift = _load_and_prepare_univariate_pair(
-        x0, x1, var, member_num, force_load, use_dask
+        x0, x1, var, member_num, use_dask
     )
 
     # -------------------
@@ -2557,7 +2522,6 @@ def multivar(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -2591,8 +2555,6 @@ def multivar(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -2624,10 +2586,6 @@ def multivar(
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
     sdims = spatial_dims(x1_ds, var)
-
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
 
     scale, shift = convert_threshold_units(x0_ds, var)
 
@@ -2992,7 +2950,6 @@ def prob(
     output: str,
     season: str | None,
     n_members: str | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -3024,8 +2981,6 @@ def prob(
         writes no ``n_members`` dimension at all -- byte-identical to a run from
         before this option existed. Ignored (with a warning) if x1 has no member
         dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -3037,7 +2992,7 @@ def prob(
 
     click.echo(f"Running probabilistic evaluation for variable '{var}'...")
     x0_ds, x1_ds, member_dim, sdims, _scale, _shift = _load_and_prepare_univariate_pair(
-        x0, x1, var, None, force_load, use_dask
+        x0, x1, var, None, use_dask
     )
 
     sizes = _parse_n_members(n_members)
@@ -3093,7 +3048,6 @@ def cdquantiles(
     output: str,
     member_dim: str | None,
     pool_members: bool,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -3120,8 +3074,6 @@ def cdquantiles(
         spread separately; cdextremes uses the member given by
         --member-num if the file has it, else the first member, with a
         warning.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -3138,11 +3090,6 @@ def cdquantiles(
     x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
 
     x0_ds = x0_ds[[var]]
-
-    # Force loading when testing on smaller datasets so quick to run
-    # Works well on 6 years
-    if force_load:
-        x0_ds.load()
 
     if isinstance(member_dim, str):
         # Over-ride member dimension to be called "member"
@@ -3230,7 +3177,6 @@ def cdextremes(
     thresh_path_pred_10p: str | None,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -3283,8 +3229,6 @@ def cdextremes(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -3298,7 +3242,7 @@ def cdextremes(
         f"Running evaluation wrt calendar day thresholds for variable '{var}'..."
     )
     x0_ds, x1_ds, _member_dim, _sdims, _scale, _shift = (
-        _load_and_prepare_univariate_pair(x0, x1, var, member_num, force_load, use_dask)
+        _load_and_prepare_univariate_pair(x0, x1, var, member_num, use_dask)
     )
 
     (
@@ -3382,7 +3326,6 @@ def binaryevents(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -3409,8 +3352,6 @@ def binaryevents(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -3431,7 +3372,6 @@ def binaryevents(
             x1,
             var,
             member_num,
-            force_load,
             use_dask,
             season_prefilter=season,
         )
