@@ -2441,6 +2441,40 @@ def calc_histdata_xr(
     return phist_ds, qhist_ds, edge_ds
 
 
+def _half_ensemble_spread(ens: np.ndarray, fair_est: bool) -> np.ndarray:
+    """
+    Compute 1/2 * E|X - X'| over the last (member) axis, ignoring NaN members.
+
+    Uses the order-statistics identity
+    sum_ij |x_i - x_j| = 2 * sum_i (2i - m - 1) * x_(i),
+    with x_(i) the i-th smallest of the m valid members. This needs O(M) memory,
+    against O(M^2) for the explicit pairwise differences.
+
+    Parameters
+    ----------
+    ens : np.ndarray
+        Ensemble values, with members along the last axis.
+    fair_est : bool
+        True normalises by the m * (m - 1) pairs with i != j, False by all m^2.
+
+    Returns
+    -------
+    np.ndarray
+        Half spread, with the member axis removed. Zero where only one member
+        is valid, NaN where none is.
+    """
+    m = np.count_nonzero(~np.isnan(ens), axis=-1)
+    rank = np.arange(1, ens.shape[-1] + 1)
+    # np.sort places NaN last, so the first m entries are the valid members.
+    # The integer weights promote to float64, limiting cancellation error.
+    total = np.nansum(
+        (2 * rank - m[..., np.newaxis] - 1) * np.sort(ens, axis=-1), axis=-1
+    )
+    npairs = m * (m - 1) if fair_est else m * m
+    half_spread = np.where(m > 0, total / np.maximum(npairs, 1), np.nan)
+    return half_spread.astype(np.result_type(ens.dtype, np.float32), copy=False)
+
+
 def crps_xr(
     x0: xr.Dataset,
     x1: xr.Dataset,
@@ -2453,6 +2487,9 @@ def crps_xr(
     Compute the crps for two xarray Datasets,
     using the form:
     CRPS(X, y) = E|X - y| - 1/2 * E|X - X'|
+
+    NaN members are ignored point by point: both terms, and the fair spread
+    adjustment, use the number of valid members at each point.
 
     Parameters
     ----------
@@ -2472,7 +2509,8 @@ def crps_xr(
         Season to filter before computing the PSD.
     fair_est : bool
         True includes option to adjust to fair spread estimate,
-        i.e. ignores pairs i=j on diagonal.
+        i.e. ignores pairs i=j on diagonal. The spread is zero where fewer
+        than two members are valid.
 
     Returns
     -------
@@ -2504,20 +2542,26 @@ def crps_xr(
     x0_da = x0_filtered[var]
     x1_da = x1_filtered[var]
 
-    nmembers = x1_da[member_dim].size
-    if nmembers < 2:
-        fair_est = False
+    if x1_da.chunks is not None:
+        # The spread needs all members in one chunk; "auto" on the other dims
+        # stops chunks growing by a factor of the ensemble size.
+        x1_da = x1_da.chunk(
+            {d: (-1 if d == member_dim else "auto") for d in x1_da.dims}
+        )
 
     # Accuracy
     accuracy = abs(x1_da - x0_da).mean(member_dim)
     # Spread
-    pred_i = x1_da
-    pred_j = x1_da.rename({member_dim: member_dim + "_2"})
-    spread = abs(pred_i - pred_j).mean([member_dim, member_dim + "_2"])
-    if fair_est:
-        spread = spread * (nmembers / (nmembers - 1))
+    half_spread = xr.apply_ufunc(
+        _half_ensemble_spread,
+        x1_da,
+        kwargs={"fair_est": fair_est},
+        input_core_dims=[[member_dim]],
+        dask="parallelized",
+        output_dtypes=[np.result_type(x1_da.dtype, np.float32)],
+    )
 
-    crps_da = accuracy - 0.5 * spread
+    crps_da = accuracy - half_spread
 
     if dim is not None:
         crps_da = crps_da.mean(dim=dim)

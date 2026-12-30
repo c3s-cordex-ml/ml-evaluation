@@ -15,6 +15,7 @@ from ml_evaluation.evaluation.diagnostics import (
     bias_index,
     calc_pdf_metric_nparray,
     calc_pdf_metric_xr,
+    crps_xr,
     psd,
     ralsd,
     ratio_index,
@@ -921,3 +922,94 @@ def test_welch_chunk_layout() -> None:
         out = _welch_chunk(x1["pr"].chunk(time=10), {"time"}, mem_factor=4)
     assert len(out.chunks[out.get_axis_num("time")]) == 1
     assert np.prod(out.data.chunksize) * 8 <= 4 << 20
+
+
+def _crps_pair(
+    nmem: int = 6, dtype: type[np.floating] = np.float64
+) -> tuple[xr.Dataset, xr.Dataset]:
+    """Reference and ensemble prediction of random temperature-like values."""
+    rng = np.random.default_rng(0)
+    dims = ("member", "time", "lat", "lon")
+    coords = {"time": pd.date_range("2000-01-01", periods=8, freq="D")}
+    y = rng.normal(280.0, 5.0, size=(8, 3, 4)).astype(dtype)
+    x = rng.normal(280.0, 5.0, size=(nmem, 8, 3, 4)).astype(dtype)
+    return (
+        xr.Dataset({"tas": (dims[1:], y)}, coords=coords),
+        xr.Dataset({"tas": (dims, x)}, coords=coords),
+    )
+
+
+def _crps_pairwise(y: np.ndarray, x: np.ndarray, fair: bool) -> np.ndarray:
+    """CRPS from its definition, looping over the valid members of each point."""
+    out = np.full(y.shape, np.nan)
+    for idx in np.ndindex(y.shape):
+        ens = x[(slice(None), *idx)]
+        ens = ens[~np.isnan(ens)]
+        m = ens.size
+        if m == 0:
+            continue
+        npairs = m * (m - 1) if fair and m > 1 else m * m
+        pairs = np.abs(ens[:, None] - ens[None, :]).sum() / npairs
+        out[idx] = np.abs(ens - y[idx]).mean() - 0.5 * pairs
+    return out
+
+
+@pytest.mark.parametrize("fair_est", [True, False])
+@pytest.mark.parametrize("nmem", [1, 2, 7])
+def test_crps_matches_pairwise_definition(nmem: int, fair_est: bool) -> None:
+    """The sorted form of the spread equals the explicit pairwise one."""
+    x0, x1 = _crps_pair(nmem)
+    out = crps_xr(x0, x1, "tas", fair_est=fair_est)["tas"]
+    ref = _crps_pairwise(x0["tas"].values, x1["tas"].values, fair_est)
+    assert out.dims == x0["tas"].dims
+    np.testing.assert_allclose(out.values, ref, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("fair_est", [True, False])
+def test_crps_ignores_nan_members(fair_est: bool) -> None:
+    """The member count is taken per point, down to one and zero valid members."""
+    x0, x1 = _crps_pair(6)
+    x = x1["tas"].values
+    x[4:, 0] = np.nan  # two members missing
+    x[[0, 3], 1, 0] = np.nan  # missing members need not be the last ones
+    x[1:, 2, 0, 0] = np.nan  # one valid member
+    x[:, 3, 0, 0] = np.nan  # no valid member
+
+    out = crps_xr(x0, x1, "tas", fair_est=fair_est)["tas"]
+    ref = _crps_pairwise(x0["tas"].values, x, fair_est)
+    np.testing.assert_allclose(out.values, ref, rtol=1e-10, atol=1e-12)
+    assert np.isnan(out.values[3, 0, 0])
+    assert np.isnan(out.values).sum() == 1
+
+    # Same score as dropping the missing members altogether
+    dropped = crps_xr(x0, x1.isel(member=slice(0, 4)), "tas", fair_est=fair_est)
+    np.testing.assert_allclose(out.values[0], dropped["tas"].values[0], rtol=1e-10)
+
+
+def test_crps_dask_matches_numpy() -> None:
+    """Members split over chunks give the in-memory result, lazily."""
+    pytest.importorskip("dask")
+    x0, x1 = _crps_pair(6)
+    x1["tas"][2, 0] = np.nan
+    ref = crps_xr(x0, x1, "tas", dim="time")
+    out = crps_xr(x0.chunk(time=3), x1.chunk(member=2, time=5), "tas", dim="time")
+    assert out["tas"].chunks is not None  # still lazy
+    xr.testing.assert_allclose(out.compute(), ref, rtol=1e-10)
+
+
+def test_crps_float32() -> None:
+    """Single precision input keeps its dtype and stays accurate."""
+    x0, x1 = _crps_pair(20, dtype=np.float32)
+    out = crps_xr(x0, x1, "tas")["tas"]
+    ref = _crps_pairwise(
+        x0["tas"].values.astype(float), x1["tas"].values.astype(float), True
+    )
+    assert out.dtype == np.float32
+    np.testing.assert_allclose(out.values, ref, atol=1e-4)
+
+
+def test_crps_requires_member_dim() -> None:
+    """Without an ensemble dimension the CRPS is undefined."""
+    x0, x1 = _crps_pair(2)
+    with pytest.raises(ValueError, match="member dimension"):
+        crps_xr(x0, x1.isel(member=0), "tas")
