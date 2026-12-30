@@ -598,6 +598,7 @@ def _load_calday_threshold_pair(
     targ_calendar: str | None = None,
     pred_calendar: str | None = None,
     member_num: int | None = None,
+    use_dask: bool = False,
 ) -> tuple[xr.Dataset, xr.Dataset]:
     """
     Load and align a target/prediction calendar-day percentile threshold pair.
@@ -628,13 +629,18 @@ def _load_calday_threshold_pair(
     member_num : int | None, optional
         Prediction member evaluated (``--member-num``), used to pick the
         matching member of a per-member prediction threshold.
+    use_dask : bool, optional
+        If True, load the thresholds as Dask arrays. They are later expanded
+        from ``dayofyear`` to the full time axis of the data, which for NumPy
+        thresholds is done in memory and embedded in the Dask graph.
 
     Returns
     -------
     tuple[xr.Dataset, xr.Dataset]
         Aligned ``(target_threshold, pred_threshold)`` datasets.
     """
-    targ_ds = load_dataset(targ_path, chunks=None)
+    chunks = "auto" if use_dask else None
+    targ_ds = load_dataset(targ_path, chunks=chunks)
     click.echo(f"Loaded target threshold file: {targ_path}")
     targ_ds = _single_realisation_threshold(targ_ds, var, targ_path)
     targ_ds = _canonicalize_threshold(targ_ds, var, targ_path)
@@ -643,7 +649,7 @@ def _load_calday_threshold_pair(
             f"WARNING: expected at least 3 dimensions but got: {targ_ds[var].dims}"
         )
 
-    pred_ds = load_dataset(pred_path, chunks=None)
+    pred_ds = load_dataset(pred_path, chunks=chunks)
     click.echo(f"Loaded pred threshold file: {pred_path}")
     pred_ds = _single_realisation_threshold(
         pred_ds, var, pred_path, member_num=member_num
@@ -3186,6 +3192,7 @@ def cdextremes(
         targ_calendar=x0_calendar,
         pred_calendar=x1_calendar,
         member_num=member_num,
+        use_dask=use_dask,
     )
     _warn_threshold_nan_days(targ_var90p_quantile, x0_ds, var, season, "target 90p")
     _warn_threshold_nan_days(pred_var90p_quantile, x1_ds, var, season, "pred 90p")
@@ -3208,6 +3215,7 @@ def cdextremes(
         targ_calendar=x0_calendar,
         pred_calendar=x1_calendar,
         member_num=member_num,
+        use_dask=use_dask,
     )
     _warn_threshold_nan_days(targ_var10p_quantile, x0_ds, var, season, "target 10p")
     _warn_threshold_nan_days(pred_var10p_quantile, x1_ds, var, season, "pred 10p")

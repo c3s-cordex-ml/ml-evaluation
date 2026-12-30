@@ -11,7 +11,8 @@ import pandas as pd
 import xarray as xr
 import pytest
 from click.testing import CliRunner, Result
-from ml_evaluation.cli import main
+from ml_evaluation.cli import _load_calday_threshold_pair, main
+from ml_evaluation.evaluation import indices
 
 
 @pytest.fixture
@@ -925,6 +926,72 @@ def _daily_calendar_nc(
         coords={"time": times, "lat": [45.0, 46.0], "lon": [10.0, 11.0]},
     ).to_netcdf(path)
     return str(path)
+
+
+def _threshold_nc(path: pathlib.Path) -> str:
+    """Write a 366-day tasmax threshold that varies by day and return its path."""
+    rng = np.random.default_rng(5)
+    xr.Dataset(
+        {"tasmax": (["dayofyear", "lat", "lon"], 294.0 + 2.0 * rng.random((366, 2, 2)))}
+    ).assign_coords(
+        dayofyear=np.arange(1, 367), lat=[45.0, 46.0], lon=[10.0, 11.0]
+    ).to_netcdf(path)
+    return str(path)
+
+
+@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day"])
+def test_calday_thresholds_stay_lazy_with_dask(
+    tmp_path: pathlib.Path, calendar: str
+) -> None:
+    """
+    With Dask, thresholds are not expanded to the time axis in memory.
+
+    The event condition must match the NumPy one, and its graph must hold no
+    array as large as the threshold expanded to every time step.
+    """
+    path = _threshold_nc(tmp_path / "thresh.nc")
+    data_path = _daily_calendar_nc(
+        tmp_path / "x.nc", calendar, "2001-01-01", "2004-12-30"
+    )
+    data = xr.open_dataset(data_path, chunks={"time": 200})
+
+    conditions = {}
+    for use_dask in (False, True):
+        pair = _load_calday_threshold_pair(
+            path, path, "tasmax", calendar, calendar, use_dask=use_dask
+        )
+        for threshold in pair:
+            assert (threshold["tasmax"].chunks is not None) == use_dask
+        conditions[use_dask] = indices._resolve_event_condition(
+            data, "tasmax", pair[0], "gt"
+        )
+
+    xr.testing.assert_equal(conditions[True].compute(), conditions[False].compute())
+    embedded = [
+        value.nbytes
+        for value in dict(conditions[True].__dask_graph__()).values()
+        if isinstance(value, np.ndarray)
+    ]
+    assert max(embedded, default=0) < data["tasmax"].nbytes
+
+
+def test_cli_cdextremes_same_with_and_without_dask(tmp_path: pathlib.Path) -> None:
+    """cdextremes gives the same metrics whether or not Dask is used."""
+    path = _threshold_nc(tmp_path / "thresh.nc")
+    x0 = _daily_calendar_nc(tmp_path / "x0.nc", "noleap", "2001-01-01", "2002-12-31")
+    x1 = _daily_calendar_nc(
+        tmp_path / "x1.nc", "noleap", "2001-01-01", "2002-12-31", offset=1.0
+    )
+    results = {}
+    for use_dask in ("True", "False"):
+        output = str(tmp_path / f"dask_{use_dask}")
+        args = ["cdextremes", "--x0", x0, "--x1", x1, "--var", "tasmax"]
+        args += ["--thresh-path-90p", path, "--thresh-path-10p", path]
+        args += ["--output", output, "--use-dask", use_dask]
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 0, result.output
+        results[use_dask] = xr.open_zarr(f"{output}_metrics_cdextremes.zarr").load()
+    xr.testing.assert_allclose(results["True"], results["False"])
 
 
 def test_cli_cdextremes_converts_threshold_calendar(tmp_path: pathlib.Path) -> None:
