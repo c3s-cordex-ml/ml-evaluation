@@ -17,7 +17,8 @@ from ml_evaluation.evaluation.diagnostics import (
     psd,
     ralsd,
     calc_pdf_metric_xr,
-    calc_histdata_xr,
+    calc_pdf_metrics_xr,
+    calc_flat_pdf_xr,
     bias_multivariable_correlation,
     bs_xr,
     crps_xr,
@@ -1872,167 +1873,45 @@ def slow(
     )
 
     # -------------------
-    # Distribution scores per grid point
-    # -------------------
-
-    # Compute Wasserstein Distance (over time): field
-    click.echo("Computing Wasserstein Distance (over time): field...")
-    wdf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        typedistance="wd",
-        member_name=member_dim,
-    )
-
-    # Compute Wasserstein Distance hist method (over time): field
-    click.echo("Computing Wasserstein Distance hist method (over time): field...")
-    wdhf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="wdh",
-        member_name=member_dim,
-    )
-
-    # Compute FCSS (over time): field
-    click.echo("Computing FCSS (over time): field...")
-    fcssf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="fcss",
-        member_name=member_dim,
-    )
-
-    # Compute PSS (over time): field
-    click.echo("Computing PSS (over time): field...")
-    pssf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="pss",
-        member_name=member_dim,
-    )
-
-    # Compute LHD (over time): field
-    click.echo("Computing LHD (over time): field...")
-    lhdf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="lhd",
-        member_name=member_dim,
-    )
-
-    # -------------------
     # Distribution scores for flattened data
     # -------------------
 
-    # Compute Wasserstein Distance hist method (over time, lat, lon): float
+    # Compute histogram and its scores (over time, lat, lon): series and floats
     click.echo(
-        "Computing Wasserstein Distance hist method (over time, lat, lon): float..."
+        "Computing histogram, Wasserstein Distance hist method, FCSS, PSS and LHD "
+        "(over time, lat, lon)..."
     )
-    wdh_ds = calc_pdf_metric_xr(
+    hist_scores = ("wdh", "fcss", "pss", "lhd")
+    pdf_float, (targ_hist_ds, pred_hist_ds, bins_hist_ds) = calc_flat_pdf_xr(
         x0_ds,
         x1_ds,
         var=var,
-        season=season,
-        index_fn=None,
+        typedistances=hist_scores,
         dim=("time", *sdims),
-        bins_arr=None,
+        season=season,
         nbins=100,
         bin_target_only=True,
-        typedistance="wdh",
         member_name=member_dim,
     )
 
-    # Compute FCSS (over time, lat, lon): float
-    click.echo("Computing FCSS (over time, lat, lon): float...")
-    fcss_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time", *sdims),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="fcss",
-        member_name=member_dim,
-    )
+    # -------------------
+    # Distribution scores per grid point
+    # -------------------
 
-    # Compute PSS (over time, lat, lon): float
-    click.echo("Computing PSS (over time, lat, lon): float...")
-    pss_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time", *sdims),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="pss",
-        member_name=member_dim,
+    # Same bins as above, so the data range is not computed again
+    click.echo(
+        "Computing Wasserstein Distance (exact and hist method), FCSS, PSS and LHD "
+        "(over time): field..."
     )
-
-    # Compute LHD (over time, lat, lon): float
-    click.echo("Computing LHD (over time, lat, lon): float...")
-    lhd_ds = calc_pdf_metric_xr(
+    pdf_field = calc_pdf_metrics_xr(
         x0_ds,
         x1_ds,
         var=var,
+        typedistances=("wd", *hist_scores),
         season=season,
-        index_fn=None,
-        dim=("time", *sdims),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="lhd",
+        dim=("time",),
+        bins_arr=bins_hist_ds[var].values,
         member_name=member_dim,
-    )
-
-    # Compute histogram (over flattened dims): series
-    click.echo("Computing histogram (over flattened dims): series...")
-    targ_hist_ds, pred_hist_ds, bins_hist_ds = calc_histdata_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
     )
 
     # -------------------
@@ -2471,11 +2350,11 @@ def slow(
     metrics = {
         "bias_annstd_field": biasf_annstd_ds,
         "bias_p90_field": biasf_p90_ds,
-        "wd_field": wdf_ds,
-        "wdh_field": wdhf_ds,
-        "fcss_field": fcssf_ds,
-        "pss_field": pssf_ds,
-        "lhd_field": lhdf_ds,
+        "wd_field": pdf_field["wd"],
+        "wdh_field": pdf_field["wdh"],
+        "fcss_field": pdf_field["fcss"],
+        "pss_field": pdf_field["pss"],
+        "lhd_field": pdf_field["lhd"],
         "pcorr_field": pcorrf_ds,
         "scorr_field": scorrf_ds,
         "targ_annstd_field": targf_annstd_ds,
@@ -2488,10 +2367,10 @@ def slow(
         "targ_hist_series": targ_hist_ds,
         "pred_hist_series": pred_hist_ds,
         "bins_hist_series": bins_hist_ds,
-        "wdh_float": wdh_ds,
-        "fcss_float": fcss_ds,
-        "pss_float": pss_ds,
-        "lhd_float": lhd_ds,
+        "wdh_float": pdf_float["wdh"],
+        "fcss_float": pdf_float["fcss"],
+        "pss_float": pdf_float["pss"],
+        "lhd_float": pdf_float["lhd"],
     }
 
     metrics_series = {

@@ -13,8 +13,11 @@ import pytest
 from ml_evaluation.evaluation import indices
 from ml_evaluation.evaluation.diagnostics import (
     bias_index,
+    calc_flat_pdf_xr,
+    calc_histdata_xr,
     calc_pdf_metric_nparray,
     calc_pdf_metric_xr,
+    calc_pdf_metrics_xr,
     crps_xr,
     psd,
     ralsd,
@@ -1013,3 +1016,92 @@ def test_crps_requires_member_dim() -> None:
     x0, x1 = _crps_pair(2)
     with pytest.raises(ValueError, match="member dimension"):
         crps_xr(x0, x1.isel(member=0), "tas")
+
+
+_ALL_DISTANCES = ("wd", "wdh", "fcss", "pss", "lhd", "jsd", "alhd")
+
+
+def _pdf_pair(chunked: bool) -> tuple[xr.Dataset, xr.Dataset]:
+    """Target and 3-member prediction, with a NaN point in both."""
+    rng = np.random.default_rng(0)
+    a0 = rng.gamma(0.6, 5.0, (400, 3, 4)).astype("f4")
+    a1 = rng.gamma(0.7, 5.0, (3, 400, 3, 4)).astype("f4")
+    a0[:, 0, 0] = a1[:, :, 0, 0] = np.nan
+    time = pd.date_range("2000-01-01", periods=400)
+    dims = ("time", "lat", "lon")
+    x0 = xr.Dataset({"pr": (dims, a0)}, coords={"time": time})
+    x1 = xr.Dataset({"pr": (("member", *dims), a1)}, coords={"time": time})
+    if chunked:
+        return x0.chunk(time=90, lat=2), x1.chunk(time=150, member=1)
+    return x0, x1
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("dim", [("time",), ("time", "lat", "lon", "member")])
+@pytest.mark.filterwarnings("ignore")
+def test_calc_pdf_metrics_xr_matches_single_metrics(
+    dim: tuple[str, ...], chunked: bool
+) -> None:
+    """One shared-histogram call equals one call per metric, NumPy or Dask."""
+    x0, x1 = _pdf_pair(chunked)
+    kw: dict[str, Any] = dict(
+        var="pr", dim=dim, season="DJF", member_name="member", nbins=15, min_freq=2
+    )
+    names = _ALL_DISTANCES if len(dim) == 1 else _ALL_DISTANCES[1:]
+    result = calc_pdf_metrics_xr(x0, x1, typedistances=names, **kw)
+    x0_np, x1_np = _pdf_pair(False)
+    assert list(result) == list(names)
+    for name in names:
+        expected = calc_pdf_metric_xr(x0_np, x1_np, typedistance=name, **kw)
+        xr.testing.assert_allclose(result[name].compute(), expected)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("dim", [("time", "lat", "lon"), None])
+def test_calc_flat_pdf_xr_matches_separate_calls(
+    dim: tuple[str, ...] | None, chunked: bool
+) -> None:
+    """One-pass scores (per member, or pooled) and histograms equal separate calls."""
+    x0, x1 = _pdf_pair(chunked)
+    names = _ALL_DISTANCES[1:]
+    kw: dict[str, Any] = dict(var="pr", season="DJF", nbins=15)
+    metrics, hist = calc_flat_pdf_xr(
+        x0, x1, typedistances=names, dim=dim, member_name="member", **kw
+    )
+    for name in names:
+        expected = calc_pdf_metric_xr(
+            x0, x1, typedistance=name, dim=dim, member_name="member", **kw
+        )
+        assert expected["pr"].dims == (("member",) if dim else ())
+        xr.testing.assert_allclose(metrics[name], expected.compute())
+    for res, exp in zip(hist, calc_histdata_xr(x0, x1, **kw)):
+        xr.testing.assert_identical(res, exp)
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        calc_flat_pdf_xr(x0, x1, typedistances=names, **kw)
+
+
+@pytest.mark.parametrize("var", ["pr", "tasmax"])
+def test_monthly_cycle_is_lazy_and_matches_numpy(var: str) -> None:
+    """The monthly cycle triggers no Dask compute and equals the NumPy result."""
+    import dask
+
+    from ml_evaluation.evaluation import signal
+
+    rng = np.random.default_rng(0)
+    time = pd.date_range("2000-01-01", "2001-12-31")
+    ds = xr.Dataset(
+        {var: (("time", "lat", "lon"), rng.gamma(0.6, 5.0, (len(time), 3, 4)))},
+        coords={"time": time, "lat": np.arange(3.0), "lon": np.arange(4.0)},
+    )
+
+    def _no_compute(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("computed eagerly")
+
+    specs = signal.build_index_specs()
+    for key in signal.signal_index_keys(var):
+        with dask.config.set(scheduler=_no_compute):
+            lazy = signal._monthly_cycle(ds.chunk(time=100), var, specs[key])
+        assert lazy.chunks is not None
+        expected = signal._monthly_cycle(ds, var, specs[key])
+        assert expected.dims == ("month",) and set(expected.coords) == {"month"}
+        xr.testing.assert_allclose(lazy.compute(), expected)

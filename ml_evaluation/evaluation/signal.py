@@ -303,20 +303,20 @@ def _annual_series(
 
 
 def _monthly_cycle(ds: xr.Dataset, var: str, spec: IndexSpec) -> xr.DataArray:
-    """Raw monthly annual-cycle: index per calendar month, spatial-mean -> (12,)."""
+    """Raw monthly annual-cycle: index per calendar month, spatial-mean -> (12,).
+
+    Stays lazy for Dask-backed input, so all months and indices are computed
+    together with the other signal outputs.
+    """
     vals = []
     for m in MONTHS:
         sub = filter_by_monthseason(ds, m)
         out = spec.index_fn(sub, var=var, **spec.kwargs)
         da = out[var] if isinstance(out, xr.Dataset) else out
-        vals.append(
-            float(_spatial_mean(_drop_extra(da, keep=spatial_dims_present(da))))
-        )
-    return xr.DataArray(
-        np.asarray(vals, dtype="float64"),
-        dims=["month"],
-        coords={"month": np.arange(1, 13)},
-    )
+        val = _spatial_mean(_drop_extra(da, keep=spatial_dims_present(da)))
+        # Values only: drop scalar coords (e.g. "quantile"), name and attrs
+        vals.append(xr.DataArray(val.data).astype("float64"))
+    return xr.concat(vals, dim="month").assign_coords(month=np.arange(1, 13))
 
 
 def compute_signal(
