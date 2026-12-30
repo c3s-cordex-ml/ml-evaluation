@@ -889,9 +889,9 @@ def test_chunk_for_welch_layout() -> None:
         a, b = _chunk_for_welch(
             x0["pr"].chunk(time=10), x1["pr"].chunk(time=10), "time", {"member"}
         )
-    assert len(a.chunks[a.get_axis_num("time")]) == 1
-    assert len(b.chunks[b.get_axis_num("time")]) == 1
-    assert len(b.chunks[b.get_axis_num("member")]) == 1
+    assert len(a.chunksizes["time"]) == 1
+    assert len(b.chunksizes["time"]) == 1
+    assert len(b.chunksizes["member"]) == 1
     for d in ("lat", "lon"):
         assert a.chunksizes[d] == b.chunksizes[d]
     # Chunk budget is a fraction of array.chunk-size (8 MiB / 8 = 1 MiB)
@@ -969,7 +969,7 @@ def test_welch_chunk_layout() -> None:
     _, x1 = _coherence_pair(ntime=400, nmem=4, ny=64, nx=64)
     with dask.config.set({"array.chunk-size": "16MiB"}):
         out = _welch_chunk(x1["pr"].chunk(time=10), {"time"}, mem_factor=4)
-    assert len(out.chunks[out.get_axis_num("time")]) == 1
+    assert len(out.chunksizes["time"]) == 1
     assert np.prod(out.data.chunksize) * 8 <= 4 << 20
 
 
