@@ -157,6 +157,12 @@ def season_std(x: xr.Dataset, var: str, season: str | None = None) -> xr.Dataset
     return x_filtered[[var]].std("time", skipna=True)
 
 
+# Input bytes per Dask block in calday_quantile. A task needs several times its
+# block size (day-window copies), and small blocks share out evenly between
+# workers, so blocks are smaller than Dask's default of 128 MiB.
+_CALDAY_BLOCK_SIZE: str = "16MiB"
+
+
 def calday_quantile(
     x: xr.Dataset,
     var: str,
@@ -182,6 +188,10 @@ def calday_quantile(
     :func:`threshold_dayofyear`, which maps 1 March to 31 December of
     non-leap years onto days 61-366. Other calendars ("noleap", "360_day",
     "all_leap", ...) are used as they are.
+
+    Dask input gives a lazy result. It is rechunked so that each block holds
+    the whole time series (and all pooled members) of a patch of grid points,
+    and each block is one task.
 
     Parameters
     ----------
@@ -209,6 +219,89 @@ def calday_quantile(
         single ``q`` it has a scalar ``quantile`` coordinate; for a sequence,
         a ``quantile`` dimension in the order given.
     """
+    if pool_dim is not None and pool_dim not in x[var].dims:
+        print(
+            f"WARNING: pool_dim='{pool_dim}' is not a dimension of the "
+            "dataset, so nothing is pooled."
+        )
+        pool_dim = None
+
+    if x[var].chunks is not None:
+        return _calday_quantile_dask(x, var, q, padding, pool_dim)
+    return _calday_quantile_numpy(x, var, q, padding, pool_dim)
+
+
+def _calday_quantile_dask(
+    x: xr.Dataset,
+    var: str,
+    q: float | Sequence[float],
+    padding: int,
+    pool_dim: str | None,
+) -> xr.Dataset:
+    """
+    Lazy :func:`calday_quantile`: one task per block of grid points.
+
+    Building the day-window and the day-of-year groups out of Dask operations
+    makes tens of thousands of tasks. Grid points are independent, so
+    :func:`_calday_quantile_numpy` is run on whole blocks instead.
+    """
+    import dask
+
+    da = x[var]
+    core_dims = ["time"] if pool_dim is None else ["time", pool_dim]
+    with dask.config.set({"array.chunk-size": _CALDAY_BLOCK_SIZE}):
+        blocks = da.variable.chunk(
+            {d: -1 if d in core_dims else "auto" for d in da.dims}
+        ).chunksizes
+    da = da.chunk(blocks)  # explicit sizes, so 2-D coordinates get the same
+
+    # Layout of the result (dims, dtype, coordinates, attributes) from a
+    # single grid point of zeros, so no data are read
+    point = x[[var]].isel({d: [0] for d in da.dims if d not in core_dims})
+    point[var] = point[var].copy(data=np.zeros(point[var].shape, dtype=da.dtype))
+    layout = _calday_quantile_numpy(point, var, q, padding, pool_dim)
+    out_dims = [d for d in layout[var].dims if d not in da.dims]
+
+    dtype = layout[var].dtype
+    time = da["time"]
+
+    def _block(values: np.ndarray) -> np.ndarray:
+        """Quantiles of one block, with the core dims last."""
+        block_dims = [f"_dim{i}" for i in range(values.ndim - len(core_dims))]
+        block = xr.Dataset(
+            {var: ([*block_dims, *core_dims], values)},
+            coords={"time": time.variable},
+        )
+        res = _calday_quantile_numpy(block, var, q, padding, pool_dim)[var]
+        # np.nanquantile returns float32 when the first grid point is all NaN
+        # (e.g. sea), so cast to give every block the same dtype
+        return res.transpose(*block_dims, *out_dims).values.astype(dtype, copy=False)
+
+    result = xr.apply_ufunc(
+        _block,
+        da,
+        input_core_dims=[core_dims],
+        output_core_dims=[out_dims],
+        dask="parallelized",
+        output_dtypes=[dtype],
+        dask_gufunc_kwargs={"output_sizes": {d: layout.sizes[d] for d in out_dims}},
+    )
+    result = result.transpose(*layout[var].dims).assign_coords(
+        {c: layout[c] for c in ("dayofyear", "quantile") if c in layout.coords}
+    )
+    result = result.drop_vars([c for c in result.coords if c not in layout.coords])
+    result.attrs = layout[var].attrs
+    return result.to_dataset(name=var).assign_attrs(layout.attrs)
+
+
+def _calday_quantile_numpy(
+    x: xr.Dataset,
+    var: str,
+    q: float | Sequence[float],
+    padding: int,
+    pool_dim: str | None,
+) -> xr.Dataset:
+    """In-memory :func:`calday_quantile`; ``pool_dim`` must exist if given."""
     has_leap_days = str(x["time"].dt.calendar) in LEAP_DAY_CALENDARS
     if has_leap_days:
         x = x.convert_calendar("noleap")
@@ -236,13 +329,7 @@ def calday_quantile(
 
     quantile_dims = [window_dim, "time"]
     if pool_dim is not None:
-        if pool_dim in da_windows.dims:
-            quantile_dims.append(pool_dim)
-        else:
-            print(
-                f"WARNING: pool_dim='{pool_dim}' is not a dimension of the "
-                "dataset, so nothing is pooled."
-            )
+        quantile_dims.append(pool_dim)
 
     # Group by calendar day-of-year, then take the quantile over the
     # day-window, time (all years) and any pooled dimension

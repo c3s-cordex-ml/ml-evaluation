@@ -338,6 +338,103 @@ def test_calday_quantile_several_q_match_single_calls(calendar: str) -> None:
         xr.testing.assert_identical(both.sel(quantile=q), single)
 
 
+def _calday_members_ds(calendar: str = "standard", masked: bool = False) -> xr.Dataset:
+    """Three members on a small curvilinear grid, optionally with a masked point."""
+    times = xr.date_range(
+        "2000-01-01", "2002-12-30", freq="D", calendar=calendar, use_cftime=True
+    )
+    rng = np.random.default_rng(2)
+    data = rng.normal(290.0, 5.0, (len(times), 3, 4, 5)).astype("float32")
+    if masked:
+        data[:, :, 0, 0] = np.nan
+    data[::7, 1, 2, 3] = np.nan  # some missing days
+    lat2d = np.arange(20.0).reshape(4, 5)
+    return xr.Dataset(
+        {"tas": (["time", "member", "rlat", "rlon"], data, {"units": "K"})},
+        coords={
+            "time": times,
+            "member": [0, 1, 2],
+            "rlat": np.arange(4.0),
+            "rlon": np.arange(5.0),
+            "lat": (["rlat", "rlon"], lat2d, {"units": "degrees_north"}),
+            "height": 2.0,
+        },
+        attrs={"source": "test"},
+    )
+
+
+def _assert_calday_dask_matches_numpy(ds: xr.Dataset, **kwargs) -> None:
+    """Lazy and eager calday_quantile give the same values and metadata."""
+    pytest.importorskip("dask")
+    chunks = {d: 2 for d in ds["tas"].dims if d != "time"} | {"time": 100}
+    lazy = calday_quantile(ds.chunk(chunks), "tas", **kwargs)
+    assert lazy["tas"].chunks is not None  # still lazy
+    eager = calday_quantile(ds, "tas", **kwargs)
+    computed = lazy.compute()
+    assert computed["tas"].dtype == lazy["tas"].dtype == np.float64
+    if eager["tas"].dtype == np.float64:
+        xr.testing.assert_identical(computed, eager)
+    else:
+        # NumPy returns float32 when the first grid point is all NaN
+        xr.testing.assert_allclose(computed, eager, rtol=1e-6)
+        xr.testing.assert_identical(computed.drop_vars("tas"), eager.drop_vars("tas"))
+        assert computed["tas"].dims == eager["tas"].dims
+        assert computed["tas"].attrs == eager["tas"].attrs
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("pool_dim", [None, "member"])
+@pytest.mark.parametrize("q", [0.9, [0.9, 0.1]])
+def test_calday_quantile_dask_matches_numpy(
+    q: float | list[float], pool_dim: str | None, masked: bool
+) -> None:
+    """Single or several quantiles, separate or pooled members, masked points."""
+    ds = _calday_members_ds(masked=masked)
+    _assert_calday_dask_matches_numpy(ds, q=q, pool_dim=pool_dim)
+
+
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day"])
+def test_calday_quantile_dask_calendars_and_gaps(calendar: str, gap: bool) -> None:
+    """Every calendar, with and without a month missing from the record."""
+    ds = _calday_members_ds(calendar).isel(member=0, drop=True)
+    if gap:
+        ds = ds.sel(time=ds["time"].dt.month != 2)
+    _assert_calday_dask_matches_numpy(ds, q=[0.9, 0.1])
+
+
+@pytest.mark.parametrize("pool_dim", [None, "member"])
+def test_calday_quantile_dask_blocks(
+    monkeypatch: pytest.MonkeyPatch, pool_dim: str | None
+) -> None:
+    """Few tasks, not some per calendar day, and blocks within the size limit."""
+    pytest.importorskip("dask")
+    ds = _calday_members_ds()
+    series_bytes = ds.sizes["time"] * 4 * (3 if pool_dim else 1)
+    monkeypatch.setattr(
+        "ml_evaluation.evaluation.indices._CALDAY_BLOCK_SIZE", f"{6 * series_bytes}B"
+    )
+    lazy = calday_quantile(ds.chunk(time=-1), "tas", q=[0.9, 0.1], pool_dim=pool_dim)
+    res = lazy["tas"]
+    out_dims = ("dayofyear", "quantile")
+    sizes = [max(res.chunksizes[d]) for d in res.dims if d not in out_dims]
+    assert res.data.npartitions > 1
+    assert np.prod(sizes) <= 6
+    assert len(dict(res.__dask_graph__())) < 20 * res.data.npartitions
+
+
+def test_calday_quantile_absent_pool_dim_warns_once(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An absent pool_dim is reported and ignored, with or without Dask."""
+    ds = _calday_members_ds().isel(member=0, drop=True)
+    for data in (ds, ds.chunk(time=100)):
+        res = calday_quantile(data, "tas", q=0.9, pool_dim="member")
+        assert capsys.readouterr().out.count("nothing is pooled") == 1
+        expected = calday_quantile(ds, "tas", q=0.9)
+        xr.testing.assert_identical(res.compute(), expected)
+
+
 @pytest.mark.parametrize("calendar", ["standard", "noleap"])
 def test_threshold_dayofyear_matches_calendar_dates(calendar: str) -> None:
     """A 366-day threshold is looked up by calendar date in any year."""
