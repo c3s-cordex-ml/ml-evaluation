@@ -1257,43 +1257,73 @@ def _pr_ds(values: np.ndarray, dims: tuple[str, ...]) -> xr.Dataset:
 
 
 @pytest.mark.parametrize(
-    ("x0_scale", "x1_scale", "factor", "message"),
+    ("x0_units", "x0_scale", "x1_units", "x1_scale", "x0_factor", "x1_factor"),
     [
-        (1e-5, 5.0, 1 / 86400.0, "from mm/day to kg/m2/s"),
-        (5.0, 1e-5, 86400.0, "from kg/m2/s to mm/day"),
-        (5.0, 5.0, 1.0, None),
-        (1e-5, 1e-5, 1.0, None),
+        # unlabelled: inferred from magnitude, a flux is converted
+        (None, 1e-5, None, 5.0, 86400.0, 1.0),
+        (None, 5.0, None, 1e-5, 1.0, 86400.0),
+        (None, 1e-5, None, 1e-5, 86400.0, 86400.0),
+        (None, 5.0, None, 5.0, 1.0, 1.0),
+        # labels are trusted, even when the magnitude disagrees
+        ("kg m-2 s-1", 5.0, "mm/day", 5.0, 86400.0, 1.0),
+        ("mm/day", 1e-5, "mm/day", 5.0, 1.0, 1.0),
+        ("mm/day", 1e-5, "kg m-2 s-1", 1e-5, 1.0, 86400.0),
+        # unrecognised label: inferred like a missing one
+        ("kg m-2 s-1", 5.0, "furlongs", 5.0, 86400.0, 1.0),
+        # all-dry x0 says nothing: assumed mm/day
+        (None, 0.0, "kg m-2 s-1", 1e-5, 1.0, 86400.0),
     ],
 )
-def test_harmonize_pr_units(
+def test_canonicalize_pair_pr_to_mm_per_day(
+    x0_units: str | None,
     x0_scale: float,
+    x1_units: str | None,
     x1_scale: float,
-    factor: float,
-    message: str | None,
-    capsys: pytest.CaptureFixture[str],
+    x0_factor: float,
+    x1_factor: float,
 ) -> None:
-    """x1 pr is rescaled only when its magnitude disagrees with x0's."""
-    from ml_evaluation.cli import _harmonize_pr_units
+    """x0 and x1 alike end in mm/day, converted by label, else by magnitude."""
+    from ml_evaluation.cli import _canonicalize_pair
 
     base = np.linspace(0.1, 1.0, 16).reshape(4, 2, 2)
     dims = ("time", "lat", "lon")
     x0 = _pr_ds(base * x0_scale, dims)
     x1 = _pr_ds(base * x1_scale, dims)
+    for ds, units in ((x0, x0_units), (x1, x1_units)):
+        if units is not None:
+            ds["pr"].attrs["units"] = units
 
-    _harmonize_pr_units(x0, x1, ("pr",))
+    x0_out, x1_out = _canonicalize_pair(x0, x1, ("pr",))
 
-    np.testing.assert_allclose(x1["pr"].values, base * x1_scale * factor)
-    out = capsys.readouterr().out
-    if message is None:
-        assert "pr converted" not in out
-    else:
-        assert message in out
+    np.testing.assert_allclose(x0_out["pr"].values, base * x0_scale * x0_factor)
+    np.testing.assert_allclose(x1_out["pr"].values, base * x1_scale * x1_factor)
+    assert x0_out["pr"].attrs["units"] == x1_out["pr"].attrs["units"] == "mm/day"
 
 
-def test_harmonize_pr_units_reads_data_once() -> None:
-    """Both maxima come from one pass, not one scan per comparison."""
+def test_canonicalize_pair_temperature_to_kelvin() -> None:
+    """Temperature in degC becomes K; K is left alone; pr alongside is handled."""
+    from ml_evaluation.cli import _canonicalize_pair
+
+    base = np.linspace(0.1, 1.0, 16).reshape(4, 2, 2)
+    dims = ("time", "lat", "lon")
+    x0 = _pr_ds(base * 1e-5, dims).assign(tasmax=(dims, base * 30.0))
+    x1 = _pr_ds(base * 5.0, dims).assign(tasmax=(dims, base * 30.0 + 273.15))
+    x0["tasmax"].attrs["units"] = "degC"
+    x1["tasmax"].attrs["units"] = "K"
+
+    x0_out, x1_out = _canonicalize_pair(x0, x1, ("pr", "tasmax"))
+
+    np.testing.assert_allclose(x0_out["tasmax"].values, base * 30.0 + 273.15)
+    np.testing.assert_allclose(x1_out["tasmax"].values, base * 30.0 + 273.15)
+    assert x0_out["tasmax"].attrs["units"] == x1_out["tasmax"].attrs["units"] == "K"
+    np.testing.assert_allclose(x0_out["pr"].values, base * 1e-5 * 86400.0)
+    np.testing.assert_allclose(x1_out["pr"].values, base * 5.0)
+
+
+def test_canonicalize_pair_reads_data_once() -> None:
+    """Both maxima come from one pass, not one scan per dataset."""
     import dask.array as dsa
-    from ml_evaluation.cli import _harmonize_pr_units
+    from ml_evaluation.cli import _canonicalize_pair
 
     calls: list[int] = []
 
@@ -1310,16 +1340,16 @@ def test_harmonize_pr_units_reads_data_once() -> None:
     base = np.linspace(0.1, 1.0, 16).reshape(4, 2, 2)
     x0, x1 = _lazy(base * 1e-5), _lazy(base * 5.0)
 
-    _harmonize_pr_units(x0, x1, ("pr",))
+    _canonicalize_pair(x0, x1, ("pr",))
 
     assert len(calls) == 4  # 2 blocks per dataset, each read once
 
 
-def test_harmonize_pr_units_uses_selected_member(tmp_path: pathlib.Path) -> None:
+def test_canonicalize_pair_uses_selected_member(tmp_path: pathlib.Path) -> None:
     """Units are judged on the member evaluated, after alignment.
 
-    A member in different units that is not evaluated must not trigger a
-    conversion of the selected member.
+    A member in different units that is not evaluated must not change how the
+    selected member is converted.
     """
     from ml_evaluation.cli import _load_and_prepare_univariate_pair
 
@@ -1337,7 +1367,9 @@ def test_harmonize_pr_units_uses_selected_member(tmp_path: pathlib.Path) -> None
         str(x0_path), str(x1_path), "pr", member_num=0, use_dask=False
     )
 
-    np.testing.assert_allclose(x1_ds["pr"].squeeze("member").values, base * 1e-5)
+    np.testing.assert_allclose(
+        x1_ds["pr"].squeeze("member").values, base * 1e-5 * 86400.0
+    )
 
 
 @pytest.mark.parametrize(
@@ -1356,7 +1388,7 @@ def test_harmonize_pr_units_uses_selected_member(tmp_path: pathlib.Path) -> None
         (None, 1e-5, "furlongs", 5.0, []),
     ],
 )
-def test_harmonize_pr_units_warns_on_suspect_label(
+def test_canonicalize_pair_warns_on_suspect_label(
     x0_units: str | None,
     x0_scale: float,
     x1_units: str | None,
@@ -1365,7 +1397,7 @@ def test_harmonize_pr_units_warns_on_suspect_label(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A units label that disagrees with the data's magnitude is reported."""
-    from ml_evaluation.cli import _harmonize_pr_units
+    from ml_evaluation.cli import _canonicalize_pair
 
     base = np.linspace(0.1, 1.0, 16).reshape(4, 2, 2)
     dims = ("time", "lat", "lon")
@@ -1375,19 +1407,18 @@ def test_harmonize_pr_units_warns_on_suspect_label(
         if units is not None:
             ds["pr"].attrs["units"] = units
 
-    _harmonize_pr_units(x0, x1, ("pr",))
+    _canonicalize_pair(x0, x1, ("pr",))
 
-    lines = [line for line in capsys.readouterr().out.splitlines() if "label" in line]
+    out = capsys.readouterr().out.splitlines()
+    lines = [line for line in out if "the units label may be wrong" in line]
     assert [line.split()[1] for line in lines] == warned
-    for line in lines:
-        assert "the units label may be wrong" in line
 
 
-def test_harmonize_pr_units_no_label_warning_for_dry_data(
+def test_canonicalize_pair_no_label_warning_for_dry_data(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """All-zero data says nothing about units, so no label is judged."""
-    from ml_evaluation.cli import _harmonize_pr_units
+    from ml_evaluation.cli import _canonicalize_pair
 
     dims = ("time", "lat", "lon")
     x0 = _pr_ds(np.zeros((4, 2, 2)), dims)
@@ -1395,31 +1426,55 @@ def test_harmonize_pr_units_no_label_warning_for_dry_data(
     x0["pr"].attrs["units"] = "mm/day"
     x1["pr"].attrs["units"] = "mm/day"
 
-    _harmonize_pr_units(x0, x1, ("pr",))
+    _canonicalize_pair(x0, x1, ("pr",))
 
     assert "label" not in capsys.readouterr().out
 
 
+def test_unlabelled_flux_pair_evaluated_in_mm_per_day(tmp_path: pathlib.Path) -> None:
+    """An unlabelled flux x0 is converted, so thresholds need no scaling."""
+    from ml_evaluation.cli import _load_and_prepare_univariate_pair
+
+    base = np.linspace(0.1, 0.9, 16).reshape(4, 2, 2)
+    x0_path, x1_path = tmp_path / "x0.nc", tmp_path / "x1.nc"
+    _pr_ds(base * 1e-5, ("time", "lat", "lon")).to_netcdf(x0_path)
+    x1 = _pr_ds(base * 5.0, ("time", "lat", "lon"))
+    x1["pr"].attrs["units"] = "mm/day"
+    x1.to_netcdf(x1_path)
+
+    x0_ds, x1_ds, _, _, scale, shift = _load_and_prepare_univariate_pair(
+        str(x0_path), str(x1_path), "pr", member_num=None, use_dask=False
+    )
+
+    assert (scale, shift) == (1.0, 0.0)
+    np.testing.assert_allclose(x0_ds["pr"].values, base * 1e-5 * 86400.0)
+    np.testing.assert_allclose(x1_ds["pr"].values, base * 5.0)
+
+
 @pytest.mark.parametrize(
-    ("x0_scale", "x1_scale", "x1_units", "expected_units"),
+    ("var", "units", "values", "expected", "expected_units"),
     [
-        (1e-5, 5.0, "mm/day", "kg m-2 s-1"),
-        (5.0, 1e-5, "kg m-2 s-1", "mm/day"),
-        (5.0, 5.0, "mm/day", "mm/day"),  # no conversion: label untouched
+        # older threshold files may be a flux or degC: converted by label
+        ("pr", "kg m-2 s-1", [1e-5, 0.0], [0.864, 0.0], "mm/day"),
+        ("tasmax", "degC", [10.0, 20.0], [283.15, 293.15], "K"),
+        # unlabelled: taken as canonical, never judged by its (small) values
+        ("pr", None, [0.2, 0.0], [0.2, 0.0], "mm/day"),
     ],
 )
-def test_harmonize_pr_units_relabels_converted_x1(
-    x0_scale: float, x1_scale: float, x1_units: str, expected_units: str
+def test_canonicalize_threshold(
+    var: str,
+    units: str | None,
+    values: list[float],
+    expected: list[float],
+    expected_units: str,
 ) -> None:
-    """After a conversion, x1's units label names the units it now holds."""
-    from ml_evaluation.cli import _harmonize_pr_units
+    from ml_evaluation.cli import _canonicalize_threshold
 
-    base = np.linspace(0.1, 1.0, 16).reshape(4, 2, 2)
-    dims = ("time", "lat", "lon")
-    x0 = _pr_ds(base * x0_scale, dims)
-    x1 = _pr_ds(base * x1_scale, dims)
-    x1["pr"].attrs["units"] = x1_units
+    ds = xr.Dataset({var: (["dayofyear"], np.array(values))})
+    if units is not None:
+        ds[var].attrs["units"] = units
 
-    _harmonize_pr_units(x0, x1, ("pr",))
+    out = _canonicalize_threshold(ds, var, "thresh.nc")
 
-    assert x1["pr"].attrs["units"] == expected_units
+    np.testing.assert_allclose(out[var].values, expected)
+    assert out[var].attrs["units"] == expected_units

@@ -183,6 +183,7 @@ import matplotlib.pyplot as plt
 import cartopy.crs as ccrs
 import cartopy.feature
 
+from ml_evaluation.transformations import precip_kind_from_label
 from ml_evaluation.viz.plot_hexagon import (
     metrics_dir,
     normalize_paths,
@@ -571,15 +572,10 @@ def _resolve_pr_scale(data: xr.DataArray, units: str | None) -> float:
     float
         Scale factor (``86400.0`` or ``1.0``).
     """
-    if units in {
-        "kg m-2 s-1",
-        "kg/m2/s",
-        "kg m^-2 s^-1",
-        "kg.m-2.s-1",
-        "kg m**-2 s**-1",
-    }:
+    kind = precip_kind_from_label(units)
+    if kind == "flux":
         return 86400.0
-    if units in {"mm/day", "mm day-1", "mm d-1", "mm.day-1"}:
+    if kind == "daily":
         return 1.0
     if data.max() > 1:
         print(

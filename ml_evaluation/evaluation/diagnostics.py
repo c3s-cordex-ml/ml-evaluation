@@ -33,7 +33,7 @@ from ml_evaluation.transformations import spatial_dims
 
 # Reference index values with a magnitude below this are treated as zero when
 # dividing by them (relative bias, ratio): the result is NaN, not inf. Kept tiny
-# because indices are in physical units (e.g. pr in kg m-2 s-1, ~1e-5 per mm/day).
+# because indices are in physical units, which may be small for some variables.
 _DIV_EPS = 1e-12
 _ERR_EXTRA_DIMS = "Error: can't handle x1 with more than one extra dim than x0"
 _ERR_UNEXPECTED_KWARGS = "Unexpected keyword argument(s): "

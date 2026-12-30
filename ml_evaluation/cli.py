@@ -32,7 +32,6 @@ from ml_evaluation.evaluation.diagnostics import (
 import ml_evaluation.evaluation.indices as indices
 from ml_evaluation.evaluation.utils import filter_by_monthseason
 from ml_evaluation.evaluation.signal import (
-    canonicalize_units,
     compute_signal,
     snap_grid,
 )
@@ -46,28 +45,20 @@ from ml_evaluation.io import (
     write_zarr_many,
 )
 from ml_evaluation.transformations import (
-    PRECIP_DAILY_UNITS,
-    PRECIP_FLUX_UNITS,
     align_dims,
+    canonical_units_read_values,
+    canonicalize_units,
     convert_threshold_units,
     spatial_dims,
     spatial_dims_present,
-    standardize_precip_units,
     ensure_member_coords,
 )
 
 BENCHMARK_MEMBER_SEED = 42
 
 _MSG_USING_DASK: str = "Using dask"
-_MSG_PR_MM_TO_FLUX: str = (
-    "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
-)
-_MSG_PR_FLUX_TO_MM: str = (
-    "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
-)
 _MSG_COMBINING_SAVING: str = "Combining and saving metrics..."
 _NON_NEGATIVE_VARS: frozenset[str] = frozenset({"pr", "hurs", "rlds", "rsds"})
-_PR_UNITS_BY_KIND: dict[str, str] = {"flux": "kg m-2 s-1", "daily": "mm/day"}
 
 
 def _get_output_path(base: str, default_name: str) -> str:
@@ -214,66 +205,20 @@ def _maybe_start_dask(
     return client
 
 
-def _pr_units_kind(units: Any) -> str | None:
-    """
-    Classify a ``pr`` ``units`` label as ``"flux"``, ``"daily"`` or None.
-
-    None means the label is missing or not one of the recognised spellings
-    (:data:`PRECIP_FLUX_UNITS`, :data:`PRECIP_DAILY_UNITS`).
-    """
-    label = "" if units is None else str(units).strip().lower()
-    if label in PRECIP_FLUX_UNITS:
-        return "flux"
-    if label in PRECIP_DAILY_UNITS:
-        return "daily"
-    return None
-
-
-def _warn_pr_units_label(name: str, units: Any, max_value: float) -> None:
-    """
-    Warn when a ``pr`` units label disagrees with the magnitude of the data.
-
-    Daily amounts (mm/day) reach well above 1 and fluxes (kg m-2 s-1) stay far
-    below it, so a maximum above 1 under a flux label, or below 1 under a
-    daily label, suggests the label is wrong. Unrecognised or missing labels,
-    and data whose maximum is NaN, 0 (all dry) or exactly 1, are not judged.
-
-    Parameters
-    ----------
-    name : str
-        Dataset name used in the message (e.g. ``"x0"``).
-    units : Any
-        The ``units`` attribute of the ``pr`` variable, or None.
-    max_value : float
-        Maximum of the ``pr`` data.
-    """
-    kind = _pr_units_kind(units)
-    if kind is None or not max_value > 0 or max_value == 1:
-        return
-    looks_like = "daily" if max_value > 1 else "flux"
-    if looks_like != kind:
-        click.echo(
-            f"WARNING: {name} pr is labelled '{units}', but its maximum "
-            f"({max_value:.3g}) suggests {_PR_UNITS_BY_KIND[looks_like]}: "
-            "the units label may be wrong"
-        )
-
-
-def _harmonize_pr_units(
+def _canonicalize_pair(
     x0_ds: xr.Dataset,
     x1_ds: xr.Dataset,
     var_names: tuple[str, ...],
-) -> None:
+) -> tuple[xr.Dataset, xr.Dataset]:
     """
-    Convert ``x1_ds['pr']`` units to match ``x0_ds['pr']`` when they differ.
+    Convert x0 and x1 alike to canonical units: pr in mm/day, temperature in K.
 
-    The units are told apart by magnitude (a maximum above or below 1), not by
-    the ``units`` attribute, so a wrong label cannot cause a wrong conversion.
-    The labels are still read: a warning is printed for each dataset whose
-    label disagrees with the magnitude of its data. After a conversion, x1's
-    ``units`` attribute is set to the units it was converted to.
+    Each variable of each dataset goes through :func:`canonicalize_units`: a
+    recognised ``units`` label is trusted (with a warning if the data's
+    magnitude disagrees with it), and a missing or unrecognised one is inferred
+    from the data's magnitude, with a warning.
 
-    Both maxima are computed in a single pass. Call it after
+    The maxima those checks need are computed in a single pass. Call it after
     :func:`align_dims`, so only the aligned time steps and the selected member
     are read, but before any season filter, which could leave too few wet days
     for the magnitude test.
@@ -283,32 +228,46 @@ def _harmonize_pr_units(
     x0_ds : xr.Dataset
         Reference dataset.
     x1_ds : xr.Dataset
-        Prediction dataset updated in place when ``'pr'`` units mismatch.
+        Prediction dataset.
     var_names : tuple[str, ...]
         Variable names being evaluated.
 
     Returns
     -------
-    None
+    tuple[xr.Dataset, xr.Dataset]
+        ``(x0_ds, x1_ds)`` in canonical units.
     """
-    if "pr" not in var_names:
-        return
     import dask
 
-    x0_max, x1_max = (
-        float(m) for m in dask.compute(x0_ds["pr"].max(), x1_ds["pr"].max())
+    checked = [v for v in var_names if canonical_units_read_values(v)]
+    keys = [(label, v) for label in ("x0", "x1") for v in checked]
+    by_label = {"x0": x0_ds, "x1": x1_ds}
+    maxima = dict(
+        zip(keys, dask.compute(*(by_label[label][v].max() for label, v in keys)))
     )
-    _warn_pr_units_label("x0", x0_ds["pr"].attrs.get("units"), x0_max)
-    _warn_pr_units_label("x1", x1_ds["pr"].attrs.get("units"), x1_max)
+    for label in ("x0", "x1"):
+        for v in var_names:
+            max_value = maxima.get((label, v))
+            by_label[label] = canonicalize_units(
+                by_label[label],
+                v,
+                max_value=None if max_value is None else float(max_value),
+                name=f"{label} {v}",
+            )
+    return by_label["x0"], by_label["x1"]
 
-    if x1_max > 1 and x0_max < 1:
-        click.echo(_MSG_PR_MM_TO_FLUX)
-        x1_ds["pr"] = x1_ds["pr"] / 86400.0
-        x1_ds["pr"].attrs["units"] = _PR_UNITS_BY_KIND["flux"]
-    elif x1_max < 1 and x0_max > 1:
-        click.echo(_MSG_PR_FLUX_TO_MM)
-        x1_ds["pr"] = x1_ds["pr"] * 86400.0
-        x1_ds["pr"].attrs["units"] = _PR_UNITS_BY_KIND["daily"]
+
+def _canonicalize_threshold(ds: xr.Dataset, var: str, path: str) -> xr.Dataset:
+    """
+    Bring a threshold file to the canonical units the data are evaluated in.
+
+    Thresholds written by ``cdquantiles`` carry the units of the data they
+    came from, so older files may be a precipitation flux or degC. The label
+    alone decides: the values are no guide (a 10th-percentile precipitation
+    threshold is mostly zero), so an unlabelled file is taken to be in
+    canonical units, with a warning.
+    """
+    return canonicalize_units(ds, var, name=f"threshold {path}", check_values=False)
 
 
 def _clip_physical_bounds(
@@ -383,7 +342,7 @@ def _load_and_prepare_univariate_pair(
     _clip_physical_bounds(x1_ds, (var,))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
-    _harmonize_pr_units(x0_ds, x1_ds, (var,))
+    x0_ds, x1_ds = _canonicalize_pair(x0_ds, x1_ds, (var,))
     sdims = spatial_dims(x1_ds, var)
 
     if season_prefilter is not None:
@@ -677,6 +636,7 @@ def _load_calday_threshold_pair(
     targ_ds = load_dataset(targ_path, chunks=None)
     click.echo(f"Loaded target threshold file: {targ_path}")
     targ_ds = _single_realisation_threshold(targ_ds, var, targ_path)
+    targ_ds = _canonicalize_threshold(targ_ds, var, targ_path)
     if len(targ_ds[var].dims) < 3:
         click.echo(
             f"WARNING: expected at least 3 dimensions but got: {targ_ds[var].dims}"
@@ -687,6 +647,7 @@ def _load_calday_threshold_pair(
     pred_ds = _single_realisation_threshold(
         pred_ds, var, pred_path, member_num=member_num
     )
+    pred_ds = _canonicalize_threshold(pred_ds, var, pred_path)
     if len(pred_ds[var].dims) < 3:
         click.echo(
             f"WARNING: expected at least 3 dimensions but got: {pred_ds[var].dims}"
@@ -1532,9 +1493,7 @@ def benchmark(
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds)
     sdims = spatial_dims(x1_ds, var)
 
-    if var == "pr":
-        x0_ds = standardize_precip_units(x0_ds, var)
-        x1_ds = standardize_precip_units(x1_ds, var)
+    x0_ds, x1_ds = _canonicalize_pair(x0_ds, x1_ds, (var,))
 
     _clip_physical_bounds(x1_ds, (var,))
 
@@ -1788,9 +1747,13 @@ def signal(
     click.echo(f"Running climate-change-signal workflow for variable '{var}'...")
     chunks = "auto" if use_dask else None
     click.echo(f"Loading hist: {hist}")
-    hist_ds = canonicalize_units(load_dataset(hist, chunks=chunks)[[var]], var)
+    hist_ds = canonicalize_units(
+        load_dataset(hist, chunks=chunks)[[var]], var, name="hist " + var
+    )
     click.echo(f"Loading fut: {fut}")
-    fut_ds = canonicalize_units(load_dataset(fut, chunks=chunks)[[var]], var)
+    fut_ds = canonicalize_units(
+        load_dataset(fut, chunks=chunks)[[var]], var, name="fut " + var
+    )
     # Optionally reduce a member dimension (select one member); member == -1 or
     # None fall through to the ensemble mean taken inside compute_signal.
     hist_ds = _select_member(hist_ds, var, member_num)
@@ -2663,7 +2626,7 @@ def multivar(
     _clip_physical_bounds(x1_ds, (var, var2))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
-    _harmonize_pr_units(x0_ds, x1_ds, (var, var2))
+    x0_ds, x1_ds = _canonicalize_pair(x0_ds, x1_ds, (var, var2))
     sdims = spatial_dims(x1_ds, var)
 
     scale, shift = convert_threshold_units(x0_ds, var)
@@ -3172,7 +3135,7 @@ def cdquantiles(
     click.echo(f"Loading reference: {x0}")
     x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
 
-    x0_ds = x0_ds[[var]]
+    x0_ds = canonicalize_units(x0_ds[[var]], var, name=f"x0 {var}")
 
     if isinstance(member_dim, str):
         # Over-ride member dimension to be called "member"

@@ -55,6 +55,7 @@ import xarray as xr
 from ml_evaluation.evaluation import indices
 from ml_evaluation.evaluation.utils import filter_by_monthseason
 from ml_evaluation.transformations import (
+    canonicalize_units as canonicalize_units,  # re-exported: it used to live here
     snap_horizontal_coords,
     spatial_dims_present,
 )
@@ -77,9 +78,6 @@ MONTHS = [
     "NOV",
     "DEC",
 ]
-
-_FLUX_UNITS = {"kg m-2 s-1", "kg/m2/s", "kg m^-2 s^-1"}
-_DEGC_UNITS = {"degc", "c", "celsius", "degrees_c", "degree_c"}
 
 
 @dataclass(frozen=True)
@@ -174,39 +172,6 @@ def signal_index_keys(var: str) -> list[str]:
         ``["r01", "sdii", "rx1day"]`` for precip, else ``["mean", "p01", "p99"]``.
     """
     return _SIGNAL_INDICES.get(var, _SIGNAL_INDICES_DEFAULT)
-
-
-def canonicalize_units(ds: xr.Dataset, var: str) -> xr.Dataset:
-    """Convert ``var`` to canonical units so two sources are comparable.
-
-    Precipitation flux (``kg m-2 s-1``) -> mm/day; temperature in degC -> K.
-    Data already in mm/day or K are returned unchanged. A magnitude fallback
-    treats an unlabelled, very small-valued ``pr`` as a flux.
-
-    Parameters
-    ----------
-    ds : xr.Dataset
-        Dataset containing ``var``.
-    var : str
-        Variable name.
-
-    Returns
-    -------
-    xr.Dataset
-        Dataset with ``var`` in canonical units and its ``units`` attribute set.
-    """
-    units = str(ds[var].attrs.get("units", "")).strip().lower()
-    if units in _FLUX_UNITS or (
-        var == "pr" and units in ("", "none") and float(ds[var].mean()) < 0.01
-    ):
-        ds = ds.copy()
-        ds[var] = ds[var] * 86400.0
-        ds[var].attrs["units"] = "mm/day"
-    elif units in _DEGC_UNITS:
-        ds = ds.copy()
-        ds[var] = ds[var] + 273.15
-        ds[var].attrs["units"] = "K"
-    return ds
 
 
 def snap_grid(ref: xr.Dataset, other: xr.Dataset) -> xr.Dataset:
