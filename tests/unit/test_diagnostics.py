@@ -879,6 +879,32 @@ def test_temporal_coherence_paired_members_dask() -> None:
     xr.testing.assert_allclose(out.compute(), ref)
 
 
+def test_temporal_coherence_dask_2d_latlon_coords() -> None:
+    """2-D lat/lon coords chunked differently from the data are accepted."""
+    dask = pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import temporal_coherence
+
+    x0, x1 = _coherence_pair(ntime=400, nmem=1, ny=64, nx=64)
+    x1 = x1.isel(member=0, drop=True)
+    # Rotated-pole layout: 1-D rlat/rlon dims with 2-D lat/lon coordinates
+    lat2d, lon2d = np.meshgrid(x0["lat"].values, x0["lon"].values, indexing="ij")
+    x0, x1 = (
+        ds.rename(lat="rlat", lon="rlon").assign_coords(
+            lat=(("rlat", "rlon"), lat2d), lon=(("rlat", "rlon"), lon2d)
+        )
+        for ds in (x0, x1)
+    )
+    kw: dict[str, Any] = dict(var="pr", nperseg=40, aggregate=False)
+    ref = temporal_coherence(x0, x1, **kw)
+    with dask.config.set({"array.chunk-size": "1MiB"}):
+        # "auto" splits the data but leaves the small 2-D coords whole
+        x0, x1 = x0.chunk("auto"), x1.chunk("auto")
+        with pytest.raises(ValueError, match="inconsistent chunks"):
+            _ = x1["pr"].chunksizes
+        out = temporal_coherence(x0, x1, **kw)
+    xr.testing.assert_allclose(out.compute(), ref)
+
+
 def test_chunk_for_welch_layout() -> None:
     """Time and member are single chunks; x0 reuses x1's spatial chunks."""
     dask = pytest.importorskip("dask")

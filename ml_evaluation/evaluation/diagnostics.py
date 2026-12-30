@@ -1259,7 +1259,7 @@ def _chunk_for_welch(
     x1_da = _welch_chunk(x1_da, {time_dim, *extra_dims}, mem_factor=8)
     x0_da = x0_da.chunk(
         {
-            d: (-1 if d == time_dim else x1_da.chunksizes.get(d, "auto"))
+            d: (-1 if d == time_dim else x1_da.variable.chunksizes.get(d, "auto"))
             for d in x0_da.dims
         }
     )
