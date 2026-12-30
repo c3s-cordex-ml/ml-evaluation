@@ -393,9 +393,17 @@ def rmse_index(
 
     diff = x1_index - x0_index
     metric_field = abs(diff) if mae else diff**2
-    error_result: xr.Dataset | xr.DataArray = (
-        metric_field.mean() if dim is None else metric_field.mean(dim=dim)
-    )
+    # Without Dask, xarray averages over all dims with bottleneck, whose float32
+    # running total drifts by several percent on large arrays. Accumulate in
+    # float64 there; the data stay float32 to save memory. Partial averages
+    # (fields, series) are accurate as they are.
+    all_dims = set(metric_field.dims)
+    if dim is None:
+        reduced = all_dims
+    else:
+        reduced = {dim} if isinstance(dim, str) else set(dim)
+    mean_kwargs: dict[str, Any] = {"dtype": "float64"} if reduced == all_dims else {}
+    error_result: xr.Dataset | xr.DataArray = metric_field.mean(dim=dim, **mean_kwargs)
     if rmse_flag:
         error_result = np.sqrt(error_result)  # type: ignore[assignment]
 

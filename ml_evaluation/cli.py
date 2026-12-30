@@ -1546,7 +1546,9 @@ def benchmark(
         index_fn=indices.mean,
         output_index=False,
     )
-    bias_ds = abs(biasf_ds).mean()
+    # float64 accumulation: averaging float32 over all dims drifts without Dask
+    # (see rmse_index). Same for the other domain means below.
+    bias_ds = abs(biasf_ds).mean(dtype="float64")
 
     # -------------------
     # RAPSD (single random member)
@@ -1576,7 +1578,7 @@ def benchmark(
         cmean=True,
     )
     # Aggregate to a scalar
-    bias_max1day = abs(_mean_members(biasf_max1day_ds[var])).mean()
+    bias_max1day = abs(_mean_members(biasf_max1day_ds[var])).mean(dtype="float64")
 
     metrics = {
         "rmse": rmse_ds,
@@ -1602,7 +1604,9 @@ def benchmark(
             output_index=False,
         )
         # Aggregate to a scalar
-        metrics["bias_sdii"] = abs(_mean_members(biasf_sdii_ds[var])).mean()
+        metrics["bias_sdii"] = abs(_mean_members(biasf_sdii_ds[var])).mean(
+            dtype="float64"
+        )
 
         click.echo("Computing Logarithmic Histogram Distance (LHD)...")
         lhd_ds = calc_pdf_metric_xr(
@@ -1650,7 +1654,7 @@ def benchmark(
             index_fn=indices.interannual_var,
         )
         # Aggregate to a scalar
-        metrics["bias_annstd"] = abs(biasf_annstd_ds).mean()
+        metrics["bias_annstd"] = abs(biasf_annstd_ds).mean(dtype="float64")
         # Alternative (paper):
         #   biasf_annstd_ds = bias_index(
         #       x0_ds,
@@ -2752,7 +2756,8 @@ def _prob_metrics(x0_ds, x1_ds, var: str, season: str | None, sdims, nmem: int):
 
     # Compute mean crps (over time, lat, lon): float
     click.echo("Computing mean crps (over time, lat, lon): float...")
-    crps_ds = crpsf_ds.mean(dim=sdims)
+    # float64 accumulation, as in rmse_index
+    crps_ds = crpsf_ds.mean(dim=sdims, dtype="float64")
 
     # -------------------
     # Brier Score
@@ -2774,7 +2779,7 @@ def _prob_metrics(x0_ds, x1_ds, var: str, season: str | None, sdims, nmem: int):
 
     # Compute mean brier score wrt p50 (over time, lat, lon): float
     click.echo("Computing mean brier score wrt p50 (over time, lat, lon): float...")
-    bs50p_ds = bs50pf_ds.mean(dim=sdims)
+    bs50p_ds = bs50pf_ds.mean(dim=sdims, dtype="float64")
 
     metrics_field: dict[str, xr.Dataset | xr.DataArray] = {
         "crps_mean_field": crpsf_ds,

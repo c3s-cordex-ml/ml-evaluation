@@ -22,6 +22,7 @@ from ml_evaluation.evaluation.diagnostics import (
     psd,
     ralsd,
     ratio_index,
+    rmse_index,
 )
 
 
@@ -351,6 +352,51 @@ def test_division_by_zero_reference_gives_nan(fn, kwargs, expected) -> None:
 # ---------------------------------------------------------------------------
 
 _NT, _NM, _NY, _NX = 5, 3, 12, 16
+
+
+@pytest.mark.parametrize("dim", [None, ("time", "lat", "lon")])
+@pytest.mark.parametrize("error", ["rmse", "mae", "mse"])
+def test_rmse_index_float32_all_dims_dask_matches_numpy(
+    error: str, dim: tuple[str, ...] | None
+) -> None:
+    """
+    Large float32 fields give the same score with and without Dask.
+
+    A float32 running total drifts once it is much larger than the values
+    added to it, so the array must be big (16 MiB) to expose the problem.
+    """
+    pytest.importorskip("dask")
+    rng = np.random.default_rng(0)
+    shape = (1024, 64, 64)
+    dims = ("time", "lat", "lon")
+    values0 = rng.normal(0.0, 8.0, shape).astype("float32")
+    values1 = values0 + rng.normal(20.0, 8.0, shape).astype("float32")
+    x0 = xr.Dataset({"tas": (dims, values0)})
+    x1 = xr.Dataset({"tas": (dims, values1)})
+    flags: dict[str, Any] = {} if error == "rmse" else {error: True}
+
+    diff = values1.astype("float64") - values0
+    expected = {
+        "rmse": np.sqrt(np.mean(diff**2)),
+        "mae": np.mean(np.abs(diff)),
+        "mse": np.mean(diff**2),
+    }[error]
+
+    eager = rmse_index(x0, x1, var="tas", dim=dim, **flags)["tas"]
+    lazy = rmse_index(
+        x0.chunk(time=128), x1.chunk(time=128), var="tas", dim=dim, **flags
+    )["tas"]
+    assert lazy.chunks is not None  # still lazy
+    np.testing.assert_allclose(eager, expected, rtol=1e-6)
+    np.testing.assert_allclose(lazy, expected, rtol=1e-6)
+    np.testing.assert_allclose(eager, lazy, rtol=1e-6)
+
+
+def test_rmse_index_fields_keep_float32() -> None:
+    """Averages that keep a dimension stay in the input precision."""
+    values = np.ones((4, 3, 2), dtype="float32")
+    x0 = xr.Dataset({"tas": (("time", "lat", "lon"), values)})
+    assert rmse_index(x0, x0 + 1, var="tas", dim="time")["tas"].dtype == np.float32
 
 
 def _psd_pair(seed: int = 0) -> tuple[xr.Dataset, xr.Dataset]:

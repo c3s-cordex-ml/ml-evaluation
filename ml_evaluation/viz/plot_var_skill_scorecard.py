@@ -240,7 +240,7 @@ def _read_value(metrics_dir: str, key: str, member_dim="member", member_num=0) -
         return np.nan
     if use_abs:
         da = np.abs(da)
-    return float(da.mean().values)
+    return float(da.mean(dtype="float64").values)
 
 
 def _read_cv(metrics_dir: str, key: str, member_dim="member", member_num=0) -> float:
