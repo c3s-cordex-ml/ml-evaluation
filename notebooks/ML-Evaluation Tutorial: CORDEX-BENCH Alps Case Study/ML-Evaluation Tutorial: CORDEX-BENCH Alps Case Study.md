@@ -106,7 +106,7 @@ Notes:
 
 - **Spatial dims** may be `(lat, lon)` on a regular grid or `(y, x)` with 2-D `lat`/`lon` coordinates on a curvilinear one (the Alps case) — `ml-eval` detects which and reduces over the right pair.
 - **`member`** is optional. A deterministic emulator has `member: 1`; a generative one has as many members as `ensemble_size` in its inference YAML. By default every member is scored separately and the metrics carry a `member` dimension; `--member-num n` scores member *n* only, and `--member-num -1` scores the ensemble mean.
-- **Units** must match between `--x0` and `--x1`. Here both are `mm day-1` for `pr` and `K` for `tasmax`. Hard-coded physical thresholds (1 mm/day for wet days, 25 °C for summer days, …) are rescaled internally to the units of the data, so no manual conversion is needed. As a safety net, `fast`/`prob` divide `pr` by 86400 if the prediction looks like mm/day while the reference looks like kg m⁻² s⁻¹, and print a warning when they do.
+- **Units** may differ between `--x0` and `--x1`: every command first converts both to common units, `mm/day` for `pr` and `K` for `tasmax` (the main README lists every variable), so no manual conversion is needed. The conversion follows each file's `units` attribute, so check that it is present and correct: a missing or unrecognised label is inferred from the values where possible, with a warning. Hard-coded physical thresholds (1 mm/day for wet days, 25 °C for summer days, …) are matched to these units internally.
 
 ### 3.2 Directory convention
 
@@ -695,8 +695,8 @@ for label, base in paths.items():
     if os.path.isdir(d):
         per_model[label] = read_var_skill_metrics(d, "pr", METRICS)   # {key: (value, cv)}
 
-# e.g. scale the precipitation-amount columns if the files are in kg m-2 s-1
-# (here both truth and predictions are already mm/day, so the factor is 1.0)
+# e.g. scale the precipitation-amount columns to show them in another unit.
+# ml-eval always writes pr metrics in mm/day, so 1.0 keeps mm/day (0.1 gives cm/day)
 AMOUNT = {"rmse", "bias_mean", "bias_p01", "bias_p99", "bias_rx1day",
           "bias_sdii", "bias_p98wet", "wd", "wdh", "bias_annstd", "bias_p90"}
 scale = 1.0
@@ -798,7 +798,7 @@ The line stays the ensemble mean and a shaded band in the same colour shows the 
 
 For a run that predates that output — or to combine separate per-member runs — a label's value may instead be a **list of paths** (one `ml-eval signal --member-num k` run each); the figure then computes the mean and the band itself, unioning members that cover different years.
 
-> **Units.** `ml-eval signal` canonicalises before computing, so precipitation in these series is already mm/day — unlike the fast-track metrics the [§7.1.3](#713-univariate-skill-scorecard--plot_var_skill_scorecard) scorecard reads, no 86400 scaling is applied here.
+> **Units.** `ml-eval signal` converts to common units before computing, as every command does, so precipitation in these series is already mm/day, like the fast-track metrics the [§7.1.3](#713-univariate-skill-scorecard--plot_var_skill_scorecard) scorecard reads. No 86400 scaling is needed for either.
 
 ![Domain-mean annual mean tasmax, historical and mid-century, one line per source](figures/series_tasmax_mean_annual.png)
 

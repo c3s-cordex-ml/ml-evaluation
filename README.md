@@ -178,7 +178,7 @@ Every workflow first converts the data to common units:
 | `vas` | Northward wind | m s-1 | km/h, knots |
 | `sfcWind` | Wind speed | m s-1 | km/h, knots |
 
-Precipitation labelled `mm` is taken as a daily total. Any other variable is left as it is, unless it is labelled in degC, in which case it is converted to K. Metrics and threshold files are based on these units, though some metrics have their own (for example, relative biases and correlations have none).
+Precipitation labelled `mm` is taken as a daily total. Any other variable is left as it is, unless it is labelled in degC, in which case it is converted to K. Metrics and threshold files are based on these units, though some metrics have their own (for example, relative biases and correlations have none). Sea level pressure metrics are stored in Pa, but the map and histogram plots in `ml_evaluation.viz` show them in hPa.
 
 The `units` attribute decides the conversion. If a recognised label does not seem to match the values (for example a precipitation flux label on values above 1), a warning is printed, but the label is still used. A missing or unrecognised label is inferred from the values, also with a warning; wind units cannot be inferred this way, so m s-1 is assumed. Threshold files are converted by their label only.
 
