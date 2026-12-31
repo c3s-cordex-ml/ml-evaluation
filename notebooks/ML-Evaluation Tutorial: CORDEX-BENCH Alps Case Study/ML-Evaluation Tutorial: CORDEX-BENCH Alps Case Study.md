@@ -1,6 +1,6 @@
 # ML-Evaluation Tutorial: CORDEX-BENCH Alps Case Study
 
-This tutorial demonstrates how to use the [ml-evaluation](https://github.com/c3s-cordex-ml/ml-evaluation) package to evaluate machine-learning RCM (Regional Climate Model) emulators, using the **CORDEX-BENCH Alps** domain as a case study. We walk through the full workflow: running the `ml-eval` command-line tracks (`fast`, `slow`, `signal`, `prob`) on a set of emulator predictions, and turning the resulting metric stores into **scorecards** with `ml_evaluation.viz`.
+This tutorial demonstrates how to use the [ml-evaluation](https://github.com/c3s-cordex-ml/ml-evaluation) package to evaluate machine-learning RCM (Regional Climate Model) emulators, using the **CORDEX-BENCH Alps** domain as a case study. We walk through the full workflow: running the `ml-eval` command-line tracks (`fast`, `slow`, `signal`, `multivar`, `prob`) on a set of emulator predictions, and turning the resulting metric stores into **scorecards** with `ml_evaluation.viz`.
 
 The emulators scored here (UNET-MULTI, UNET-SINGLE, RESDIFF, CPMGEM) are trained and run with [deep4production](https://github.com/SantanderMetGroup/deep4production) on the *same* case study, so the two packages compose end to end: `d4p-train` → `d4p-downscale` → `ml-eval` → scorecard.
 
@@ -107,6 +107,7 @@ Notes:
 - **Spatial dims** may be `(lat, lon)` on a regular grid or `(y, x)` with 2-D `lat`/`lon` coordinates on a curvilinear one (the Alps case) — `ml-eval` detects which and reduces over the right pair.
 - **`member`** is optional. A deterministic emulator has `member: 1`; a generative one has as many members as `ensemble_size` in its inference YAML. By default every member is scored separately and the metrics carry a `member` dimension; `--member-num n` scores member *n* only, and `--member-num -1` scores the ensemble mean.
 - **Units** may differ between `--x0` and `--x1`: every command first converts both to common units, `mm/day` for `pr` and `K` for `tasmax` (the main README lists every variable), so no manual conversion is needed. The conversion follows each file's `units` attribute, so check that it is present and correct: a missing or unrecognised label is inferred from the values where possible, with a warning. Hard-coded physical thresholds (1 mm/day for wet days, 25 °C for summer days, …) are matched to these units internally.
+- **Calendars** may differ too: `--x0` and `--x1` are converted to the calendar with the fewest days per year, and only the time steps present in both are evaluated (details in the [main README](../../README.md)).
 
 ### 3.2 Directory convention
 
@@ -151,19 +152,21 @@ ______________________________________________________________________
 
 | Track | Key arguments | Metrics computed | Output stores (`.zarr`) |
 |---|---|---|---|
-| **`fast`** (basic) | `--x0` truth<br>`--x1` prediction<br>`--var` | RMSE (field and domain scalar); bias of climatological mean, P01, P99, annual max/min, lag-1 autocorrelation; RAPSD + RALSD.<br>`pr` also: P98wet, R01, SDII biases (+ relative-bias variants of P98wet, SDII, Rx1day) | `metrics_fast_field`<br>`metrics_fast_float`<br>`metrics_fast_psd`<br>`metrics_fast_pr_field` (`--var pr`) |
-| **`slow`** (extended) | `--x0` truth<br>`--x1` prediction<br>`--var` | Bias of interannual variability and P90; Wasserstein distance (direct and histogram-based), PSS, LHD, FCSS; Pearson/Spearman correlation over time; pattern RMSE and correlation per timestep; full histograms.<br>`pr`: P90wet, R10, CDD, CWD. `tasmax`: summer/hot/ice days. `tasmin`: tropical nights, frost days | `metrics_slow_field`<br>`metrics_slow_series`<br>`metrics_slow_hist`<br>`metrics_slow_{pr,tasmax,tasmin}_field` |
+| **`fast`** (basic) | `--x0` truth<br>`--x1` prediction<br>`--var` | RMSE (field and domain scalar); bias of climatological mean, P01, P99, annual max/min, lag-1 autocorrelation; spatial spectra (RAPSD) + RALSD and temporal spectra + TLSD, each raw and normalised.<br>`pr` also: P98wet, R01, SDII biases (+ relative-bias variants of P98wet, SDII, Rx1day) | `metrics_fast_field`<br>`metrics_fast_float`<br>`metrics_fast_psd`<br>`metrics_fast_tpsd`<br>`metrics_fast_pr_field` (`--var pr`) |
+| **`slow`** (extended) | `--x0` truth<br>`--x1` prediction<br>`--var` | Bias of interannual variability and P90; Wasserstein distance (direct and histogram-based), PSS, LHD, FCSS; Pearson/Spearman correlation over time; pattern RMSE and correlation per timestep; full histograms; temporal coherence.<br>`pr`: P90wet, P95wet, P99wet, R95p, R99p, Rx5day, R10, R20, CDD, CWD. `tasmax`: summer/hot/ice days. `tasmin`: tropical nights, frost days | `metrics_slow_field`<br>`metrics_slow_series`<br>`metrics_slow_hist`<br>`metrics_slow_tcoh`<br>`metrics_slow_{pr,tasmax,tasmin}_field` |
 | **`signal`** | `--hist` historical<br>`--fut` future<br>`--var` | Absolute (`delta`) and relative (`reldelta`) change, future − historical, of: mean, P01, P99 (`pr`: R01, SDII, Rx1day) — as maps, annual series, monthly cycle and domain scalars | `metrics_signal_field`<br>`metrics_signal_series`<br>`metrics_signal_month`<br>`metrics_signal_float` |
-| **`multivar`** | `--x0`, `--x1`<br>`--var`, `--var2` | Bias of the Pearson and Spearman correlation between two predicted variables | `metrics_mv_field` |
+| **`multivar`** | `--x0`, `--x1`<br>`--var`, `--var2` | Bias of the Pearson and Spearman correlation between two predicted variables; PSS and LHD of their joint distribution.<br>`tasmax` with `tasmin` also: bias of the annual maximum diurnal temperature range | `metrics_mv_field`<br>`metrics_mv_float`<br>`metrics_dtr_field` (`tasmax` + `tasmin`) |
 | **`prob`** | `--x0` truth<br>`--x1` ensemble prediction<br>`--var` | CRPS, Brier score for the > P50 event, spread–error ratio (the last only when the prediction has ≥ 2 members) | `metrics_prob_field`<br>`metrics_prob_float` |
 
-Options shared by every track: `--output` (directory, file prefix, or an explicit `.zarr` path), `--season` (`DJF`/`MAM`/`JJA`/`SON` or a month name; omit for whole-year), `--use-dask` (parallel, out-of-core; on by default, pass `False` to disable), and `--member-num` (every track except `prob`, which needs the full ensemble — it takes `--n-members` instead, see [§4.5](#45-probabilistic-skill-ml-eval-prob)).
+Options shared by every track: `--output` (existing directory, file prefix, or an explicit `.zarr` path), `--season` (`DJF`/`MAM`/`JJA`/`SON` or a month name; omit for whole-year), `--use-dask` (parallel, out-of-core; on by default, pass `False` to disable), and `--member-num` (every track except `prob`, which needs the full ensemble — it takes `--n-members` instead, see [§4.5](#45-probabilistic-skill-ml-eval-prob)).
 
-Inside every store the metrics are stacked as a single `value` variable indexed by a **`diagnostic`** coordinate, so a metric is selected with `ds["value"].sel(diagnostic="<name>")`. Stores are split by *shape*: `_field` are maps, `_series` are time axes, `_float` are domain scalars, `_hist` are histograms, `_psd` are spectra.
+> **Create the output directory first.** If the `--output` directory does not exist, the path is taken as a *file prefix*: `--output .../annual/pr` then writes `.../annual/pr_metrics_fast_field.zarr` instead of `.../annual/pr/metrics_fast_field.zarr`, and the figures will not find it. Hence the `mkdir -p` in every example below.
+
+Inside every store the metrics are stacked as a single `value` variable indexed by a **`diagnostic`** coordinate, so a metric is selected with `ds["value"].sel(diagnostic="<name>")`. Stores are split by *shape*: `_field` are maps, `_series` are time axes, `_float` are domain scalars, `_hist` are histograms, `_psd` / `_tpsd` are spatial / temporal spectra, `_tcoh` is temporal coherence.
 
 ______________________________________________________________________
 
-All five tracks are covered below. Four score one variable at a time; `multivar` instead takes a second `--var2` and evaluates the correlation between two variables, so it applies only to an emulator that produces both.
+These five tracks are covered below. `ml-eval` has four more commands, described in the main README: `benchmark` (scalar CORDEX-ML-Bench metrics), `cdquantiles` and `cdextremes` (extremes relative to calendar-day percentiles) and `binaryevents` (SAL and spatial FSS). Of the five, four score one variable at a time; `multivar` instead takes a second `--var2` and evaluates the correlation between two variables, so it applies only to an emulator that produces both.
 
 ### 4.1 The basic track: `ml-eval fast`
 
@@ -174,11 +177,14 @@ All commands and scripts below are run **from the project root** (`CORDEX-BENCH-
 ```bash
 SIM=./SIMULATIONS
 
+OUT=$SIM/UNET-MULTI/outputs/evaluation/UNET-MULTI/UNET-MULTI_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/annual/pr
+mkdir -p $OUT
+
 ml-eval fast \
     --x0 $SIM/RCM/outputs/predictions/CNRM-ALADIN63_CNRM-CM5_2041-2060.nc \
     --x1 $SIM/UNET-MULTI/outputs/predictions/UNET-MULTI_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060.nc \
     --var pr \
-    --output $SIM/UNET-MULTI/outputs/evaluation/UNET-MULTI/UNET-MULTI_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/annual/pr
+    --output $OUT
 ```
 
 Add `--season JJA` for a summer-only version of every metric in the call (the flag is threaded into each diagnostic, so one invocation gives either the annual or the seasonal variant of the whole battery).
@@ -188,8 +194,9 @@ Add `--season JJA` for a summer-only version of every metric in the call (the fl
 | Store | `value` dims | `diagnostic` entries |
 |---|---|---|
 | `metrics_fast_field.zarr` | (diagnostic, member, y, x) | `rmse_field`, `bias_mean_field`, `bias_p99_field`, `bias_p1_field`, `bias_acorr_field`, `bias_std_field`, `bias_max1day_field`, `bias_min1day_field`, plus the underlying `targ_*_field` / `pred_*_field` indices |
-| `metrics_fast_float.zarr` | (diagnostic, member) | `rmse_float`, `ralsd_float` |
-| `metrics_fast_psd.zarr` | (diagnostic, wavenumber, member) | `psd_x0`, `psd_x1` |
+| `metrics_fast_float.zarr` | (diagnostic, member) | `rmse_float`, `ralsd_float`, `ralsdnorm_float`, `tlsd_float`, `tlsdnorm_float` |
+| `metrics_fast_psd.zarr` | (diagnostic, wavenumber, member) | `psd_x0`, `psd_x1`, `psdnorm_x0`, `psdnorm_x1` |
+| `metrics_fast_tpsd.zarr` | (diagnostic, frequency, member) | `tpsd_x0`, `tpsd_x1`, `tpsdnorm_x0`, `tpsdnorm_x1` |
 | `metrics_fast_pr_field.zarr` | (diagnostic, member, y, x) | `bias_p98wet_field`, `bias_r1_field`, `bias_sdii_field`, `relbias_p98wet_field`, `relbias_sdii_field`, `relbias_rx1day_field`, plus `targ_*` / `pred_*` |
 
 The `member` dimension is always present (length 1 for a deterministic emulator, unless `--member-num` collapsed it), so a metric of a generative emulator keeps one value per realisation. Storing the target and prediction indices next to the bias (`targ_mean_field`, `pred_mean_field`, …) means the maps behind a score can be plotted without recomputing anything.
@@ -209,19 +216,20 @@ CELL = ("./SIMULATIONS/UNET-MULTI/outputs/evaluation/UNET-MULTI/"
         "UNET-MULTI_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/"
         "annual/pr")
 
+# every store has a `member` dimension; take the first realisation
 # 1) domain scalars
-floats = xr.open_zarr(os.path.join(CELL, "metrics_fast_float.zarr"))["value"]
-print(floats["diagnostic"].values)                    # ['rmse_float' 'ralsd_float']
+floats = xr.open_zarr(os.path.join(CELL, "metrics_fast_float.zarr"))["value"].isel(member=0)
+print(floats["diagnostic"].values)                    # 'rmse_float', 'ralsd_float', ...
 rmse = float(floats.sel(diagnostic="rmse_float"))
 ralsd = float(floats.sel(diagnostic="ralsd_float"))
 
 # 2) a bias map, and the same reduction the scorecards use: mean(|field|)
-fields = xr.open_zarr(os.path.join(CELL, "metrics_fast_field.zarr"))["value"]
+fields = xr.open_zarr(os.path.join(CELL, "metrics_fast_field.zarr"))["value"].isel(member=0)
 bias_mean_map = fields.sel(diagnostic="bias_mean_field")        # (y, x)
 bias_mean = float(np.abs(bias_mean_map).mean())
 
 # 3) precip-only diagnostics (present because --var pr)
-pr = xr.open_zarr(os.path.join(CELL, "metrics_fast_pr_field.zarr"))["value"]
+pr = xr.open_zarr(os.path.join(CELL, "metrics_fast_pr_field.zarr"))["value"].isel(member=0)
 sdii_bias = float(np.abs(pr.sel(diagnostic="bias_sdii_field")).mean())
 
 print(f"RMSE={rmse:.3g}  RALSD={ralsd:.3g}  |bias mean|={bias_mean:.3g}  |bias SDII|={sdii_bias:.3g}")
@@ -236,11 +244,14 @@ ______________________________________________________________________
 The distributional and spectral diagnostics, computed per grid point. Considerably more expensive, so in this case study it is run for precipitation only:
 
 ```bash
+CKPT_DIR=$SIM/RESDIFF/outputs/evaluation/RESDIFF500/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/annual/pr
+mkdir -p $CKPT_DIR
+
 ml-eval slow \
     --x0 $SIM/RCM/outputs/predictions/CNRM-ALADIN63_CNRM-CM5_2041-2060.nc \
     --x1 $SIM/RESDIFF/outputs/predictions/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060.nc \
     --var pr \
-    --output $SIM/RESDIFF/outputs/evaluation/RESDIFF500/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/annual/pr
+    --output $CKPT_DIR
 ```
 
 Write the output to the **same leaf directory** as the `fast` call for that prediction and variable: the per-variable scorecard reads fast- and slow-track columns from one directory.
@@ -249,19 +260,26 @@ Write the output to the **same leaf directory** as the `fast` call for that pred
 |---|---|---|
 | `metrics_slow_field.zarr` | (diagnostic, member, y, x) | `bias_annstd_field`, `bias_p90_field`, `wd_field`, `wdh_field`, `fcss_field`, `pss_field`, `lhd_field`, `pcorr_field`, `scorr_field` (+ `targ_*` / `pred_*`) |
 | `metrics_slow_series.zarr` | (diagnostic, member, time) | `rmse_series`, `pcorr_series`, `scorr_series` — spatial statistics per timestep |
+| `metrics_slow_tcoh.zarr` | (diagnostic, member, frequency) | `tcoh_series` — temporal coherence between truth and prediction |
 | `metrics_slow_hist.zarr` | (diagnostic, bins, member) | `targ_hist_series`, `pred_hist_series`, `bins_hist_series` + the domain-wide scores `wdh_float`, `fcss_float`, `pss_float`, `lhd_float` |
-| `metrics_slow_pr_field.zarr` | (diagnostic, member, y, x) | `bias_p90wet_field`, `bias_r10_field`, `bias_cdd_field`, `bias_cwd_field`, `relbias_p90wet_field` (+ `targ_*` / `pred_*`) |
+| `metrics_slow_pr_field.zarr` | (diagnostic, member, y, x) | `bias_p90wet_field`, `bias_p95wet_field`, `bias_p99wet_field`, `bias_r95p_field`, `bias_r99p_field`, `bias_max5day_field`, `bias_r10_field`, `bias_r20_field`, `bias_cdd_field`, `bias_cwd_field`, `relbias_{p90wet,r95p,r99p,max5day}_field` (+ `targ_*` / `pred_*`) |
 | `metrics_slow_tasmax_field.zarr` | (diagnostic, member, y, x) | `bias_su_field` (≥ 25 °C), `bias_hot_field` (≥ 35 °C), `bias_ice_field` (\< 0 °C) |
 | `metrics_slow_tasmin_field.zarr` | (diagnostic, member, y, x) | `bias_tropnight_field` (≥ 20 °C), `bias_frost_field` (\< 0 °C) |
 
 The `_hist` store is what you plot to compare *whole distributions* rather than selected quantiles:
 
 ```python
-h = xr.open_zarr(os.path.join(CELL, "metrics_slow_hist.zarr"))["value"]
+# the RESDIFF run scored above ($CKPT_DIR in the shell examples)
+RESDIFF_CELL = ("./SIMULATIONS/RESDIFF/outputs/evaluation/RESDIFF500/"
+                "RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/"
+                "annual/pr")
+
+h = xr.open_zarr(os.path.join(RESDIFF_CELL, "metrics_slow_hist.zarr"))["value"].isel(member=0)
 bins = h.sel(diagnostic="bins_hist_series")
 truth = h.sel(diagnostic="targ_hist_series")
 pred = h.sel(diagnostic="pred_hist_series")
-wd = float(h.sel(diagnostic="wdh_float"))          # Wasserstein distance, data units
+# the scores are single values, repeated along `bins`
+wd = float(h.sel(diagnostic="wdh_float").isel(bins=0))    # Wasserstein distance, data units
 ```
 
 ______________________________________________________________________
@@ -274,6 +292,7 @@ For one emulator:
 
 ```bash
 CKPT_DIR=$SIM/RESDIFF/outputs/evaluation/RESDIFF500/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/annual/pr
+mkdir -p $CKPT_DIR
 
 ml-eval signal \
     --hist $SIM/RESDIFF/outputs/predictions/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_1981-2000.nc \
@@ -285,11 +304,14 @@ ml-eval signal \
 And **once** for the RCM truth, which becomes the reference row of the signal scorecard:
 
 ```bash
+RCM_DIR=$SIM/RCM/outputs/evaluation/rcm/CNRM-ALADIN63_CNRM-CM5_2041-2060/annual/pr
+mkdir -p $RCM_DIR
+
 ml-eval signal \
     --hist $SIM/RCM/outputs/predictions/CNRM-ALADIN63_CNRM-CM5_1981-2000.nc \
     --fut  $SIM/RCM/outputs/predictions/CNRM-ALADIN63_CNRM-CM5_2041-2060.nc \
     --var pr \
-    --output $SIM/RCM/outputs/evaluation/rcm/CNRM-ALADIN63_CNRM-CM5_2041-2060/annual/pr
+    --output $RCM_DIR
 ```
 
 The index set is `mean`/`p01`/`p99` for most variables and `r01`/`sdii`/`rx1day` for precipitation. Each index is stored twice — an absolute `delta` and a relative `reldelta` — across four stores:
@@ -309,10 +331,11 @@ ______________________________________________________________________
 
 Every track so far scores **one variable at a time**. A model can be right on `pr` and right on `tasmax` taken separately and still get their *relationship* wrong — producing warm days that are also wet where the truth says warm days are dry. No univariate metric can see that, because the error lives in the joint distribution, not in either margin.
 
-`multivar` is the track that notices. At every grid point it correlates the two variables **in time**, for the truth and for the prediction, and stores both fields plus their difference:
+`multivar` is the track that notices. At every grid point it correlates the two variables **in time**, for the truth and for the prediction, and stores both fields plus their difference. It also scores the joint distribution of the pair with PSS and LHD:
 
 ```bash
 PAIR_DIR=$SIM/RESDIFF/outputs/evaluation/RESDIFF500/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/annual/pr_tasmax
+mkdir -p $PAIR_DIR
 
 ml-eval multivar \
     --x0 $SIM/RCM/outputs/predictions/CNRM-ALADIN63_CNRM-CM5_2041-2060.nc \
@@ -324,7 +347,9 @@ ml-eval multivar \
 
 | Store | `value` dims | `diagnostic` entries |
 |---|---|---|
-| `metrics_mv_field.zarr` | (diagnostic, y, x) | `{targ,pred,bias}_mv_pcorr_field` — Pearson<br>`{targ,pred,bias}_mv_scorr_field` — Spearman's rank |
+| `metrics_mv_field.zarr` | (diagnostic, y, x, member) | `{targ,pred,bias}_mv_pcorr_field` — Pearson<br>`{targ,pred,bias}_mv_scorr_field` — Spearman's rank<br>`pss_field`, `lhd_field` — joint distribution |
+| `metrics_mv_float.zarr` | (diagnostic, member) | `pss_float`, `lhd_float` — joint distribution over the whole domain |
+| `metrics_dtr_field.zarr` | (diagnostic, y, x, member) | `{targ,pred,bias}_maxdtr_field` — annual maximum diurnal temperature range; only for `tasmax` with `tasmin` |
 
 Three things are specific to this track:
 
@@ -332,9 +357,13 @@ Three things are specific to this track:
 - **Pearson or Spearman.** Both are computed in one pass. `pcorr` measures a linear relationship, `scorr` a monotonic one; for precipitation — zero-bounded and heavily skewed, with a point mass at "dry" — the rank version is the safer default, and it is what the figure in [§7.1.6](#716-multivariate-coherence--plot_var_skill_maps-on-a-variable-pair) shows.
 - **`--member-num` matters here.** A correlation is a property of *one* realisation, so an ensemble prediction is scored on a single member. Without the flag every member is correlated separately: N times the work for a bundle whose extra members no figure reads.
 
-There is no `_float` companion: the track writes maps only, and the domain mean is printed in the corner of each panel by the figure.
+The correlations have no domain scalar in `metrics_mv_float`, which holds only PSS and LHD: their domain mean is printed in the corner of each panel by the figure.
 
 ```python
+PAIR_DIR = ("./SIMULATIONS/RESDIFF/outputs/evaluation/RESDIFF500/"
+            "RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/"
+            "annual/pr_tasmax")
+
 mv = xr.open_zarr(os.path.join(PAIR_DIR, "metrics_mv_field.zarr"))["value"]
 print(mv["diagnostic"].values)
 truth = float(mv.sel(diagnostic="targ_mv_scorr_field").mean())
@@ -362,6 +391,8 @@ ensemble_size: 10
 Re-run `d4p-downscale ./resdiff/inference.yaml` and the prediction comes back with `member: 10`. Then:
 
 ```bash
+mkdir -p $CKPT_DIR          # the RESDIFF directory defined in §4.2
+
 ml-eval prob \
     --x0 $SIM/RCM/outputs/predictions/CNRM-ALADIN63_CNRM-CM5_2041-2060.nc \
     --x1 $SIM/RESDIFF/outputs/predictions/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060.nc \
@@ -388,7 +419,10 @@ Reading the interpretation right:
 - **SERAT** is not an error: it is best at **1**. Under-dispersive ensembles score below 1, over-dispersive above. When ranking models on it, transform first — `|log10(SERAT)|` turns it into a lower-is-better quantity.
 
 ```python
-p = xr.open_zarr(os.path.join(CELL, "metrics_prob_float.zarr"))["value"]
+# RESDIFF, not a UNET: SERAT needs an ensemble
+p = xr.open_zarr(os.path.join(RESDIFF_CELL, "metrics_prob_float.zarr"))["value"]
+if "n_members" in p.dims:                          # written by --n-members
+    p = p.sel(n_members=p["n_members"].max())      # the largest ensemble
 print(p["diagnostic"].values)
 crps = float(p.sel(diagnostic="crps_mean_float"))
 serat = float(p.sel(diagnostic="se_ssrat_float"))
@@ -475,13 +509,13 @@ ______________________________________________________________________
 
 ## 6. The visualisation package
 
-`ml_evaluation.viz` reads the Zarr stores back and renders the figures — metrics are computed once and re-visualised many times. Ten entry points, all following the same three rules:
+`ml_evaluation.viz` reads the Zarr stores back and renders the figures — metrics are computed once and re-visualised many times. The entry points below all follow the same three rules:
 
 **1. Sources are an explicit `{label: path}` mapping.** The label is what appears in the figure; `path` is one run's `<SEASON>` directory, and one variable's stores are read from `<path>/<var>/`. Nothing is searched and no layout is assumed — the caller resolves paths, the package only reads them.
 
 **2. Loading is split from drawing.** Every module exposes `read_*` (one directory → plain arrays, layout-agnostic), `render_*` (draw pre-read data, for when you need to post-process in between) and `plot_*` (the wrapper over both — the usual entry point).
 
-**3. A small shared vocabulary.** `season` is a *label* for the title and the file name, never a filter — filter at the CLI and point the figure at that run. `reference` names the row a figure is measured against (the baseline model for skill, the RCM truth for the signal, the source supplying the truth panel for the maps), with `reference_path` to read it from outside `paths`. `member_num` picks the realisation (`>= 0` that member, `< 0` the mean over members, default `0`) — `ml-eval` scores every member separately, so averaging is a choice, never a silent default. Every entry point returns the path(s) it wrote.
+**3. A small shared vocabulary.** `season` is a *label* for the title and the file name, never a filter — filter at the CLI and point the figure at that run. `reference` names the row a figure is measured against (the baseline model for skill, the RCM truth for the signal, the source supplying the truth panel for the maps), with `reference_path` to read it from outside `paths` (`plot_var_signal_scorecard` has no `reference_path`: add the reference to `paths` instead). `member_num` picks the realisation (`>= 0` that member, `< 0` the mean over members, default `0`) — `ml-eval` scores every member separately, so averaging is a choice, never a silent default. Every entry point returns the path(s) it wrote.
 
 **Single member or ensemble mean?** For a generative emulator the answer differs by figure family, because it is decided at a different moment:
 
@@ -497,6 +531,7 @@ The two averages are not the same quantity, which is why neither is silent: `mem
 |---|---|---|---|
 | `plot_multivar_skill_scorecard` | **one** figure: models × variables, each cell a six-wedge hexagon coloured by how much lower the model's error is than the baseline's, as a % of the observed daily variability | `metrics_fast_*` (incl. `targ_std_field`) | `reference` (**required**), `season`, `scale`, `clip`, `member_num` |
 | `plot_var_skill_scorecard` | one per variable: models × metrics heatmap, colour = per-column score, text = value + spatial CV | `metrics_fast_*`, `metrics_slow_field` | `metrics` (columns), `season`, `member_num` |
+| `plot_var_pdf` | one per variable (or one multi-panel figure with `combined=True`): histogram of each model over the truth's | `metrics_slow_hist` | `reference`, `member_num` (≥ 0), `combined`, `incl_diag`, `log_scale` |
 | `plot_hexagons` | one per variable: radar hexagon, one trace per model | `metrics_fast_*` | `reference` (None → min–max mode), `season` |
 | `plot_multivar_signal_scorecard` | **one** figure: models × variables, three index sectors per cell, coloured by the climate-change signal | `metrics_signal_float` | `reference`, `reference_path`, `units`, `annotate` |
 | `plot_multivar_signal_radar` | **one** figure: models × variables, a three-spoke radar per cell with one polyline per boundary case | `metrics_signal_float` | `reference`, `reference_path`, `cases`, `units`, `rlim` |
@@ -511,7 +546,7 @@ The two averages are not the same quantity, which is why neither is silent: `mem
 | `plot_multivar_event_maps` | `plot_multivar_skill_maps` for a **single date** | prediction / target **NetCDF** | `date`, `kind`, `show_truth`, `reference_path` |
 | `plot_var_event_maps` | `plot_var_skill_maps` for a **single date** | prediction / target **NetCDF** | ″ |
 
-Names read **`plot_{scope}_{topic}_{figure}`**: *scope* is `var` (one figure per variable) or `multivar` (all variables in one); *topic* is `skill` (error against the RCM truth), `signal` (climate-change change) or `event` (a single date); *figure* is `scorecard` or `maps` (`probskill` is a fourth topic, for the ensemble diagnostics of [§4.5](#45-probabilistic-skill-ml-eval-prob)). So the scorecards and the maps each form the same 2 × 2, and `plot_var_series` is the one exception — it produces skill or signal from its `baseline` argument at call time, so its topic slot stays empty.
+Names read **`plot_{scope}_{topic}_{figure}`**: *scope* is `var` (one figure per variable) or `multivar` (all variables in one); *topic* is `skill` (error against the RCM truth), `signal` (climate-change change) or `event` (a single date); *figure* is `scorecard` or `maps` (`probskill` is a fourth topic, for the ensemble diagnostics of [§4.5](#45-probabilistic-skill-ml-eval-prob)). So the scorecards and the maps each form the same 2 × 2, while three names have no topic: `plot_var_series` produces skill or signal from its `baseline` argument at call time, `plot_var_pdf` shows whole distributions, and `plot_domain` is documentation.
 
 **The event pair is the odd one out**: `ml-eval` only writes *time-reduced* diagnostics, so a single day is nowhere in a `metrics_*.zarr`. Those two read the prediction and target NetCDFs directly, which makes them the pre-evaluation check — the figure to look at *before* trusting any metric.
 
@@ -545,9 +580,9 @@ CASE, PERIOD, SEASON = "perfect", "2041-2060", "annual"
 DATASET = f"UPS-{RCM}-{TEST_GCM}" if CASE == "perfect" else TEST_GCM
 
 
-def run_dir(sim, ckpt, period=PERIOD):
+def run_dir(sim, ckpt, period=PERIOD, dataset=DATASET):
     """One run's season dir; viz appends <var>."""
-    stem = f"{ckpt}_{RCM}_{TRAIN_GCM}_{DATASET}_{period}"
+    stem = f"{ckpt}_{RCM}_{TRAIN_GCM}_{dataset}_{period}"
     return os.path.join(SIM, sim, "outputs", "evaluation", ckpt, stem, SEASON)
 
 
@@ -679,7 +714,7 @@ print(plot_var_skill_scorecard(
 
 *The same case, one variable. The two diffusion emulators take nine of the ten columns between them — CPMGEM eight of those (mean bias, P99, RX1day, wet-day frequency, SDII, P98wet, RALSD and lag-1 correlation) and RESDIFF the P01 bias, most of them by a factor of three or more over either U-Net. The RALSD gap is the categorical one: 0.019 and 0.045 against 16.2 and 21.3, i.e. only the diffusion models reproduce the fine-scale spectrum at all. Their one shared loss is the tenth column, RMSE (4.24 and 4.43 vs 3.70 for UNET-MULTI): a stochastic realisation is penalised for putting the right small-scale structure in the wrong place, exactly the double penalty a per-pixel error metric imposes on a sharp field. Note the CV line making the opposite point about the mean bias: CPMGEM's is far smaller (0.0791 vs 0.419) but has CV ≈ 1, so it is a field of compensating errors rather than a uniformly small bias. Grey = no metrics on disk.*
 
-`member_num` applies here too, and to the CV line underneath each value — both are read from the same realisation, so a cell never mixes members. Passing `metrics=None` falls back to a sensible per-variable default (7 precipitation columns, 6 otherwise). The full menu is in `METRIC_LABELS`; besides the fast-track keys used above it exposes the **slow-track** columns `wd`, `wdh`, `fcss`, `lhd`, `bias_annstd`, `bias_p90` — available as soon as [§4.2](#42-the-extended-track-ml-eval-slow)'s `ml-eval slow` has run into the same directory. Only error-type diagnostics are exposed: `pss`, `pcorr` and `scorr` are higher-is-better and would score inverted in a scorecard that treats every column as an error. To rename a header, pass a `(metric_key, label)` pair instead of a bare key.
+`member_num` applies here too, and to the CV line underneath each value — both are read from the same realisation, so a cell never mixes members. Passing `metrics=None` falls back to a sensible per-variable default (7 precipitation columns, 6 otherwise). The full menu is in `METRIC_LABELS`; besides the fast-track keys used above it exposes the **slow-track** columns `wd`, `wdh`, `fcss`, `lhd`, `pss`, `bias_annstd`, `bias_p90` — available as soon as [§4.2](#42-the-extended-track-ml-eval-slow)'s `ml-eval slow` has run into the same directory. `pcorr` and `scorr` are not exposed, because they are higher-is-better and the scorecard treats every column as an error. `pss` is also higher-is-better, so read its number, not its colour, which is currently inverted. To rename a header, pass a `(metric_key, label)` pair instead of a bare key.
 
 For finer control — a unit conversion, an extra row, a custom row order — split the wrapper into its two halves and post-process in between:
 
@@ -767,13 +802,13 @@ Beyond `reference`, three optional arguments shape the panel: `driver` adds the 
 **Overlaying the two frameworks (optional).** The perfect and imperfect runs of one emulator live in different directories — the `<DATASET>` field of the run name is `UPS-<RCM>-<GCM>` or the bare `<GCM>` ([§3.2](#32-directory-convention)) — so both can be passed as ordinary labels. Left at that they would take two categorical colours each and read as unrelated models; `variant_of` pairs them instead, drawing the second dashed in the first's colour:
 
 ```python
-paths = {
+overlay_paths = {
     "RCM": rcm_path,
     "RESDIFF (perfect)":   run_dir("RESDIFF", "RESDIFF500", dataset=f"UPS-{RCM}-{TEST_GCM}"),
     "RESDIFF (imperfect)": run_dir("RESDIFF", "RESDIFF500", dataset=TEST_GCM),
 }
 plot_var_series(
-    paths, os.path.join(FIGURES, "time_series_skill"), "tasmax", "mean",
+    overlay_paths, os.path.join(FIGURES, "time_series_skill"), "tasmax", "mean",
     reference="RCM",
     variant_of={"RESDIFF (imperfect)": "RESDIFF (perfect)"},   # same colour, dashed
     units="K", season=SEASON,
@@ -787,7 +822,7 @@ It is opt-in: `variant_of` defaults to None and a single-framework figure is unc
 ```python
 plot_var_series(
     paths, os.path.join(FIGURES, "time_series_skill"), "pr", "rx1day",
-    reference="RCM",
+    reference="RCM", reference_path=rcm_path,
     spread="minmax",        # or "std": mean ± 1 stored standard deviation
     units="mm day$^{-1}$",
 )
@@ -956,12 +991,12 @@ One variable at a time, with the indices as columns and both `delta` and `reldel
 from ml_evaluation.viz.plot_var_signal_scorecard import plot_var_signal_scorecard
 
 print(plot_var_signal_scorecard(
-    paths,
+    {"RCM": rcm_path, **paths},          # no reference_path here: the RCM is a row
     os.path.join(FIGURES, "scorecard_pr_signal"),
     ["pr"],
     indices=["r01", "sdii", "rx1day"],   # default_indices(var) for the per-variable set
     kinds=("delta", "reldelta"),
-    reference="RCM", reference_path=rcm_path,
+    reference="RCM",
     season=SEASON,
 ))
 ```
