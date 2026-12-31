@@ -27,8 +27,11 @@ _VAR_SCALE_UNITS: dict[str, tuple[float, str]] = {
     "tasmin": (1.0, "K"),
     "uas": (1.0, "m/s"),
     "vas": (1.0, "m/s"),
+    "sfcWind": (1.0, "m/s"),
     "psl": (1.0 / 100.0, "hPa"),
     "hurs": (1.0, "%"),
+    "rsds": (1.0, "W m-2"),
+    "rlds": (1.0, "W m-2"),
 }
 _DIAG_LEGEND_SPEC: dict[str, tuple[str, str, bool]] = {
     "wdh": ("WDh", "wdh_float", True),

@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import pytest
 
-from ml_evaluation.viz.plot_multivar_pdf import _plot_variable_pdf_panel
+from ml_evaluation.metadata import VARIABLE_METADATA
+from ml_evaluation.viz.plot_multivar_pdf import (
+    _VAR_SCALE_UNITS,
+    _plot_variable_pdf_panel,
+)
 
 
 @pytest.mark.parametrize("tags", [["TARG", "pred"], ["targ", "PRED"]])
@@ -24,3 +28,9 @@ def test_panel_rejects_unknown_target_pred_tag(tags: list[str]) -> None:
             None,
             True,
         )
+
+
+def test_every_variable_has_an_axis_label() -> None:
+    """Histograms of any evaluated variable say which units they are in."""
+    derived = {"dtr", "tasmax_tasmin"}
+    assert set(VARIABLE_METADATA) - derived <= set(_VAR_SCALE_UNITS)

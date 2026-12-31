@@ -801,3 +801,68 @@ def test_signal_maps_reject_relbias_kind(tmp_path: pathlib.Path) -> None:
     paths = _tree(tmp_path, ["RESDIFF"], ["pr"])
     with pytest.raises(ValueError, match="kind must be 'raw' or 'bias'"):
         pdm.plot_var_signal_maps(paths, str(tmp_path / "fig"), ["pr"], kind="relbias")
+
+
+def _event_file(
+    tmp_path: pathlib.Path, var: str, units: str | None, days: list[float]
+) -> str:
+    """Write a file with one uniform field per day from 1983-08-15."""
+    import xarray as xr
+
+    shape = (len(days), LAT.size, LON.size)
+    values = np.broadcast_to(np.array(days)[:, None, None], shape)
+    attrs = {} if units is None else {"units": units}
+    ds = xr.Dataset(
+        {var: (("time", "lat", "lon"), values, attrs)},
+        coords={
+            "time": xr.date_range("1983-08-15", periods=len(days)),
+            "lat": LAT,
+            "lon": LON,
+        },
+    )
+    path = str(tmp_path / f"{var}.nc")
+    ds.to_netcdf(path)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("var", "units", "stored", "expected", "shown"),
+    [
+        ("uas", "km h-1", -36.0, -10.0, "m/s"),
+        ("sfcWind", "km h-1", 36.0, 10.0, "m/s"),
+        ("hurs", "1", 0.8, 80.0, "%"),
+        ("tasmax", "degC", 20.0, 293.15, "K"),
+        ("psl", "Pa", 101000.0, 1010.0, "hPa"),
+        ("psl", "hPa", 1010.0, 1010.0, "hPa"),
+        ("rsds", "J m-2", 86400.0 * 200, 200.0, "W m-2"),
+        ("pr", "kg m-2 s-1", 5.0 / 86400, 5.0, "mm/day"),
+        # inferred from the values
+        ("hurs", None, 0.8, 80.0, "%"),
+        ("psl", None, 1010.0, 1010.0, "hPa"),
+        # a variable without unit rules is drawn as it is
+        ("zg500", "m", 5500.0, 5500.0, "m"),
+    ],
+)
+def test_read_event_fields_converts_units(
+    tmp_path: pathlib.Path,
+    var: str,
+    units: str | None,
+    stored: float,
+    expected: float,
+    shown: str,
+) -> None:
+    path = _event_file(tmp_path, var, units, [stored, stored])
+    info = pdm.read_event_fields(path, var, "1983-08-15")
+    assert info is not None
+    np.testing.assert_allclose(info["fields"]["raw"], expected)
+    assert info["units"] == shown
+
+
+def test_read_event_fields_infers_units_from_whole_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An unlabelled drizzly day is not taken for a flux if other days are wet."""
+    path = _event_file(tmp_path, "pr", None, [0.5, 20.0])
+    info = pdm.read_event_fields(path, "pr", "1983-08-15")
+    assert info is not None
+    np.testing.assert_allclose(info["fields"]["raw"], 0.5)
