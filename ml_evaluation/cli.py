@@ -274,6 +274,39 @@ def _canonicalize_threshold(ds: xr.Dataset, var: str, path: str) -> xr.Dataset:
     return canonicalize_units(ds, var, name=f"threshold {path}", check_values=False)
 
 
+def _clipped_summary(
+    da: xr.DataArray, outside: xr.DataArray, extreme_name: str, extreme: float
+) -> str:
+    """
+    Describe the values about to be clipped, for the warning.
+
+    Parameters
+    ----------
+    da : xr.DataArray
+        Data before clipping.
+    outside : xr.DataArray
+        Boolean mask of the values that will be clipped.
+    extreme_name : str
+        ``"minimum"`` or ``"maximum"``.
+    extreme : float
+        That extreme of ``da``, in the units it is stored in.
+
+    Returns
+    -------
+    str
+        E.g. ``"0.25% of values, minimum -0.5 mm/day"``. The percentage is of
+        the non-missing values.
+    """
+    import dask
+
+    n_outside, n_valid = dask.compute(outside.sum(), da.count())
+    percent = 100.0 * int(n_outside) / int(n_valid)
+    shown = "<0.01%" if percent < 0.01 else f"{percent:.2f}%"
+    units = da.attrs.get("units")
+    suffix = "" if units is None else f" {units}"
+    return f"{shown} of values, {extreme_name} {extreme:.4g}{suffix}"
+
+
 def _clip_physical_bounds(
     ds: xr.Dataset,
     var_names: tuple[str, ...],
@@ -283,7 +316,9 @@ def _clip_physical_bounds(
     Clip physically bounded variables to be non-negative, and humidity to saturation.
 
     Saturation is 100, or 1 if ``hurs`` is stored as a 0-1 fraction: some
-    commands clip before the units are converted.
+    commands clip before the units are converted. The warnings give the
+    percentage of values clipped and the original minimum or maximum, in the
+    units the data are in at that point.
 
     Parameters
     ----------
@@ -299,18 +334,27 @@ def _clip_physical_bounds(
     None
     """
     for var_name in var_names:
-        if var_name in _NON_NEGATIVE_VARS and ds[var_name].min() < 0:
-            click.echo(f"WARNING: {label} {var_name} has neg values: clip to min 0.0")
-            ds[var_name] = ds[var_name].clip(min=0.0)
+        if var_name in _NON_NEGATIVE_VARS:
+            da = ds[var_name]
+            min_value = float(da.min())
+            if min_value < 0:
+                summary = _clipped_summary(da, da < 0, "minimum", min_value)
+                click.echo(
+                    f"WARNING: {label} {var_name} has neg values: "
+                    f"clip to min 0.0 ({summary})"
+                )
+                ds[var_name] = da.clip(min=0.0)
         if var_name == "hurs":
-            max_value = float(ds[var_name].max())
-            upper = humidity_upper_bound(ds[var_name].attrs.get("units"), max_value)
+            da = ds[var_name]
+            max_value = float(da.max())
+            upper = humidity_upper_bound(da.attrs.get("units"), max_value)
             if max_value > upper:
+                summary = _clipped_summary(da, da > upper, "maximum", max_value)
                 click.echo(
                     f"WARNING: {label} {var_name} has values > {upper:g}: "
-                    f"clip to max {upper}"
+                    f"clip to max {upper} ({summary})"
                 )
-                ds[var_name] = ds[var_name].clip(max=upper)
+                ds[var_name] = da.clip(max=upper)
 
 
 def _load_and_prepare_univariate_pair(

@@ -879,3 +879,48 @@ def test_reference_and_prediction_clipped_alike(
     printed = capsys.readouterr().out
     assert "ref hurs has neg values" in printed
     assert "pred hurs has neg values" in printed
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+@pytest.mark.parametrize(
+    ("var", "units", "stored", "expected"),
+    [
+        # missing values are left out of the percentage
+        (
+            "sfcWind",
+            "m s-1",
+            [-0.5, 1.0, 2.0, 3.0, np.nan],
+            ["clip to min 0.0 (25.00% of values, minimum -0.5 m s-1)"],
+        ),
+        (
+            "hurs",
+            "%",
+            [-2.0, 104.0, 102.0, 50.0],
+            [
+                "clip to min 0.0 (25.00% of values, minimum -2 %)",
+                "clip to max 100.0 (50.00% of values, maximum 104 %)",
+            ],
+        ),
+        ("pr", None, [-1e-7] + [1.0] * 19999, ["(<0.01% of values, minimum -1e-07)"]),
+        ("pr", "mm/day", [0.0, 5.0], []),
+        ("pr", "mm/day", [np.nan, np.nan], []),
+    ],
+)
+def test_clip_warning_reports_amount_and_extreme(
+    var: str,
+    units: str | None,
+    stored: list[float],
+    expected: list[str],
+    use_dask: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ml_evaluation.cli import _clip_physical_bounds
+
+    ds = _var_ds(var, stored, units)
+    if use_dask:
+        ds = ds.chunk({"time": max(2, len(stored) // 4)})
+    _clip_physical_bounds(ds, (var,))
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == len(expected)
+    for line, text in zip(lines, expected):
+        assert text in line
