@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -20,6 +22,7 @@ from ml_evaluation.evaluation.indices import (
     ann_freq_wrt_array,
     ann_maxspell_wrt_array,
     ann_spellfreq_wrt_array,
+    ann_sum_wrt_array,
     ann_sdii,
     lag1_corr,
     interannual_var,
@@ -195,6 +198,67 @@ def test_event_indices_preserve_masked_pixels() -> None:
         assert res["tas"].sel(lon=11.0).isnull().all()
         assert res["tas"].sel(lon=10.0).notnull().all()
         assert (res["tas"].sel(lon=10.0) > 0).all()
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+@pytest.mark.parametrize("day_of_year", [False, True])
+def test_event_indices_nan_threshold_gives_nan(
+    day_of_year: bool, use_dask: bool
+) -> None:
+    """Pixels with valid data but a missing threshold are NaN, not 0 (or 365)."""
+    times = pd.date_range("2025-01-01", "2026-12-31", freq="D")
+    coords = {"lat": [45.0], "lon": [10.0, 11.0]}
+    ds = xr.Dataset(
+        {"tas": (["time", "lat", "lon"], np.ones((times.size, 1, 2)))},
+        coords={"time": times, **coords},
+    )
+    threshold = xr.Dataset(
+        {"tas": (["lat", "lon"], np.array([[0.5, np.nan]]))}, coords=coords
+    )
+    if day_of_year:
+        threshold = threshold.expand_dims(dayofyear=np.arange(1, 367))
+    if use_dask:
+        ds, threshold = ds.chunk(time=100), threshold.chunk()
+
+    for season, n_days in ((None, 365), ("DJF", 90), ("JJA", 92)):
+        kwargs: dict[str, Any] = dict(threshold=threshold, season=season)
+        results = [
+            ann_freq_wrt_array(ds, "tas", **kwargs),
+            ann_maxspell_wrt_array(ds, "tas", **kwargs),
+            ann_spellfreq_wrt_array(ds, "tas", min_length=3, **kwargs),
+            ann_sum_wrt_array(ds, "tas", **kwargs),
+        ]
+        for res in results:
+            assert (res["tas"].sel(lon=10.0) == n_days).all()
+            assert res["tas"].sel(lon=11.0).isnull().all()
+
+    # NaN != NaN is True, so 'ne' used to count every day as an event
+    res = ann_freq_wrt_array(ds, "tas", threshold=threshold, relation="ne")
+    assert res["tas"].sel(lon=11.0).isnull().all()
+
+
+def test_event_indices_partly_nan_threshold() -> None:
+    """Days of year without a threshold count as non-events, like missing data."""
+    times = pd.date_range("2025-01-01", "2025-12-31", freq="D")
+    coords = {"lat": [45.0], "lon": [10.0]}
+    ds = xr.Dataset(
+        {"tas": (["time", "lat", "lon"], np.ones((times.size, 1, 1)))},
+        coords={"time": times, **coords},
+    )
+    values = np.full((366, 1, 1), 0.5)
+    values[:30] = np.nan
+    threshold = xr.Dataset(
+        {"tas": (["dayofyear", "lat", "lon"], values)},
+        coords={"dayofyear": np.arange(1, 367), **coords},
+    )
+
+    for index_fn in (
+        ann_freq_wrt_array,
+        ann_maxspell_wrt_array,
+        ann_spellfreq_wrt_array,
+        ann_sum_wrt_array,
+    ):
+        assert (index_fn(ds, "tas", threshold=threshold)["tas"] == 335).all()
 
 
 def test_calday_quantile_members() -> None:

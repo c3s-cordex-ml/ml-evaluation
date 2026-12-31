@@ -32,7 +32,8 @@ from ml_evaluation.evaluation.indices import threshold_dayofyear
 from ml_evaluation.transformations import spatial_dims
 
 # Reference index values with a magnitude below this are treated as zero when
-# dividing by them (relative bias, ratio): the result is NaN, not inf. Kept tiny
+# dividing by them (relative bias, ratio): the result is NaN, not inf. The same
+# applies to the ensemble-mean RMSE in the spread-skill ratio. Kept tiny
 # because indices are in physical units, which may be small for some variables.
 _DIV_EPS = 1e-12
 _ERR_EXTRA_DIMS = "Error: can't handle x1 with more than one extra dim than x0"
@@ -1629,6 +1630,7 @@ def _pdf_metric_from_counts(
     Reproduces np.histogram(..., density=True) from raw counts, so the counts
     can come from np.histogram or from a chunked dask.array.histogram.
     Supports 'pss', 'jsd', 'fcss', 'lhd', 'alhd', 'wdh' (not 'wd').
+    'wdh' is NaN if either array has no counts.
     """
     pfreq = np.asarray(pfreq)
     qfreq = np.asarray(qfreq)
@@ -1675,6 +1677,9 @@ def _pdf_metric_from_counts(
         return float(np.nanmean(log_diff))
 
     if typedistance == "wdh":
+        # scipy raises on NaN weights, i.e. if no values fall inside the bins
+        if not (np.isfinite(phist).all() and np.isfinite(qhist).all()):
+            return float("nan")
         # scipy's wasserstein_distance accepts weighted samples:
         # pass bin centers as "samples" and normalized counts as weights
         return float(
@@ -1904,6 +1909,20 @@ def _axis0_wdh_metric(
     return dist_out.reshape(out_shape)
 
 
+def _nan_wasserstein(arr0: np.ndarray, arr1: np.ndarray) -> float:
+    """
+    Exact Wasserstein distance between the valid values of two 1D arrays.
+
+    NaNs are dropped from each array separately, as the histogram-based metrics
+    do. NaN if either array has no valid values.
+    """
+    arr0 = arr0[~np.isnan(arr0)]
+    arr1 = arr1[~np.isnan(arr1)]
+    if arr0.size == 0 or arr1.size == 0:
+        return float("nan")
+    return float(scipy_wasserstein_distance(arr0, arr1))
+
+
 def _axis0_wd_metric(arr0: np.ndarray, arr1: np.ndarray) -> np.ndarray:
     """
     Compute the exact Wasserstein distance along axis 0 (no binning).
@@ -1925,9 +1944,7 @@ def _axis0_wd_metric(arr0: np.ndarray, arr1: np.ndarray) -> np.ndarray:
     arr0_flat_2d = arr0.reshape(arr0.shape[0], n_pts)
     arr1_flat_2d = arr1.reshape(arr1.shape[0], n_pts)
     for jj in range(n_pts):
-        dist_out[jj] = scipy_wasserstein_distance(
-            arr0_flat_2d[:, jj], arr1_flat_2d[:, jj]
-        )
+        dist_out[jj] = _nan_wasserstein(arr0_flat_2d[:, jj], arr1_flat_2d[:, jj])
     return dist_out.reshape(arr0.shape[1:])
 
 
@@ -2106,7 +2123,7 @@ def calc_pdf_metric_nparray(
         if typedistance == "wd":
             arr0_flat = arr0.reshape(np.prod(arr0.shape))
             arr1_flat = arr1.reshape(np.prod(arr1.shape))
-            return float(scipy_wasserstein_distance(arr0_flat, arr1_flat))
+            return _nan_wasserstein(arr0_flat, arr1_flat)
         pfreq, _ = np.histogram(arr0, bins=resolved_bins)
         qfreq, _ = np.histogram(arr1, bins=resolved_bins)
         return _pdf_metric_from_counts(
@@ -2478,10 +2495,8 @@ def _flat_pdf_metrics(
                     "use 'wdh' for large dask-backed datasets.",
                     stacklevel=4,
                 )
-            dist = float(
-                scipy_wasserstein_distance(
-                    target_xr.values.ravel(), prediction_xr.values.ravel()
-                )
+            dist = _nan_wasserstein(
+                target_xr.values.ravel(), prediction_xr.values.ravel()
             )
         else:
             assert bins_arr is not None
@@ -2929,6 +2944,7 @@ def mean_spread_skill_ratio(
         ~1 = well calibrated
         >1 => over-dispersive
         <1 => under-dispersive
+        NaN where the RMSE of the ensemble mean is < 1e-12 (undefined)
 
     Raises
     ------
@@ -2969,7 +2985,8 @@ def mean_spread_skill_ratio(
     rmserror = np.sqrt(sq_error.mean(dim=dim))
     mean_spread = np.sqrt(ens_var.mean(dim=dim))
 
-    spread_skill_ratio = mean_spread / rmserror
+    # Mask where the ensemble-mean error is ~0: the ratio is undefined there
+    spread_skill_ratio = (mean_spread / rmserror).where(rmserror >= _DIV_EPS)
 
     spread_skill_ratio_ds = xr.Dataset({var: spread_skill_ratio})
 
