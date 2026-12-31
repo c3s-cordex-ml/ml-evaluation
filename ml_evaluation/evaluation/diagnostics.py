@@ -32,7 +32,8 @@ from ml_evaluation.evaluation.indices import threshold_dayofyear
 from ml_evaluation.transformations import spatial_dims
 
 # Reference index values with a magnitude below this are treated as zero when
-# dividing by them (relative bias, ratio): the result is NaN, not inf. Kept tiny
+# dividing by them (relative bias, ratio): the result is NaN, not inf. The same
+# applies to the ensemble-mean RMSE in the spread-skill ratio. Kept tiny
 # because indices are in physical units, which may be small for some variables.
 _DIV_EPS = 1e-12
 _ERR_EXTRA_DIMS = "Error: can't handle x1 with more than one extra dim than x0"
@@ -2943,6 +2944,7 @@ def mean_spread_skill_ratio(
         ~1 = well calibrated
         >1 => over-dispersive
         <1 => under-dispersive
+        NaN where the RMSE of the ensemble mean is < 1e-12 (undefined)
 
     Raises
     ------
@@ -2983,7 +2985,8 @@ def mean_spread_skill_ratio(
     rmserror = np.sqrt(sq_error.mean(dim=dim))
     mean_spread = np.sqrt(ens_var.mean(dim=dim))
 
-    spread_skill_ratio = mean_spread / rmserror
+    # Mask where the ensemble-mean error is ~0: the ratio is undefined there
+    spread_skill_ratio = (mean_spread / rmserror).where(rmserror >= _DIV_EPS)
 
     spread_skill_ratio_ds = xr.Dataset({var: spread_skill_ratio})
 

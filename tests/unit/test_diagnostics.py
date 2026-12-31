@@ -20,6 +20,7 @@ from ml_evaluation.evaluation.diagnostics import (
     calc_pdf_metric_xr,
     calc_pdf_metrics_xr,
     crps_xr,
+    mean_spread_skill_ratio,
     psd,
     ralsd,
     ratio_index,
@@ -1311,3 +1312,68 @@ def test_monthly_cycle_is_lazy_and_matches_numpy(var: str) -> None:
         expected = signal._monthly_cycle(ds, var, specs[key])
         assert expected.dims == ("month",) and set(expected.coords) == {"month"}
         xr.testing.assert_allclose(lazy.compute(), expected)
+
+
+# ---------------------------------------------------------------------------
+# mean_spread_skill_ratio
+# ---------------------------------------------------------------------------
+
+
+def _spread_skill_pair() -> tuple[xr.Dataset, xr.Dataset]:
+    """
+    Three-member ensemble over three points (lat = 0, 1, 2):
+
+    - 0: members are target + (0, 1, 2), so the ensemble mean is off by 1
+    - 1: members are target + (-1, 0, 1), so the ensemble mean is right up to
+      rounding while the spread is not zero
+    - 2: always dry in the target and in every member
+    """
+    rng = np.random.default_rng(0)
+    target = rng.gamma(1.0, 2.0, (60, 3, 1))
+    target[:, 2] = 0.0
+    offsets = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [2.0, 1.0, 0.0]])
+    members = target[None] + offsets[:, None, :, None]
+    coords = {
+        "time": pd.date_range("2000-01-01", periods=60),
+        "lat": np.arange(3.0),
+        "lon": [0.0],
+    }
+    x0 = xr.Dataset({"pr": (("time", "lat", "lon"), target)}, coords)
+    x1 = xr.Dataset({"pr": (("member", "time", "lat", "lon"), members)}, coords)
+    return x0, x1
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_mean_spread_skill_ratio_masks_zero_error(chunked: bool) -> None:
+    """The ratio is NaN, not inf or huge, where the ensemble-mean error is ~0."""
+    x0, x1 = _spread_skill_pair()
+    # Rounding leaves a tiny non-zero error, which an == 0 check would miss
+    rmse = np.sqrt(((x1["pr"].mean("member") - x0["pr"]) ** 2).mean("time"))
+    assert 0.0 < rmse.isel(lat=1).item() < 1e-12
+    if chunked:
+        x0, x1 = x0.chunk(time=20), x1.chunk(time=20)
+
+    ratio = mean_spread_skill_ratio(x0, x1, "pr", dim="time")["pr"].compute()
+
+    assert ratio.dims == ("lat", "lon")
+    # Variance 2/3, times (n + 1) / (n - 1) = 2 for 3 members, over an RMSE of 1
+    expected = np.sqrt(4.0 / 3.0)
+    np.testing.assert_allclose(ratio.values[:, 0], [expected, np.nan, np.nan])
+    # The masked points do not contaminate the spatial mean
+    np.testing.assert_allclose(ratio.mean().item(), expected)
+
+
+def test_mean_spread_skill_ratio_all_dims_keeps_zero_error_points() -> None:
+    """Pooled over all dims, points with no error still count in the ratio."""
+    x0, x1 = _spread_skill_pair()
+    ratio = mean_spread_skill_ratio(x0, x1, "pr", dim=("time", "lat", "lon"))["pr"]
+    # Mean corrected variance (4/3 + 4/3 + 0) / 3 over a mean squared error of 1/3
+    np.testing.assert_allclose(ratio.item(), np.sqrt(8.0 / 3.0))
+
+
+def test_mean_spread_skill_ratio_small_units_not_masked() -> None:
+    """Small but meaningful errors (e.g. pr in kg m-2 s-1) are not masked."""
+    x0, x1 = _spread_skill_pair()
+    scale = 1.0 / 86400.0
+    ratio = mean_spread_skill_ratio(x0 * scale, x1 * scale, "pr", dim="time")["pr"]
+    np.testing.assert_allclose(ratio.values[0, 0], np.sqrt(4.0 / 3.0))
