@@ -9,8 +9,9 @@ import xarray as xr
 from ml_evaluation.transformations import (
     CALENDAR_DAYS_PER_YEAR,
     align_calendar,
+    canonicalize_units,
+    convert_threshold_units,
     relabel_missing_leap_days,
-    standardize_precip_units,
 )
 
 
@@ -271,69 +272,183 @@ def _precip_ds(values_mmday: np.ndarray, units: str | None, flux: bool) -> xr.Da
 
 # Daily precipitation in mm/day, including a NaN that must survive.
 PR_MMDAY = np.array([0.0, 0.4, 5.0, 32.0, np.nan])
+# Daily maximum temperature in degC, including a NaN that must survive.
+TAS_DEGC = np.array([-5.0, 0.0, 12.5, 31.0, np.nan])
 
 
-@pytest.mark.parametrize("units", ["kg m-2 s-1", "kg/m2/s", " KG M-2 S-1 "])
-def test_standardize_precip_units_labelled_flux(units: str) -> None:
-    out = standardize_precip_units(_precip_ds(PR_MMDAY, units, flux=True), "pr")
+def _temp_ds(values_degc: np.ndarray, units: str | None, kelvin: bool) -> xr.Dataset:
+    """Build a small ``tasmax`` dataset, stored in K or degC."""
+    data = values_degc + 273.15 if kelvin else values_degc
+    attrs = {"long_name": "temperature"}
+    if units is not None:
+        attrs["units"] = units
+    return xr.Dataset({"tasmax": (["time"], data, attrs)})
+
+
+@pytest.mark.parametrize("units", ["kg m-2 s-1", "kg/m2/s", " KG M-2 S-1 ", "mm s-1"])
+def test_canonicalize_units_labelled_flux(units: str) -> None:
+    out = canonicalize_units(_precip_ds(PR_MMDAY, units, flux=True), "pr")
     np.testing.assert_allclose(out["pr"].values, PR_MMDAY)
     assert out["pr"].attrs["units"] == "mm/day"
     assert out["pr"].attrs["long_name"] == "precipitation"
 
 
 @pytest.mark.parametrize("units", ["mm/day", "mm day-1", "mm"])
-def test_standardize_precip_units_labelled_daily(units: str) -> None:
-    out = standardize_precip_units(_precip_ds(PR_MMDAY, units, flux=False), "pr")
+def test_canonicalize_units_labelled_daily(units: str) -> None:
+    out = canonicalize_units(_precip_ds(PR_MMDAY, units, flux=False), "pr")
     np.testing.assert_allclose(out["pr"].values, PR_MMDAY)
     assert out["pr"].attrs["units"] == "mm/day"
 
 
-def test_standardize_precip_units_unlabelled_flux_inferred(
+@pytest.mark.parametrize("units", ["degC", "celsius", "degrees_C"])
+def test_canonicalize_units_labelled_celsius(units: str) -> None:
+    out = canonicalize_units(_temp_ds(TAS_DEGC, units, kelvin=False), "tasmax")
+    np.testing.assert_allclose(out["tasmax"].values, TAS_DEGC + 273.15)
+    assert out["tasmax"].attrs["units"] == "K"
+    assert out["tasmax"].attrs["long_name"] == "temperature"
+
+
+def test_canonicalize_units_kelvin_unchanged() -> None:
+    out = canonicalize_units(_temp_ds(TAS_DEGC, "K", kelvin=True), "tasmax")
+    np.testing.assert_allclose(out["tasmax"].values, TAS_DEGC + 273.15)
+    assert out["tasmax"].attrs["units"] == "K"
+
+
+def test_canonicalize_units_celsius_label_on_any_variable() -> None:
+    """A degC label is converted whatever the variable is called."""
+    ds = xr.Dataset({"t2m": (["time"], np.array([1.0, 2.0]), {"units": "degC"})})
+    out = canonicalize_units(ds, "t2m")
+    np.testing.assert_allclose(out["t2m"].values, [274.15, 275.15])
+    assert out["t2m"].attrs["units"] == "K"
+
+
+def test_canonicalize_units_other_variables_untouched() -> None:
+    ds = xr.Dataset({"uas": (["time"], np.array([1.0, 2.0]), {"units": "m s-1"})})
+    assert canonicalize_units(ds, "uas") is ds
+
+
+@pytest.mark.parametrize(
+    ("make", "var", "units", "stored", "expected", "warned"),
+    [
+        # labelled flux but holds mm/day: still multiplied by 86400, with a warning
+        ("pr", "pr", "kg m-2 s-1", False, PR_MMDAY * 86400.0, True),
+        # labelled mm/day but holds a flux: left unchanged, with a warning
+        ("pr", "pr", "mm/day", True, PR_MMDAY / 86400.0, True),
+        # labels that match the data: no warning
+        ("pr", "pr", "kg m-2 s-1", True, PR_MMDAY, False),
+        ("pr", "pr", "mm/day", False, PR_MMDAY, False),
+        # labelled K but holds degC: left unchanged, with a warning
+        ("tas", "tasmax", "K", False, TAS_DEGC, True),
+        # labelled degC but holds K: still shifted, with a warning
+        ("tas", "tasmax", "degC", True, TAS_DEGC + 2 * 273.15, True),
+    ],
+)
+def test_canonicalize_units_trusts_label_and_warns(
+    make: str,
+    var: str,
+    units: str,
+    stored: bool,
+    expected: np.ndarray,
+    warned: bool,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    out = standardize_precip_units(_precip_ds(PR_MMDAY, None, flux=True), "pr")
-    assert "assumed kg m-2 s-1" in capsys.readouterr().out
+    """A recognised label is trusted; a suspect one is reported, not corrected."""
+    if make == "pr":
+        ds = _precip_ds(PR_MMDAY, units, flux=stored)
+    else:
+        ds = _temp_ds(TAS_DEGC, units, kelvin=stored)
+    out = canonicalize_units(ds, var)
+    np.testing.assert_allclose(out[var].values, expected)
+    assert ("the units label may be wrong" in capsys.readouterr().out) == warned
+
+
+@pytest.mark.parametrize("units", [None, "", "m/s"])
+@pytest.mark.parametrize("flux", [True, False])
+def test_canonicalize_units_unlabelled_pr_inferred(
+    units: str | None, flux: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing or unrecognised pr label is inferred from the data, with a warning."""
+    out = canonicalize_units(_precip_ds(PR_MMDAY, units, flux=flux), "pr")
     np.testing.assert_allclose(out["pr"].values, PR_MMDAY)
     assert out["pr"].attrs["units"] == "mm/day"
+    expected = "kg m-2 s-1" if flux else "mm/day"
+    assert f"suggests {expected}" in capsys.readouterr().out
 
 
-def test_standardize_precip_units_unlabelled_daily_inferred(
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("kelvin", [True, False])
+def test_canonicalize_units_unlabelled_temperature_inferred(
+    kelvin: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    out = standardize_precip_units(_precip_ds(PR_MMDAY, None, flux=False), "pr")
+    out = canonicalize_units(_temp_ds(TAS_DEGC, None, kelvin=kelvin), "tasmax")
+    np.testing.assert_allclose(out["tasmax"].values, TAS_DEGC + 273.15)
+    assert out["tasmax"].attrs["units"] == "K"
+    assert f"suggests {'K' if kelvin else 'degC'}" in capsys.readouterr().out
+
+
+def test_canonicalize_units_uses_given_max(capsys: pytest.CaptureFixture[str]) -> None:
+    """A precomputed maximum is used instead of reading the data."""
+    out = canonicalize_units(
+        _precip_ds(PR_MMDAY, None, flux=False), "pr", max_value=1e-4
+    )
+    np.testing.assert_allclose(out["pr"].values, PR_MMDAY * 86400.0)
+    assert "suggests kg m-2 s-1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("values", "units"), [(np.full(3, np.nan), None), (np.zeros(3), "furlongs")]
+)
+def test_canonicalize_units_uninformative_values_assumed_canonical(
+    values: np.ndarray, units: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """All-NaN or all-dry data without a usable label are taken as mm/day."""
+    out = canonicalize_units(_precip_ds(values, units, flux=False), "pr")
+    np.testing.assert_array_equal(out["pr"].values, values)
+    assert out["pr"].attrs["units"] == "mm/day"
     assert "assumed mm/day" in capsys.readouterr().out
+
+
+def test_canonicalize_units_without_checking_values(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """check_values=False goes by the label alone; no label means canonical."""
+    flux = _precip_ds(PR_MMDAY, "kg m-2 s-1", flux=True)
+    out = canonicalize_units(flux, "pr", check_values=False)
     np.testing.assert_allclose(out["pr"].values, PR_MMDAY)
+    # a small unlabelled field is not mistaken for a flux
+    small = _precip_ds(np.array([0.0, 0.2]), None, flux=False)
+    out = canonicalize_units(small, "pr", check_values=False)
+    np.testing.assert_allclose(out["pr"].values, [0.0, 0.2])
+    assert out["pr"].attrs["units"] == "mm/day"
+    assert "assumed mm/day" in capsys.readouterr().out
 
 
-def test_standardize_precip_units_mismatched_pair_agree() -> None:
-    target = standardize_precip_units(_precip_ds(PR_MMDAY, "mm/day", False), "pr")
-    prediction = standardize_precip_units(_precip_ds(PR_MMDAY, None, True), "pr")
+def test_canonicalize_units_relabels_flux_standard_name() -> None:
+    ds = _precip_ds(PR_MMDAY, "kg m-2 s-1", flux=True)
+    ds["pr"].attrs["standard_name"] = "precipitation_flux"
+    out = canonicalize_units(ds, "pr")
+    assert out["pr"].attrs["standard_name"] == "lwe_precipitation_rate"
+
+
+def test_canonicalize_units_mismatched_pair_agree() -> None:
+    target = canonicalize_units(_precip_ds(PR_MMDAY, "mm/day", False), "pr")
+    prediction = canonicalize_units(_precip_ds(PR_MMDAY, None, True), "pr")
     np.testing.assert_allclose(target["pr"].values, prediction["pr"].values)
 
 
-def test_standardize_precip_units_does_not_modify_input() -> None:
+def test_canonicalize_units_does_not_modify_input() -> None:
     ds = _precip_ds(PR_MMDAY, "kg m-2 s-1", flux=True)
-    standardize_precip_units(ds, "pr")
-    assert ds["pr"].attrs["units"] == "kg m-2 s-1"
+    canonicalize_units(ds, "pr")
     np.testing.assert_allclose(ds["pr"].values, PR_MMDAY / 86400.0)
+    assert ds["pr"].attrs["units"] == "kg m-2 s-1"
 
 
-def test_standardize_precip_units_unrecognised_units_raise() -> None:
-    with pytest.raises(ValueError, match="Unrecognised units"):
-        standardize_precip_units(_precip_ds(PR_MMDAY, "m/s", flux=False), "pr")
-
-
-def test_standardize_precip_units_all_nan_unlabelled_raise() -> None:
-    all_nan = np.full(3, np.nan)
-    with pytest.raises(ValueError, match="all values are NaN"):
-        standardize_precip_units(_precip_ds(all_nan, None, flux=False), "pr")
-
-
-def test_standardize_precip_units_non_precip_units_raise() -> None:
-    """The caller must only pass precipitation; other units are rejected."""
-    ds = xr.Dataset({"tasmax": (["time"], np.array([280.0, 290.0]), {"units": "K"})})
-    with pytest.raises(ValueError, match="Unrecognised units"):
-        standardize_precip_units(ds, "tasmax")
+@pytest.mark.parametrize(
+    ("units", "expected"),
+    [("mm/day", (1.0, 0.0)), ("K", (1.0, 273.15)), ("kg m-2 s-1", (1 / 86400, 0.0))],
+)
+def test_convert_threshold_units(units: str, expected: tuple[float, float]) -> None:
+    ds = xr.Dataset({"v": (["time"], np.array([1.0]), {"units": units})})
+    assert convert_threshold_units(ds, "v") == pytest.approx(expected)
 
 
 def _grid_ds(transpose: bool = False, member: bool = False) -> xr.Dataset:

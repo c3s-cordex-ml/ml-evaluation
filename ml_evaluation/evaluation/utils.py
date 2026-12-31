@@ -134,33 +134,38 @@ def radial_average(array_2d: np.ndarray) -> np.ndarray:
     return tbin / np.maximum(nr, 1)
 
 
+def _time_first(condition: np.ndarray) -> np.ndarray:
+    """Return ``condition`` as a contiguous boolean array, last axis moved first."""
+    return np.ascontiguousarray(np.moveaxis(np.asarray(condition, dtype=bool), -1, 0))
+
+
 # SPDX-FileCopyrightText: 2026 CORDEX
 # SPDX-License-Identifier: MIT
 # Third-party code (modified); see THIRD_PARTY_NOTICES.md, section 1.
-def max_spell_length(condition: np.ndarray) -> float:
+def max_spell_length(condition: np.ndarray) -> np.ndarray:
     """
-    Compute the maximum consecutive spell length in a boolean sequence.
+    Compute the maximum consecutive spell length along the last axis.
+
+    Loops over time steps and updates all the series at once.
 
     Parameters
     ----------
     condition : np.ndarray
-        Boolean sequence describing the spell condition.
+        Boolean array describing the spell condition, with time last.
 
     Returns
     -------
-    float
-        Maximum consecutive spell length.
+    np.ndarray
+        Maximum consecutive spell length (float), without the time axis.
     """
-    max_run = 0
-    run = 0
-    for flag in condition:
-        if flag:
-            run += 1
-            if run > max_run:
-                max_run = run
-        else:
-            run = 0
-    return float(max_run)
+    flags = _time_first(condition)
+    run = np.zeros(flags.shape[1:], dtype=np.int32)
+    max_run = np.zeros_like(run)
+    for flag in flags:
+        # Lengthen every run by one day, then reset those that are broken
+        run = (run + 1) * flag
+        max_run = np.maximum(max_run, run)
+    return np.asarray(max_run, dtype=float)
 
 
 # SPDX-FileCopyrightText: 2026 CORDEX
@@ -181,12 +186,13 @@ def compute_max_spell_per_year(arr: xr.DataArray) -> xr.DataArray:
         Resampled maximum spell length.
     """
     tdim = "time"
+    if arr.chunks is not None:  # dask-backed: a spell may cross chunks
+        arr = arr.chunk({tdim: -1})
     output: xr.DataArray = xr.apply_ufunc(
         max_spell_length,
-        arr.chunk({tdim: -1}),
+        arr,
         input_core_dims=[[tdim]],
         output_core_dims=[[]],
-        vectorize=True,
         dask="parallelized",
         output_dtypes=[float],
     )
@@ -216,34 +222,33 @@ def ann_max_spell(condition: xr.DataArray, freq: str = "1YE") -> xr.DataArray:
     return output
 
 
-def spell_days_length(condition: np.ndarray, min_length: int) -> float:
+def spell_days_length(condition: np.ndarray, min_length: int) -> np.ndarray:
     """
-    Count days belonging to spells of at least ``min_length`` consecutive days.
+    Count days in spells of at least ``min_length`` days along the last axis.
+
+    Loops over time steps and updates all the series at once.
 
     Parameters
     ----------
     condition : np.ndarray
-        Boolean sequence describing the spell condition.
+        Boolean array describing the spell condition, with time last.
     min_length : int
-        Minimum spell length (days) for its days to be counted.
+        Minimum spell length (days, at least 1) for its days to be counted.
 
     Returns
     -------
-    float
-        Total number of days in spells of length >= ``min_length``.
+    np.ndarray
+        Total number of days in spells of length >= ``min_length`` (float),
+        without the time axis.
     """
-    total = 0
-    run = 0
-    for flag in condition:
-        if flag:
-            run += 1
-        else:
-            if run >= min_length:
-                total += run
-            run = 0
-    if run >= min_length:
-        total += run
-    return float(total)
+    flags = _time_first(condition)
+    run = np.zeros(flags.shape[1:], dtype=np.int32)
+    total = np.zeros_like(run)
+    for flag in flags:
+        run = (run + 1) * flag
+        # A run reaching min_length adds all its days so far, then one per day
+        total = total + (run >= min_length) + (run == min_length) * (min_length - 1)
+    return np.asarray(total, dtype=float)
 
 
 def compute_spell_days_per_year(arr: xr.DataArray, min_length: int) -> xr.DataArray:
@@ -263,13 +268,14 @@ def compute_spell_days_per_year(arr: xr.DataArray, min_length: int) -> xr.DataAr
         Number of days in qualifying spells.
     """
     tdim = "time"
+    if arr.chunks is not None:  # dask-backed: a spell may cross chunks
+        arr = arr.chunk({tdim: -1})
     output: xr.DataArray = xr.apply_ufunc(
         spell_days_length,
-        arr.chunk({tdim: -1}),
+        arr,
         input_core_dims=[[tdim]],
         output_core_dims=[[]],
         kwargs={"min_length": min_length},
-        vectorize=True,
         dask="parallelized",
         output_dtypes=[float],
     )

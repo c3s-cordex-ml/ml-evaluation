@@ -244,7 +244,7 @@ def read_prob_metrics(
         except (KeyError, ValueError, OSError):
             out[key] = np.nan
             continue
-        out[key] = float(da.mean().values)
+        out[key] = float(da.mean(dtype="float64").values)
     return out
 
 

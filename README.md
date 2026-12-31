@@ -12,11 +12,11 @@ This repository is structured as a standard Python package with self-contained e
   - `io.py` - Dataset loading and Zarr/NetCDF/JSON-writing utilities (with automatic `.sig` generation for Zarr/NetCDF outputs), plus default Dask cluster parameters.
   - `metadata.py` - CF-1.8 metadata catalog and attribute injection (`apply_cf_metadata`) for variables, coordinates, and derived diagnostics.
   - `signature.py` - Deterministic streaming `HMAC-SHA256` signing (`sign_artifact`) and verification (`verify_artifact_signature`) for generated Zarr stores and NetCDF files.
-  - `transformations.py` - Dimension alignment and threshold/unit conversion helpers shared across CLI workflows.
+  - `transformations.py` - Dimension alignment and threshold/unit conversion helpers shared across CLI workflows, including `canonicalize_units` (pr to mm/day, temperature to K).
   - `evaluation/` - Core and extended evaluation indices and diagnostics.
     - `indices.py` - Standard evaluation indices (e.g., mean, quantiles, extremes, spells, wet/dry day frequency).
     - `diagnostics.py` - Standard performance diagnostics comparing predictions and reference data (e.g., bias, RMSE, correlation, PSD/RALSD, temporal PSD/coherence, PDF distances, CRPS, Brier score, SAL, SFSS).
-    - `signal.py` - Climate-change-signal computation helpers (`compute_signal`, `canonicalize_units`, `snap_grid`) comparing future and historical periods.
+    - `signal.py` - Climate-change-signal computation helpers (`compute_signal`, `snap_grid`) comparing future and historical periods.
     - `utils.py` - Additional functions used by `diagnostics.py` and `indices.py`.
   - `viz/` - Visualisation tools for scorecards, time series, spatial maps, PDFs, and domains (see [ml_evaluation/viz/README.md](ml_evaluation/viz/README.md)).
 - `notebooks/` - Tutorial notebooks and example figures (e.g., CORDEX-BENCH Alps case study).
@@ -161,6 +161,8 @@ ______________________________________________________________________
 ## Command Line Interface (CLI)
 
 The repository provides a `ml-eval` CLI executable through `click`. It supports several workflows that partition the diagnostics for ease of computation as summarised below. The diagnostics are applied to input NetCDF datasets (ground truth and prediction) that are assumed to contain a number of different variables. Most workflows write consolidated Zarr stores annotated with CF-1.8 metadata (`Conventions = "CF-1.8"`), with `benchmark` writing a JSON file and `cdquantiles` writing NetCDF threshold files.
+
+Every workflow first converts the data to common units: precipitation (`pr`) to mm/day, and temperature (`tas`, `tasmax`, `tasmin`, or any variable labelled in degC) to K. All outputs, including threshold files, are in these units. The `units` attribute decides the conversion. If a recognised label does not seem to match the values (for example a precipitation flux label on values above 1), a warning is printed, but the label is still used. A missing or unrecognised label is inferred from the values, also with a warning. Threshold files are converted by their label only.
 
 ### 1. Fast-Track Workflow (`fast`)
 
@@ -369,8 +371,8 @@ These optional flags are shared across most `ml-eval` subcommands (see `--help` 
 --member-num <int>         # Evaluate a single ensemble member (>=0, selected by position) or the
                             #   ensemble mean (-1 or omitted). Ignored with a warning if no member
                             #   dimension is present. Not available on `prob`, `benchmark`, or `cdquantiles`.
---force-load <bool>        # Load data fully into memory up front (useful for quick tests on small data)
 --use-dask <bool>          # Use a Dask distributed client for parallel processing
+                            #   (default: True; pass False to run without Dask)
 ```
 
 Calendars are aligned automatically. A file labelled `standard` (or `gregorian`) that has no 29 February in its leap years is first treated as `noleap`. Then, when `--x0` and `--x1` use different calendars, both are converted to the one with the fewest days per year: `standard` and `noleap` become `noleap` (29 February is dropped); `standard` or `noleap` and `360_day` become `360_day`. Daily and sub-daily data are converted to `360_day` with `align_on="year"`: 5 or 6 days spread through each year are dropped and the rest are spread over the 360-day year, so no day is missing (dates move by up to about 3 days). Coarser data keeps its day and month. Only the time steps present in both datasets are evaluated.

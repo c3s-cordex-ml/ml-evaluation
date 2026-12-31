@@ -11,13 +11,17 @@ matplotlib.use(
 )  # Improves plotting efficiency. Remove if want to pause code and make plots within run.
 import matplotlib.pyplot as plt
 
+from ml_evaluation.transformations import precip_kind_from_magnitude
 from ml_evaluation.viz.plot_hexagon import metrics_dir
 
 # Histogram store (written by ``ml-eval slow``) inside each ``<path>/<var>/`` dir.
 HIST_STORE = "metrics_slow_hist.zarr"
 
+# Display scale and units per variable. pr is 1.0 because the evaluation now
+# writes it in mm/day; stores written in kg m-2 s-1 are spotted by magnitude
+# (see _store_scale).
 _VAR_SCALE_UNITS: dict[str, tuple[float, str]] = {
-    "pr": (86400.0, "mm/day"),
+    "pr": (1.0, "mm/day"),
     "tas": (1.0, "K"),
     "tasmax": (1.0, "K"),
     "tasmin": (1.0, "K"),
@@ -32,6 +36,23 @@ _DIAG_LEGEND_SPEC: dict[str, tuple[str, str, bool]] = {
     "pss": ("PSS", "pss_float", False),
     "lhd": ("LHD", "lhd_float", False),
 }
+
+
+def _store_scale(variable: str, bin_edges: np.ndarray, scale: float) -> float:
+    """
+    Display scale for one histogram store.
+
+    pr stores written before every command worked in mm/day may hold a flux
+    (kg m-2 s-1): their bin edges stay below 1, so they get the 86400 that
+    converts them to mm/day. Other variables keep ``scale``.
+    """
+    if variable != "pr":
+        return scale
+    finite = np.abs(bin_edges[np.isfinite(bin_edges)])
+    if finite.size and precip_kind_from_magnitude(float(finite.max())) == "flux":
+        print("WARNING: pr histogram store looks like kg m-2 s-1: shown in mm/day")
+        return 86400.0
+    return scale
 
 
 def _resolve_pdf_output_stem(
@@ -159,6 +180,8 @@ def _plot_variable_pdf_panel(
             raise ValueError(f"zarr store not found: {filename1}")
         ds1 = xr.open_zarr(filename1).sel(member=input_member[idx])
         ds1_legend = f"{legend_list[idx]}"
+        raw_binedges = ds1["value"].sel(diagnostic="bins_hist_series").load().values
+        store_scale = _store_scale(variable, raw_binedges, scale)
 
         if input_target_pred[idx] == "TARG":
             ds1_hist = (
@@ -168,11 +191,9 @@ def _plot_variable_pdf_panel(
             ds1_hist = (
                 ds1["value"].sel(diagnostic="pred_hist_series").load().values[:-1]
             )
-            ds1_legend = _format_pred_legend(ds1_legend, ds1, incl_diag, scale)
+            ds1_legend = _format_pred_legend(ds1_legend, ds1, incl_diag, store_scale)
 
-        ds1_binedges = (
-            ds1["value"].sel(diagnostic="bins_hist_series").load().values * scale
-        )
+        ds1_binedges = raw_binedges * store_scale
         ax.stairs(
             ds1_hist,
             ds1_binedges,

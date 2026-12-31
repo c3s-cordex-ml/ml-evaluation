@@ -243,7 +243,8 @@ def _read_metric(
         return np.nan
     if use_abs:
         da = np.abs(da)
-    return float(da.mean().values)  # mean over lat/lon (fields) or no-op (floats)
+    # mean over lat/lon (fields) or no-op (floats)
+    return float(da.mean(dtype="float64").values)
 
 
 def daily_sigma(metrics_dir: str, *, member_dim="member", member_num=0) -> float:
@@ -268,7 +269,7 @@ def daily_sigma(metrics_dir: str, *, member_dim="member", member_num=0) -> float
         member_dim=member_dim,
         member_num=member_num,
     )
-    return np.nan if std is None else float(std.mean().values)
+    return np.nan if std is None else float(std.mean(dtype="float64").values)
 
 
 def _read_target(

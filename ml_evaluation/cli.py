@@ -17,7 +17,8 @@ from ml_evaluation.evaluation.diagnostics import (
     psd,
     ralsd,
     calc_pdf_metric_xr,
-    calc_histdata_xr,
+    calc_pdf_metrics_xr,
+    calc_flat_pdf_xr,
     bias_multivariable_correlation,
     bs_xr,
     crps_xr,
@@ -32,7 +33,6 @@ from ml_evaluation.evaluation.diagnostics import (
 import ml_evaluation.evaluation.indices as indices
 from ml_evaluation.evaluation.utils import filter_by_monthseason
 from ml_evaluation.evaluation.signal import (
-    canonicalize_units,
     compute_signal,
     snap_grid,
 )
@@ -43,25 +43,21 @@ from ml_evaluation.io import (
     write_json,
     write_netcdf,
     write_zarr,
+    write_zarr_many,
 )
 from ml_evaluation.transformations import (
     align_dims,
+    canonical_units_read_values,
+    canonicalize_units,
     convert_threshold_units,
     spatial_dims,
     spatial_dims_present,
-    standardize_precip_units,
     ensure_member_coords,
 )
 
 BENCHMARK_MEMBER_SEED = 42
 
 _MSG_USING_DASK: str = "Using dask"
-_MSG_PR_MM_TO_FLUX: str = (
-    "WARNING: pr converted x1 from mm/day to kg/m2/s to match target"
-)
-_MSG_PR_FLUX_TO_MM: str = (
-    "WARNING: pr converted x1 from kg/m2/s to mm/day to match target"
-)
 _MSG_COMBINING_SAVING: str = "Combining and saving metrics..."
 _NON_NEGATIVE_VARS: frozenset[str] = frozenset({"pr", "hurs", "rlds", "rsds"})
 
@@ -197,6 +193,12 @@ def _maybe_start_dask(
 
     cfg = params if params is not None else dask_default_params
     client = Client(**cfg)
+    # Close the client (and the LocalCluster it owns) when the Click command
+    # finishes, whether it returns normally or raises. Outside a Click context
+    # (e.g. direct calls from tests) the caller is responsible for closing it.
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        ctx.call_on_close(client.close)
     if announce_workers:
         click.echo(f"{_MSG_USING_DASK} ({cfg['n_workers']} workers)")
     else:
@@ -204,35 +206,69 @@ def _maybe_start_dask(
     return client
 
 
-def _harmonize_pr_units(
+def _canonicalize_pair(
     x0_ds: xr.Dataset,
     x1_ds: xr.Dataset,
     var_names: tuple[str, ...],
-) -> None:
+) -> tuple[xr.Dataset, xr.Dataset]:
     """
-    Convert ``x1_ds['pr']`` units to match ``x0_ds['pr']`` when they differ.
+    Convert x0 and x1 alike to canonical units: pr in mm/day, temperature in K.
+
+    Each variable of each dataset goes through :func:`canonicalize_units`: a
+    recognised ``units`` label is trusted (with a warning if the data's
+    magnitude disagrees with it), and a missing or unrecognised one is inferred
+    from the data's magnitude, with a warning.
+
+    The maxima those checks need are computed in a single pass. Call it after
+    :func:`align_dims`, so only the aligned time steps and the selected member
+    are read, but before any season filter, which could leave too few wet days
+    for the magnitude test.
 
     Parameters
     ----------
     x0_ds : xr.Dataset
         Reference dataset.
     x1_ds : xr.Dataset
-        Prediction dataset updated in place when ``'pr'`` units mismatch.
+        Prediction dataset.
     var_names : tuple[str, ...]
         Variable names being evaluated.
 
     Returns
     -------
-    None
+    tuple[xr.Dataset, xr.Dataset]
+        ``(x0_ds, x1_ds)`` in canonical units.
     """
-    if "pr" not in var_names:
-        return
-    if x1_ds["pr"].max() > 1 and x0_ds["pr"].max() < 1:
-        click.echo(_MSG_PR_MM_TO_FLUX)
-        x1_ds["pr"] = x1_ds["pr"] / 86400.0
-    if x1_ds["pr"].max() < 1 and x0_ds["pr"].max() > 1:
-        click.echo(_MSG_PR_FLUX_TO_MM)
-        x1_ds["pr"] = x1_ds["pr"] * 86400.0
+    import dask
+
+    checked = [v for v in var_names if canonical_units_read_values(v)]
+    keys = [(label, v) for label in ("x0", "x1") for v in checked]
+    by_label = {"x0": x0_ds, "x1": x1_ds}
+    maxima = dict(
+        zip(keys, dask.compute(*(by_label[label][v].max() for label, v in keys)))
+    )
+    for label in ("x0", "x1"):
+        for v in var_names:
+            max_value = maxima.get((label, v))
+            by_label[label] = canonicalize_units(
+                by_label[label],
+                v,
+                max_value=None if max_value is None else float(max_value),
+                name=f"{label} {v}",
+            )
+    return by_label["x0"], by_label["x1"]
+
+
+def _canonicalize_threshold(ds: xr.Dataset, var: str, path: str) -> xr.Dataset:
+    """
+    Bring a threshold file to the canonical units the data are evaluated in.
+
+    Thresholds written by ``cdquantiles`` carry the units of the data they
+    came from, so older files may be a precipitation flux or degC. The label
+    alone decides: the values are no guide (a 10th-percentile precipitation
+    threshold is mostly zero), so an unlabelled file is taken to be in
+    canonical units, with a warning.
+    """
+    return canonicalize_units(ds, var, name=f"threshold {path}", check_values=False)
 
 
 def _clip_physical_bounds(
@@ -272,12 +308,11 @@ def _load_and_prepare_univariate_pair(
     x1: str,
     var: str,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
     season_prefilter: str | None = None,
 ) -> tuple[xr.Dataset, xr.Dataset, str | None, tuple[str, str], float, float]:
     """
-    Load, harmonize, clip, align, and optionally load a univariate ``(x0, x1)`` pair.
+    Load, harmonize, clip, and align a univariate ``(x0, x1)`` pair.
 
     Parameters
     ----------
@@ -289,8 +324,6 @@ def _load_and_prepare_univariate_pair(
         Variable name to select and prepare.
     member_num : int | None
         Optional ensemble member selector passed to ``align_dims``.
-    force_load : bool
-        If True, eagerly load both datasets into memory.
     use_dask : bool
         Whether Dask auto-chunking is enabled.
     season_prefilter : str | None, optional
@@ -307,20 +340,16 @@ def _load_and_prepare_univariate_pair(
     click.echo(f"Loading prediction: {x1}")
     x1_ds = load_dataset(x1, chunks=chunks)[[var]]
 
-    _harmonize_pr_units(x0_ds, x1_ds, (var,))
     _clip_physical_bounds(x1_ds, (var,))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
+    x0_ds, x1_ds = _canonicalize_pair(x0_ds, x1_ds, (var,))
     sdims = spatial_dims(x1_ds, var)
 
     if season_prefilter is not None:
         click.echo(f"Filtering data to season/month '{season_prefilter}'...")
         x0_ds = filter_by_monthseason(x0_ds, season_prefilter)
         x1_ds = filter_by_monthseason(x1_ds, season_prefilter)
-
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
 
     scale, shift = convert_threshold_units(x0_ds, var)
     return x0_ds, x1_ds, member_dim, sdims, scale, shift
@@ -569,6 +598,7 @@ def _load_calday_threshold_pair(
     targ_calendar: str | None = None,
     pred_calendar: str | None = None,
     member_num: int | None = None,
+    use_dask: bool = False,
 ) -> tuple[xr.Dataset, xr.Dataset]:
     """
     Load and align a target/prediction calendar-day percentile threshold pair.
@@ -599,25 +629,32 @@ def _load_calday_threshold_pair(
     member_num : int | None, optional
         Prediction member evaluated (``--member-num``), used to pick the
         matching member of a per-member prediction threshold.
+    use_dask : bool, optional
+        If True, load the thresholds as Dask arrays. They are later expanded
+        from ``dayofyear`` to the full time axis of the data, which for NumPy
+        thresholds is done in memory and embedded in the Dask graph.
 
     Returns
     -------
     tuple[xr.Dataset, xr.Dataset]
         Aligned ``(target_threshold, pred_threshold)`` datasets.
     """
-    targ_ds = load_dataset(targ_path, chunks=None)
+    chunks = "auto" if use_dask else None
+    targ_ds = load_dataset(targ_path, chunks=chunks)
     click.echo(f"Loaded target threshold file: {targ_path}")
     targ_ds = _single_realisation_threshold(targ_ds, var, targ_path)
+    targ_ds = _canonicalize_threshold(targ_ds, var, targ_path)
     if len(targ_ds[var].dims) < 3:
         click.echo(
             f"WARNING: expected at least 3 dimensions but got: {targ_ds[var].dims}"
         )
 
-    pred_ds = load_dataset(pred_path, chunks=None)
+    pred_ds = load_dataset(pred_path, chunks=chunks)
     click.echo(f"Loaded pred threshold file: {pred_path}")
     pred_ds = _single_realisation_threshold(
         pred_ds, var, pred_path, member_num=member_num
     )
+    pred_ds = _canonicalize_threshold(pred_ds, var, pred_path)
     if len(pred_ds[var].dims) < 3:
         click.echo(
             f"WARNING: expected at least 3 dimensions but got: {pred_ds[var].dims}"
@@ -939,19 +976,13 @@ _OPT_MEMBER_NUM = click.option(
     default=None,
     help="Option to load just a single member (for ensemble predictions).",
 )
-_OPT_RUNTIME = _compose_options(
-    click.option(
-        "--force-load",
-        type=bool,
-        default=False,
-        help="Option to load data into memory for quick testing of small datasets.",
-    ),
-    click.option(
-        "--use-dask",
-        type=bool,
-        default=False,
-        help="Option to use Dask for parallel processing.",
-    ),
+_OPT_RUNTIME = click.option(
+    "--use-dask",
+    type=bool,
+    default=True,
+    show_default=True,
+    help="Use a Dask distributed client for parallel processing; "
+    "pass False to run without Dask.",
 )
 _OPT_STANDARD_PAIR = _compose_options(
     _OPT_X0,
@@ -973,7 +1004,6 @@ def fast(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -999,8 +1029,6 @@ def fast(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -1012,7 +1040,7 @@ def fast(
 
     click.echo(f"Running fast-track evaluation for variable '{var}'...")
     x0_ds, x1_ds, member_dim, sdims, scale, shift = _load_and_prepare_univariate_pair(
-        x0, x1, var, member_num, force_load, use_dask
+        x0, x1, var, member_num, use_dask
     )
 
     # -------------------
@@ -1345,21 +1373,20 @@ def fast(
 
     # Store metrics to Zarr
 
+    # Computed together, so work the stores share (reading x0/x1, the PSDs
+    # behind both the RALSD/TLSD floats and the PSD stores) is done once
     metrics_path_field = _get_output_path(output, "metrics_fast_field.zarr")
-    write_zarr(metrics_field, metrics_path_field, mode="w", var=var)
-
-    metrics_path_float = _get_output_path(output, "metrics_fast_float.zarr")
-    write_zarr(metrics_float, metrics_path_float, mode="w", var=var)
-
+    stores: dict[str, dict[str, Any]] = {
+        metrics_path_field: metrics_field,
+        _get_output_path(output, "metrics_fast_float.zarr"): metrics_float,
+    }
     if var == "pr":
-        metrics_pr_path = _get_output_path(output, "metrics_fast_pr_field.zarr")
-        write_zarr(metrics_pr_field, metrics_pr_path, mode="w", var=var)
-
-    metrics_psd_path = _get_output_path(output, "metrics_fast_psd.zarr")
-    write_zarr(metrics_psd, metrics_psd_path, mode="w", var=var)
-
-    metrics_tpsd_path = _get_output_path(output, "metrics_fast_tpsd.zarr")
-    write_zarr(metrics_tpsd, metrics_tpsd_path, mode="w", var=var)
+        stores[_get_output_path(output, "metrics_fast_pr_field.zarr")] = (
+            metrics_pr_field
+        )
+    stores[_get_output_path(output, "metrics_fast_psd.zarr")] = metrics_psd
+    stores[_get_output_path(output, "metrics_fast_tpsd.zarr")] = metrics_tpsd
+    write_zarr_many(stores, mode="w", var=var)
 
     click.echo(f"Saved all fast-track metrics to {metrics_path_field} etc...")
 
@@ -1416,7 +1443,6 @@ def benchmark(
     output: str,
     season: str | None,
     max_members: int,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """Compute scalar CORDEX-ML-Bench comparison metrics for 'pr' or 'tasmax'.
@@ -1438,8 +1464,6 @@ def benchmark(
     max_members : int
         Maximum number of ensemble members (randomly selected) used when x1 is
         an ensemble. Use 1 to evaluate a single random member.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -1476,15 +1500,9 @@ def benchmark(
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds)
     sdims = spatial_dims(x1_ds, var)
 
-    if var == "pr":
-        x0_ds = standardize_precip_units(x0_ds, var)
-        x1_ds = standardize_precip_units(x1_ds, var)
+    x0_ds, x1_ds = _canonicalize_pair(x0_ds, x1_ds, (var,))
 
     _clip_physical_bounds(x1_ds, (var,))
-
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
 
     # Ensemble mean and single member. The same in deterministic models
     if member_dim is not None:
@@ -1528,7 +1546,9 @@ def benchmark(
         index_fn=indices.mean,
         output_index=False,
     )
-    bias_ds = abs(biasf_ds).mean()
+    # float64 accumulation: averaging float32 over all dims drifts without Dask
+    # (see rmse_index). Same for the other domain means below.
+    bias_ds = abs(biasf_ds).mean(dtype="float64")
 
     # -------------------
     # RAPSD (single random member)
@@ -1558,7 +1578,7 @@ def benchmark(
         cmean=True,
     )
     # Aggregate to a scalar
-    bias_max1day = abs(_mean_members(biasf_max1day_ds[var])).mean()
+    bias_max1day = abs(_mean_members(biasf_max1day_ds[var])).mean(dtype="float64")
 
     metrics = {
         "rmse": rmse_ds,
@@ -1584,7 +1604,9 @@ def benchmark(
             output_index=False,
         )
         # Aggregate to a scalar
-        metrics["bias_sdii"] = abs(_mean_members(biasf_sdii_ds[var])).mean()
+        metrics["bias_sdii"] = abs(_mean_members(biasf_sdii_ds[var])).mean(
+            dtype="float64"
+        )
 
         click.echo("Computing Logarithmic Histogram Distance (LHD)...")
         lhd_ds = calc_pdf_metric_xr(
@@ -1632,7 +1654,7 @@ def benchmark(
             index_fn=indices.interannual_var,
         )
         # Aggregate to a scalar
-        metrics["bias_annstd"] = abs(biasf_annstd_ds).mean()
+        metrics["bias_annstd"] = abs(biasf_annstd_ds).mean(dtype="float64")
         # Alternative (paper):
         #   biasf_annstd_ds = bias_index(
         #       x0_ds,
@@ -1691,7 +1713,6 @@ def signal(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -1725,8 +1746,6 @@ def signal(
         - member >= 0  : select that single member by integer position.
         None (default) also collapses any member dimension to the ensemble mean.
         Ignored (with a warning) if the data has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -1739,19 +1758,19 @@ def signal(
     click.echo(f"Running climate-change-signal workflow for variable '{var}'...")
     chunks = "auto" if use_dask else None
     click.echo(f"Loading hist: {hist}")
-    hist_ds = canonicalize_units(load_dataset(hist, chunks=chunks)[[var]], var)
+    hist_ds = canonicalize_units(
+        load_dataset(hist, chunks=chunks)[[var]], var, name="hist " + var
+    )
     click.echo(f"Loading fut: {fut}")
-    fut_ds = canonicalize_units(load_dataset(fut, chunks=chunks)[[var]], var)
+    fut_ds = canonicalize_units(
+        load_dataset(fut, chunks=chunks)[[var]], var, name="fut " + var
+    )
     # Optionally reduce a member dimension (select one member); member == -1 or
     # None fall through to the ensemble mean taken inside compute_signal.
     hist_ds = _select_member(hist_ds, var, member_num)
     fut_ds = _select_member(fut_ds, var, member_num)
     # Snap the future grid to the historical one so field arithmetic lines up.
     fut_ds = snap_grid(hist_ds, fut_ds)
-
-    if force_load:
-        hist_ds.load()
-        fut_ds.load()
 
     _clip_physical_bounds(hist_ds, (var,), label="hist")
     _clip_physical_bounds(fut_ds, (var,), label="fut")
@@ -1771,13 +1790,17 @@ def signal(
 
     click.echo(_MSG_COMBINING_SAVING)
     field_path = _get_output_path(output, "metrics_signal_field.zarr")
-    write_zarr(field, field_path, mode="w", var=var)
-    series_path = _get_output_path(output, "metrics_signal_series.zarr")
-    write_zarr(series, series_path, mode="w", var=var)
-    month_path = _get_output_path(output, "metrics_signal_month.zarr")
-    write_zarr(month, month_path, mode="w", var=var)
-    float_path = _get_output_path(output, "metrics_signal_float.zarr")
-    write_zarr(flt, float_path, mode="w", var=var)
+    # Computed together, so the hist/fut reads they share are done once
+    write_zarr_many(
+        {
+            field_path: field,
+            _get_output_path(output, "metrics_signal_series.zarr"): series,
+            _get_output_path(output, "metrics_signal_month.zarr"): month,
+            _get_output_path(output, "metrics_signal_float.zarr"): flt,
+        },
+        mode="w",
+        var=var,
+    )
 
     click.echo(f"Saved all signal metrics to {field_path} etc...")
     click.echo("Climate-change-signal workflow complete.")
@@ -1792,7 +1815,6 @@ def slow(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -1819,8 +1841,6 @@ def slow(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -1832,7 +1852,7 @@ def slow(
 
     click.echo(f"Running slow-track evaluation for variable '{var}'...")
     x0_ds, x1_ds, member_dim, sdims, scale, shift = _load_and_prepare_univariate_pair(
-        x0, x1, var, member_num, force_load, use_dask
+        x0, x1, var, member_num, use_dask
     )
 
     # -------------------
@@ -1863,167 +1883,45 @@ def slow(
     )
 
     # -------------------
-    # Distribution scores per grid point
-    # -------------------
-
-    # Compute Wasserstein Distance (over time): field
-    click.echo("Computing Wasserstein Distance (over time): field...")
-    wdf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        typedistance="wd",
-        member_name=member_dim,
-    )
-
-    # Compute Wasserstein Distance hist method (over time): field
-    click.echo("Computing Wasserstein Distance hist method (over time): field...")
-    wdhf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="wdh",
-        member_name=member_dim,
-    )
-
-    # Compute FCSS (over time): field
-    click.echo("Computing FCSS (over time): field...")
-    fcssf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="fcss",
-        member_name=member_dim,
-    )
-
-    # Compute PSS (over time): field
-    click.echo("Computing PSS (over time): field...")
-    pssf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="pss",
-        member_name=member_dim,
-    )
-
-    # Compute LHD (over time): field
-    click.echo("Computing LHD (over time): field...")
-    lhdf_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time",),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="lhd",
-        member_name=member_dim,
-    )
-
-    # -------------------
     # Distribution scores for flattened data
     # -------------------
 
-    # Compute Wasserstein Distance hist method (over time, lat, lon): float
+    # Compute histogram and its scores (over time, lat, lon): series and floats
     click.echo(
-        "Computing Wasserstein Distance hist method (over time, lat, lon): float..."
+        "Computing histogram, Wasserstein Distance hist method, FCSS, PSS and LHD "
+        "(over time, lat, lon)..."
     )
-    wdh_ds = calc_pdf_metric_xr(
+    hist_scores = ("wdh", "fcss", "pss", "lhd")
+    pdf_float, (targ_hist_ds, pred_hist_ds, bins_hist_ds) = calc_flat_pdf_xr(
         x0_ds,
         x1_ds,
         var=var,
-        season=season,
-        index_fn=None,
+        typedistances=hist_scores,
         dim=("time", *sdims),
-        bins_arr=None,
+        season=season,
         nbins=100,
         bin_target_only=True,
-        typedistance="wdh",
         member_name=member_dim,
     )
 
-    # Compute FCSS (over time, lat, lon): float
-    click.echo("Computing FCSS (over time, lat, lon): float...")
-    fcss_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time", *sdims),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="fcss",
-        member_name=member_dim,
-    )
+    # -------------------
+    # Distribution scores per grid point
+    # -------------------
 
-    # Compute PSS (over time, lat, lon): float
-    click.echo("Computing PSS (over time, lat, lon): float...")
-    pss_ds = calc_pdf_metric_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        dim=("time", *sdims),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="pss",
-        member_name=member_dim,
+    # Same bins as above, so the data range is not computed again
+    click.echo(
+        "Computing Wasserstein Distance (exact and hist method), FCSS, PSS and LHD "
+        "(over time): field..."
     )
-
-    # Compute LHD (over time, lat, lon): float
-    click.echo("Computing LHD (over time, lat, lon): float...")
-    lhd_ds = calc_pdf_metric_xr(
+    pdf_field = calc_pdf_metrics_xr(
         x0_ds,
         x1_ds,
         var=var,
+        typedistances=("wd", *hist_scores),
         season=season,
-        index_fn=None,
-        dim=("time", *sdims),
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
-        typedistance="lhd",
+        dim=("time",),
+        bins_arr=bins_hist_ds[var].values,
         member_name=member_dim,
-    )
-
-    # Compute histogram (over flattened dims): series
-    click.echo("Computing histogram (over flattened dims): series...")
-    targ_hist_ds, pred_hist_ds, bins_hist_ds = calc_histdata_xr(
-        x0_ds,
-        x1_ds,
-        var=var,
-        season=season,
-        index_fn=None,
-        bins_arr=None,
-        nbins=100,
-        bin_target_only=True,
     )
 
     # -------------------
@@ -2462,11 +2360,11 @@ def slow(
     metrics = {
         "bias_annstd_field": biasf_annstd_ds,
         "bias_p90_field": biasf_p90_ds,
-        "wd_field": wdf_ds,
-        "wdh_field": wdhf_ds,
-        "fcss_field": fcssf_ds,
-        "pss_field": pssf_ds,
-        "lhd_field": lhdf_ds,
+        "wd_field": pdf_field["wd"],
+        "wdh_field": pdf_field["wdh"],
+        "fcss_field": pdf_field["fcss"],
+        "pss_field": pdf_field["pss"],
+        "lhd_field": pdf_field["lhd"],
         "pcorr_field": pcorrf_ds,
         "scorr_field": scorrf_ds,
         "targ_annstd_field": targf_annstd_ds,
@@ -2479,10 +2377,10 @@ def slow(
         "targ_hist_series": targ_hist_ds,
         "pred_hist_series": pred_hist_ds,
         "bins_hist_series": bins_hist_ds,
-        "wdh_float": wdh_ds,
-        "fcss_float": fcss_ds,
-        "pss_float": pss_ds,
-        "lhd_float": lhd_ds,
+        "wdh_float": pdf_float["wdh"],
+        "fcss_float": pdf_float["fcss"],
+        "pss_float": pdf_float["pss"],
+        "lhd_float": pdf_float["lhd"],
     }
 
     metrics_series = {
@@ -2495,29 +2393,27 @@ def slow(
         "tcoh_series": temp_coh,
     }
 
+    # Computed together, so the x0/x1 reads the stores share are done once
     metrics_path_field = _get_output_path(output, "metrics_slow_field.zarr")
-    write_zarr(metrics, metrics_path_field, mode="w", var=var)
-
-    metrics_path_series = _get_output_path(output, "metrics_slow_series.zarr")
-    write_zarr(metrics_series, metrics_path_series, mode="w", var=var)
-
-    metrics_tcoh_path = _get_output_path(output, "metrics_slow_tcoh.zarr")
-    write_zarr(metrics_tcoh, metrics_tcoh_path, mode="w", var=var)
-
+    stores: dict[str, dict[str, Any]] = {
+        metrics_path_field: metrics,
+        _get_output_path(output, "metrics_slow_series.zarr"): metrics_series,
+        _get_output_path(output, "metrics_slow_tcoh.zarr"): metrics_tcoh,
+    }
     if var == "pr":
-        metrics_pr_path = _get_output_path(output, "metrics_slow_pr_field.zarr")
-        write_zarr(metrics_pr_field, metrics_pr_path, mode="w", var=var)
-
+        stores[_get_output_path(output, "metrics_slow_pr_field.zarr")] = (
+            metrics_pr_field
+        )
     if var == "tasmax":
-        metrics_tx_path = _get_output_path(output, "metrics_slow_tasmax_field.zarr")
-        write_zarr(metrics_tasmax, metrics_tx_path, mode="w", var=var)
-
+        stores[_get_output_path(output, "metrics_slow_tasmax_field.zarr")] = (
+            metrics_tasmax
+        )
     if var == "tasmin":
-        metrics_tn_path = _get_output_path(output, "metrics_slow_tasmin_field.zarr")
-        write_zarr(metrics_tasmin, metrics_tn_path, mode="w", var=var)
-
-    metrics_hist_path = _get_output_path(output, "metrics_slow_hist.zarr")
-    write_zarr(metrics_hist, metrics_hist_path, mode="w", var=var)
+        stores[_get_output_path(output, "metrics_slow_tasmin_field.zarr")] = (
+            metrics_tasmin
+        )
+    stores[_get_output_path(output, "metrics_slow_hist.zarr")] = metrics_hist
+    write_zarr_many(stores, mode="w", var=var)
 
     click.echo(f"Saved all slow-track metrics to {metrics_path_field} etc...")
 
@@ -2557,7 +2453,6 @@ def multivar(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -2591,8 +2486,6 @@ def multivar(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -2619,15 +2512,11 @@ def multivar(
     x0_ds = x0_ds[[var, var2]]
     x1_ds = x1_ds[[var, var2]]
 
-    _harmonize_pr_units(x0_ds, x1_ds, (var, var2))
     _clip_physical_bounds(x1_ds, (var, var2))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
+    x0_ds, x1_ds = _canonicalize_pair(x0_ds, x1_ds, (var, var2))
     sdims = spatial_dims(x1_ds, var)
-
-    if force_load:
-        x0_ds.load()
-        x1_ds.load()
 
     scale, shift = convert_threshold_units(x0_ds, var)
 
@@ -2758,20 +2647,19 @@ def multivar(
         "lhd_float": lhd_ds,
     }
 
+    # Computed together, so the x0/x1 reads the stores share are done once
     metrics_path = _get_output_path(output, "metrics_mv_field.zarr")
-    write_zarr(metrics, metrics_path, mode="w", var=f"{var}_{var2}")
-
-    metrics_path_float = _get_output_path(output, "metrics_mv_float.zarr")
-    write_zarr(metrics_float, metrics_path_float, mode="w", var=f"{var}_{var2}")
-
+    stores: dict[str, dict[str, Any]] = {
+        metrics_path: metrics,
+        _get_output_path(output, "metrics_mv_float.zarr"): metrics_float,
+    }
     if {var, var2} == {"tasmax", "tasmin"}:
-        metrics_dtr = {
+        stores[_get_output_path(output, "metrics_dtr_field.zarr")] = {
             "targ_maxdtr_field": targf_maxdtr_ds,
             "pred_maxdtr_field": predf_maxdtr_ds,
             "bias_maxdtr_field": biasf_maxdtr_ds,
         }
-        metrics_dtr_path = _get_output_path(output, "metrics_dtr_field.zarr")
-        write_zarr(metrics_dtr, metrics_dtr_path, mode="w", var=f"{var}_{var2}")
+    write_zarr_many(stores, mode="w", var=f"{var}_{var2}")
 
     click.echo(f"Saved all multi-variate metrics to {metrics_path} etc...")
 
@@ -2868,7 +2756,8 @@ def _prob_metrics(x0_ds, x1_ds, var: str, season: str | None, sdims, nmem: int):
 
     # Compute mean crps (over time, lat, lon): float
     click.echo("Computing mean crps (over time, lat, lon): float...")
-    crps_ds = crpsf_ds.mean(dim=sdims)
+    # float64 accumulation, as in rmse_index
+    crps_ds = crpsf_ds.mean(dim=sdims, dtype="float64")
 
     # -------------------
     # Brier Score
@@ -2890,7 +2779,7 @@ def _prob_metrics(x0_ds, x1_ds, var: str, season: str | None, sdims, nmem: int):
 
     # Compute mean brier score wrt p50 (over time, lat, lon): float
     click.echo("Computing mean brier score wrt p50 (over time, lat, lon): float...")
-    bs50p_ds = bs50pf_ds.mean(dim=sdims)
+    bs50p_ds = bs50pf_ds.mean(dim=sdims, dtype="float64")
 
     metrics_field: dict[str, xr.Dataset | xr.DataArray] = {
         "crps_mean_field": crpsf_ds,
@@ -2992,7 +2881,6 @@ def prob(
     output: str,
     season: str | None,
     n_members: str | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -3024,8 +2912,6 @@ def prob(
         writes no ``n_members`` dimension at all -- byte-identical to a run from
         before this option existed. Ignored (with a warning) if x1 has no member
         dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -3037,7 +2923,7 @@ def prob(
 
     click.echo(f"Running probabilistic evaluation for variable '{var}'...")
     x0_ds, x1_ds, member_dim, sdims, _scale, _shift = _load_and_prepare_univariate_pair(
-        x0, x1, var, None, force_load, use_dask
+        x0, x1, var, None, use_dask
     )
 
     sizes = _parse_n_members(n_members)
@@ -3051,11 +2937,16 @@ def prob(
 
     click.echo(_MSG_COMBINING_SAVING)
 
+    # Computed together, so the x0/x1 reads the stores share are done once
     metrics_path_field = _get_output_path(output, "metrics_prob_field.zarr")
-    write_zarr(metrics_field, metrics_path_field, mode="w", var=var)
-
-    metrics_path_float = _get_output_path(output, "metrics_prob_float.zarr")
-    write_zarr(metrics_float, metrics_path_float, mode="w", var=var)
+    write_zarr_many(
+        {
+            metrics_path_field: metrics_field,
+            _get_output_path(output, "metrics_prob_float.zarr"): metrics_float,
+        },
+        mode="w",
+        var=var,
+    )
 
     click.echo(f"Saved all probabilistic based metrics to {metrics_path_field} etc...")
 
@@ -3093,7 +2984,6 @@ def cdquantiles(
     output: str,
     member_dim: str | None,
     pool_members: bool,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -3120,8 +3010,6 @@ def cdquantiles(
         spread separately; cdextremes uses the member given by
         --member-num if the file has it, else the first member, with a
         warning.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -3137,12 +3025,7 @@ def cdquantiles(
     click.echo(f"Loading reference: {x0}")
     x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
 
-    x0_ds = x0_ds[[var]]
-
-    # Force loading when testing on smaller datasets so quick to run
-    # Works well on 6 years
-    if force_load:
-        x0_ds.load()
+    x0_ds = canonicalize_units(x0_ds[[var]], var, name=f"x0 {var}")
 
     if isinstance(member_dim, str):
         # Over-ride member dimension to be called "member"
@@ -3158,33 +3041,25 @@ def cdquantiles(
 
     x0_calendar = _data_calendar(x0_ds)
 
-    # Compute 90th cal_day percentile: field
-    click.echo("Computing 90th cal_day percentile: field... SLOW...")
+    # Compute the 90th and 10th cal_day percentiles together: the slow part is
+    # a per-grid-point loop in the quantile, which costs the same for two
+    # quantiles as for one, and the day-window stack is built only once.
+    click.echo("Computing 90th and 10th cal_day percentiles: field... SLOW...")
 
-    var_quantile = indices.calday_quantile(
-        x0_ds, var=var, q=0.9, padding=2, pool_dim=pool_dim
+    var_quantiles = indices.calday_quantile(
+        x0_ds, var=var, q=[0.9, 0.1], padding=2, pool_dim=pool_dim
     )
-    var90p_quantile_path = _get_output_path(output, "quantile_var90p.nc")
-    write_netcdf(var_quantile, var90p_quantile_path, var=var)
-    click.echo(f"Saved 90th cal_day percentile to {var90p_quantile_path}")
-    # Check the written file, so a lazy (Dask) threshold is not computed twice
-    _warn_threshold_year_gaps(
-        load_dataset(var90p_quantile_path, chunks=None), x0_calendar, var, "90p"
-    )
+    if use_dask:
+        # Compute once, so the two writes below do not each run the whole graph
+        var_quantiles = var_quantiles.compute()
 
-    # Compute 10th cal_day percentile: field
-    click.echo("Computing 10th cal_day percentile: field... SLOW...")
-
-    var_quantile = indices.calday_quantile(
-        x0_ds, var=var, q=0.1, padding=2, pool_dim=pool_dim
-    )
-    var10p_quantile_path = _get_output_path(output, "quantile_var10p.nc")
-    write_netcdf(var_quantile, var10p_quantile_path, var=var)
-    click.echo(f"Saved 10th cal_day percentile to {var10p_quantile_path}")
-    # Check the written file, so a lazy (Dask) threshold is not computed twice
-    _warn_threshold_year_gaps(
-        load_dataset(var10p_quantile_path, chunks=None), x0_calendar, var, "10p"
-    )
+    for q, label, ordinal in ((0.9, "90p", "90th"), (0.1, "10p", "10th")):
+        quantile_path = _get_output_path(output, f"quantile_var{label}.nc")
+        write_netcdf(var_quantiles.sel(quantile=q), quantile_path, var=var)
+        click.echo(f"Saved {ordinal} cal_day percentile to {quantile_path}")
+        _warn_threshold_year_gaps(
+            load_dataset(quantile_path, chunks=None), x0_calendar, var, label
+        )
 
 
 @main.command()
@@ -3230,7 +3105,6 @@ def cdextremes(
     thresh_path_pred_10p: str | None,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -3283,8 +3157,6 @@ def cdextremes(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -3298,7 +3170,7 @@ def cdextremes(
         f"Running evaluation wrt calendar day thresholds for variable '{var}'..."
     )
     x0_ds, x1_ds, _member_dim, _sdims, _scale, _shift = (
-        _load_and_prepare_univariate_pair(x0, x1, var, member_num, force_load, use_dask)
+        _load_and_prepare_univariate_pair(x0, x1, var, member_num, use_dask)
     )
 
     (
@@ -3325,6 +3197,7 @@ def cdextremes(
         targ_calendar=x0_calendar,
         pred_calendar=x1_calendar,
         member_num=member_num,
+        use_dask=use_dask,
     )
     _warn_threshold_nan_days(targ_var90p_quantile, x0_ds, var, season, "target 90p")
     _warn_threshold_nan_days(pred_var90p_quantile, x1_ds, var, season, "pred 90p")
@@ -3347,6 +3220,7 @@ def cdextremes(
         targ_calendar=x0_calendar,
         pred_calendar=x1_calendar,
         member_num=member_num,
+        use_dask=use_dask,
     )
     _warn_threshold_nan_days(targ_var10p_quantile, x0_ds, var, season, "target 10p")
     _warn_threshold_nan_days(pred_var10p_quantile, x1_ds, var, season, "pred 10p")
@@ -3382,7 +3256,6 @@ def binaryevents(
     output: str,
     season: str | None,
     member_num: int | None,
-    force_load: bool,
     use_dask: bool,
 ) -> None:
     """
@@ -3409,8 +3282,6 @@ def binaryevents(
         - member == -1 : compute the ensemble mean over all members.
         - member >= 0  : select that single member by integer position.
         Ignored (with a warning) if x1 has no member dimension.
-    force_load : bool
-        Option to load data into memory for quick testing of small datasets.
     use_dask : bool
         Option to use Dask for parallel processing.
 
@@ -3431,7 +3302,6 @@ def binaryevents(
             x1,
             var,
             member_num,
-            force_load,
             use_dask,
             season_prefilter=season,
         )
@@ -3441,7 +3311,7 @@ def binaryevents(
     x1_da = x1_ds[var]
 
     # -------------------
-    # pr specific (SAL)
+    # pr specific (SFSS and SAL)
     # -------------------
 
     if var == "pr":

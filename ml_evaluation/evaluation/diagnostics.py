@@ -11,7 +11,7 @@ from __future__ import annotations
 import numbers
 import warnings
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, NamedTuple, cast, overload
 
@@ -22,7 +22,6 @@ from numpy import fft
 from scipy.stats import (
     wasserstein_distance as scipy_wasserstein_distance,
 )
-from scipy.signal import coherence, welch
 from scipy.spatial.distance import jensenshannon
 
 from ml_evaluation.evaluation.utils import (
@@ -34,7 +33,7 @@ from ml_evaluation.transformations import spatial_dims
 
 # Reference index values with a magnitude below this are treated as zero when
 # dividing by them (relative bias, ratio): the result is NaN, not inf. Kept tiny
-# because indices are in physical units (e.g. pr in kg m-2 s-1, ~1e-5 per mm/day).
+# because indices are in physical units, which may be small for some variables.
 _DIV_EPS = 1e-12
 _ERR_EXTRA_DIMS = "Error: can't handle x1 with more than one extra dim than x0"
 _ERR_UNEXPECTED_KWARGS = "Unexpected keyword argument(s): "
@@ -394,9 +393,17 @@ def rmse_index(
 
     diff = x1_index - x0_index
     metric_field = abs(diff) if mae else diff**2
-    error_result: xr.Dataset | xr.DataArray = (
-        metric_field.mean() if dim is None else metric_field.mean(dim=dim)
-    )
+    # Without Dask, xarray averages over all dims with bottleneck, whose float32
+    # running total drifts by several percent on large arrays. Accumulate in
+    # float64 there; the data stay float32 to save memory. Partial averages
+    # (fields, series) are accurate as they are.
+    all_dims = set(metric_field.dims)
+    if dim is None:
+        reduced = all_dims
+    else:
+        reduced = {dim} if isinstance(dim, str) else set(dim)
+    mean_kwargs: dict[str, Any] = {"dtype": "float64"} if reduced == all_dims else {}
+    error_result: xr.Dataset | xr.DataArray = metric_field.mean(dim=dim, **mean_kwargs)
     if rmse_flag:
         error_result = np.sqrt(error_result)  # type: ignore[assignment]
 
@@ -1048,12 +1055,215 @@ def _spherical_weights(da: xr.DataArray, sdims: tuple[str, ...]) -> xr.DataArray
     return xr.DataArray(1.0)
 
 
-def _welch_frequencies(
-    ntime: int, fs: float, welch_kwargs: dict[str, Any]
+def _welch_segment_params(
+    ntime: int, nperseg: int | None, noverlap: int | None
+) -> tuple[int, int]:
+    """
+    Resolve the Welch segment length and overlap as scipy.signal.welch does.
+
+    Parameters
+    ----------
+    ntime : int
+        Length of the time series.
+    nperseg : int or None
+        Requested segment length (scipy default 256 when None).
+    noverlap : int or None
+        Requested overlap (scipy default nperseg // 2 when None).
+
+    Returns
+    -------
+    tuple[int, int]
+        The (nperseg, noverlap) actually used.
+    """
+    if nperseg is None:
+        nperseg = 256
+    if nperseg < 1:
+        raise ValueError("nperseg must be a positive integer")
+    if nperseg > ntime:
+        warnings.warn(
+            f"nperseg = {nperseg} is greater than input length = {ntime}, "
+            f"using nperseg = {ntime}",
+            stacklevel=3,
+        )
+        nperseg = ntime
+    if noverlap is None:
+        noverlap = nperseg // 2
+    if noverlap >= nperseg:
+        raise ValueError("noverlap must be less than nperseg.")
+    return nperseg, noverlap
+
+
+def _welch_segment_fft(
+    x: np.ndarray,
+    nperseg: int,
+    noverlap: int,
+    win: np.ndarray,
+    detrend: str | bool,
 ) -> np.ndarray:
-    """Frequencies returned by a Welch estimate on a series of length ntime."""
-    freqs, _ = welch(np.zeros(ntime), fs=fs, **welch_kwargs)
-    return freqs
+    """
+    One-sided FFTs of the detrended, windowed Welch segments of x.
+
+    Segments are taken along the last axis exactly as scipy.signal.welch
+    takes them (no padding or boundary extension). The result has shape
+    ``x.shape[:-1] + (nsegments, nperseg // 2 + 1)``.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Input with time on the last axis (computed in float64).
+    nperseg : int
+        Segment length.
+    noverlap : int
+        Points of overlap between segments.
+    win : np.ndarray
+        Window of length nperseg.
+    detrend : str or bool
+        "constant", "linear" or False.
+
+    Returns
+    -------
+    np.ndarray
+        Complex segment spectra.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    step = nperseg - noverlap
+    # Strided view: no copy until the detrend below
+    seg = np.lib.stride_tricks.sliding_window_view(x, nperseg, axis=-1)[..., ::step, :]
+    if detrend == "constant":
+        seg = seg - seg.mean(axis=-1, keepdims=True)
+    elif detrend == "linear":
+        # Closed-form least-squares line (as scipy.signal.detrend) on a centred
+        # time axis; unlike scipy it lets NaN propagate instead of raising.
+        t = np.arange(nperseg, dtype=np.float64) - (nperseg - 1) / 2.0
+        denom = t @ t
+        slope = (seg @ t)[..., None] / denom if denom > 0 else 0.0
+        seg = seg - seg.mean(axis=-1, keepdims=True) - slope * t
+    elif detrend is False or detrend is None:
+        seg = seg.copy()
+    else:
+        raise ValueError(f"Unsupported detrend: {detrend!r}")
+    seg *= win
+    return sp.fft.rfft(seg, axis=-1)
+
+
+def _welch_chunk(
+    da: xr.DataArray,
+    whole_dims: set[Hashable],
+    mem_factor: int,
+) -> xr.DataArray:
+    """
+    Rechunk ``da`` for a blockwise Welch estimate.
+
+    ``whole_dims`` (always the time dim, which Welch needs entire) become
+    single chunks; the remaining dims are auto-chunked against
+    ``array.chunk-size // mem_factor`` (at least 1 MiB), because the
+    overlapping segments and their complex FFTs hold several times the
+    input, so an input chunk of the usual size would blow worker memory.
+
+    Parameters
+    ----------
+    da : xr.DataArray
+        Array to rechunk.
+    whole_dims : set
+        Dims to keep in a single chunk.
+    mem_factor : int
+        Approximate peak task memory as a multiple of the input chunk.
+
+    Returns
+    -------
+    xr.DataArray
+        The rechunked array.
+    """
+    import dask
+    from dask.utils import parse_bytes
+
+    limit = parse_bytes(dask.config.get("array.chunk-size")) // mem_factor
+    with dask.config.set({"array.chunk-size": max(limit, 1 << 20)}):
+        return da.chunk({d: (-1 if d in whole_dims else "auto") for d in da.dims})
+
+
+def _welch_psd_block(
+    x: np.ndarray,
+    fs: float,
+    nperseg: int,
+    noverlap: int,
+    win: np.ndarray,
+    detrend: str | bool,
+) -> np.ndarray:
+    """
+    One-sided Welch PSD (density scaling, mean over segments) along the last axis.
+
+    Equal to ``scipy.signal.welch(x, fs, ...)[1]`` but NaN-safe with linear
+    detrending and always computed in float64.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Input with time on the last axis.
+    fs : float
+        Sampling frequency.
+    nperseg, noverlap : int
+        Resolved segment length and overlap (see _welch_segment_params).
+    win : np.ndarray
+        Window of length nperseg.
+    detrend : str or bool
+        "constant", "linear" or False.
+
+    Returns
+    -------
+    np.ndarray
+        PSD with shape ``x.shape[:-1] + (nperseg // 2 + 1,)``.
+    """
+    fx = _welch_segment_fft(x, nperseg, noverlap, win, detrend)
+    pxx = (fx.real**2 + fx.imag**2).mean(axis=-2)
+    pxx /= fs * (win @ win)
+    # One-sided: fold negative-frequency power onto every bin except DC
+    # (and Nyquist, which has no mirror, when nperseg is even)
+    pxx[..., 1 : None if nperseg % 2 else -1] *= 2.0
+    return pxx
+
+
+def _chunk_for_welch(
+    x0_da: xr.DataArray,
+    x1_da: xr.DataArray,
+    time_dim: str,
+    extra_dims: set[Hashable],
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """
+    Rechunk a (x0, x1) pair for a blockwise Welch cross-spectral estimate.
+
+    Time becomes a single chunk (Welch needs whole series) and x1's extra
+    (member) dim stays whole, so x0's spectra are shared by all members of
+    a block. The remaining dims are auto-chunked against a budget well below
+    ``array.chunk-size``: the segment FFTs hold several times the input, so
+    an input chunk of the usual size would blow the worker memory. x0 then
+    reuses x1's chunks on the shared dims, so no extra rechunk is needed to
+    align the blocks.
+
+    Parameters
+    ----------
+    x0_da, x1_da : xr.DataArray
+        Reference and comparison arrays (x1 may carry one extra dim).
+    time_dim : str
+        Name of the time dimension.
+    extra_dims : set
+        Dims of x1 that are absent from x0.
+
+    Returns
+    -------
+    tuple[xr.DataArray, xr.DataArray]
+        The rechunked (x0, x1).
+    """
+    # Peak per-task memory is ~ 2 inputs x (overlapping segments + complex
+    # FFTs + float64 upcast), roughly 8x one input chunk
+    x1_da = _welch_chunk(x1_da, {time_dim, *extra_dims}, mem_factor=8)
+    x0_da = x0_da.chunk(
+        {
+            d: (-1 if d == time_dim else x1_da.variable.chunksizes.get(d, "auto"))
+            for d in x0_da.dims
+        }
+    )
+    return x0_da, x1_da
 
 
 def temporal_psd(
@@ -1130,35 +1340,29 @@ def temporal_psd(
     Grid points containing NaN (e.g. masked ocean) yield NaN spectra and are
     excluded from the spatial mean.
     """
-    welch_kwargs = dict(
-        nperseg=nperseg, noverlap=noverlap, window=window, detrend=detrend
-    )
-
     x0_da = filter_by_monthseason(x0, season)[var]
     x1_da = filter_by_monthseason(x1, season)[var]
 
-    freqs = _welch_frequencies(x0_da.sizes[time_dim], fs, welch_kwargs)
-
-    def _psd_1d(arr: np.ndarray) -> np.ndarray:
-        _, pxx = welch(arr, fs=fs, axis=-1, **welch_kwargs)
-        return pxx
+    nperseg, noverlap = _welch_segment_params(x0_da.sizes[time_dim], nperseg, noverlap)
+    freqs = sp.fft.rfftfreq(nperseg, d=1.0 / fs)
+    win = sp.signal.get_window(window, nperseg)
 
     def _apply(da: xr.DataArray) -> xr.DataArray:
         if da.chunks is not None:
-            # Welch needs the whole time axis per chunk: shrink the other dims
-            # so a chunk stays small instead of holding the full array.
-            da = da.chunk({d: (-1 if d == time_dim else "auto") for d in da.dims})
+            # Welch needs the whole time axis per chunk; the other dims are
+            # shrunk so segments + FFTs (~4x the input) fit in memory.
+            da = _welch_chunk(da, {time_dim}, mem_factor=4)
         out = xr.apply_ufunc(
-            _psd_1d,
+            _welch_psd_block,
             da,
             input_core_dims=[[time_dim]],
             output_core_dims=[["frequency"]],
+            kwargs=dict(
+                fs=fs, nperseg=nperseg, noverlap=noverlap, win=win, detrend=detrend
+            ),
             dask="parallelized",
-            output_dtypes=[float],
-            dask_gufunc_kwargs={
-                "output_sizes": {"frequency": freqs.size},
-                "allow_rechunk": True,
-            },
+            output_dtypes=[np.float64],
+            dask_gufunc_kwargs={"output_sizes": {"frequency": freqs.size}},
         ).assign_coords(frequency=freqs)
         if norm_psd:
             out = out / out.sum("frequency")
@@ -1327,10 +1531,6 @@ def temporal_coherence(
     if len(extra_dim) > 1:
         raise ValueError(_ERR_EXTRA_DIMS)
 
-    welch_kwargs = dict(
-        nperseg=nperseg, noverlap=noverlap, window=window, detrend=detrend
-    )
-
     x0_da = filter_by_monthseason(x0, season)[var]
     x1_da = filter_by_monthseason(x1, season)[var]
 
@@ -1340,29 +1540,40 @@ def temporal_coherence(
             "(align them first, e.g. with transformations.align_dims)"
         )
 
-    freqs = _welch_frequencies(x0_da.sizes[time_dim], fs, welch_kwargs)
+    nperseg, noverlap = _welch_segment_params(x0_da.sizes[time_dim], nperseg, noverlap)
+    freqs = sp.fft.rfftfreq(nperseg, d=1.0 / fs)
+    win = sp.signal.get_window(window, nperseg)
 
-    def _coh_1d(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        a, b = np.broadcast_arrays(a, b)
+    if x0_da.chunks is not None or x1_da.chunks is not None:
+        x0_da, x1_da = _chunk_for_welch(x0_da, x1_da, time_dim, extra_dim)
+
+    def _coh_block(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        # a and b broadcast against each other (x0 has a length-1 member axis
+        # when only x1 carries members): each segment FFT is taken once, so
+        # x0's spectrum is shared by every member instead of recomputed.
+        fa = _welch_segment_fft(a, nperseg, noverlap, win, detrend)
+        fb = _welch_segment_fft(b, nperseg, noverlap, win, detrend)
+        # Averages over segments (axis -2). Welch's density scaling and
+        # one-sided doubling multiply Sxy, Sxx and Syy alike and cancel.
+        sxy = np.einsum("...sf,...sf->...f", fa.conj(), fb)
+        sxx = np.einsum("...sf,...sf->...f", fa.conj(), fa).real
+        syy = np.einsum("...sf,...sf->...f", fb.conj(), fb).real
         with np.errstate(divide="ignore", invalid="ignore"):
-            _, cxy = coherence(a, b, fs=fs, axis=-1, **welch_kwargs)
+            cxy = (sxy.real**2 + sxy.imag**2) / (sxx * syy)
         # Rounding can push exactly-coherent values a few ulps outside [0, 1]
         # (NaNs are preserved by np.clip)
         return np.clip(cxy, 0.0, 1.0)
 
     coh = xr.apply_ufunc(
-        _coh_1d,
+        _coh_block,
         x0_da,
         x1_da,
         input_core_dims=[[time_dim], [time_dim]],
         output_core_dims=[["frequency"]],
         join="exact",
         dask="parallelized",
-        output_dtypes=[float],
-        dask_gufunc_kwargs={
-            "output_sizes": {"frequency": freqs.size},
-            "allow_rechunk": True,
-        },
+        output_dtypes=[np.float64],
+        dask_gufunc_kwargs={"output_sizes": {"frequency": freqs.size}},
     ).assign_coords(frequency=freqs)
 
     sdims = spatial_dims(coh)
@@ -1400,6 +1611,9 @@ def _restore_output_coords(
     for name, coord in source.coords.items():
         if set(coord.dims) <= keep:
             out.coords[name] = coord
+
+
+_PDF_DISTANCES = ("pss", "jsd", "fcss", "lhd", "alhd", "wdh", "wd")
 
 
 def _pdf_metric_from_counts(
@@ -1561,43 +1775,52 @@ def _compute_dask_bin_edges(
     return np.linspace(arr_min, arr_max, int(nbins) + 1)
 
 
-def _axis0_normalized_hists(
-    arr0: np.ndarray,
-    arr1: np.ndarray,
-    bins_arr: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+def _axis0_counts(arr: np.ndarray, bins_arr: np.ndarray) -> np.ndarray:
     """
-    Compute axis-0 normalized histograms for ``arr0`` and ``arr1``.
+    Histogram counts of ``arr`` along axis 0.
 
     Parameters
     ----------
-    arr0 : np.ndarray
-        Target array with sample axis at position 0.
-    arr1 : np.ndarray
-        Prediction array with matching shape.
+    arr : np.ndarray
+        Array with sample axis at position 0.
     bins_arr : np.ndarray
         Histogram bin edges.
 
     Returns
     -------
-    tuple[np.ndarray, np.ndarray]
-        Normalized probability arrays ``(phist, qhist)`` summing to 1 along axis 0.
+    np.ndarray
+        Bin counts, with the bins along axis 0.
     """
-    phist = np.apply_along_axis(
-        lambda a: np.histogram(a, bins=bins_arr, density=True)[0], 0, arr0
-    )
-    qhist = np.apply_along_axis(
-        lambda a: np.histogram(a, bins=bins_arr, density=True)[0], 0, arr1
-    )
-    return phist / phist.sum(axis=0), qhist / qhist.sum(axis=0)
+    return np.apply_along_axis(lambda a: np.histogram(a, bins=bins_arr)[0], 0, arr)
+
+
+def _normalize_axis0_counts(freq: np.ndarray, bins_arr: np.ndarray) -> np.ndarray:
+    """
+    Convert axis-0 bin counts to probabilities summing to 1 along axis 0.
+
+    Parameters
+    ----------
+    freq : np.ndarray
+        Bin counts, with the bins along axis 0.
+    bins_arr : np.ndarray
+        Histogram bin edges.
+
+    Returns
+    -------
+    np.ndarray
+        Normalized histograms (NaN where a point has no counts).
+    """
+    db = np.array(np.diff(bins_arr), float).reshape(-1, *([1] * (freq.ndim - 1)))
+    # Same as np.histogram density=True
+    hist = freq / db / freq.sum(axis=0)
+    return hist / hist.sum(axis=0)
 
 
 def _axis0_lhd_metric(
-    arr0: np.ndarray,
-    arr1: np.ndarray,
+    pfreq: np.ndarray,
+    qfreq: np.ndarray,
     phist: np.ndarray,
     qhist: np.ndarray,
-    bins_arr: np.ndarray,
     min_freq: int,
     *,
     absolute: bool,
@@ -1607,16 +1830,14 @@ def _axis0_lhd_metric(
 
     Parameters
     ----------
-    arr0 : np.ndarray
-        Target array.
-    arr1 : np.ndarray
-        Prediction array.
+    pfreq : np.ndarray
+        Target bin counts along axis 0.
+    qfreq : np.ndarray
+        Prediction bin counts along axis 0.
     phist : np.ndarray
         Normalized target histograms along axis 0.
     qhist : np.ndarray
         Normalized prediction histograms along axis 0.
-    bins_arr : np.ndarray
-        Histogram bin edges.
     min_freq : int
         Minimum bin count threshold for sparse-bin masking.
     absolute : bool
@@ -1627,14 +1848,8 @@ def _axis0_lhd_metric(
     np.ndarray
         Per-point LHD or ALHD values.
     """
-    phist_freq = np.apply_along_axis(
-        lambda a: np.histogram(a, bins=bins_arr, density=False)[0], 0, arr0
-    )
-    qhist_freq = np.apply_along_axis(
-        lambda a: np.histogram(a, bins=bins_arr, density=False)[0], 0, arr1
-    )
     eps = 1e-10
-    valid_bins = (phist_freq > min_freq) & (qhist_freq > min_freq)
+    valid_bins = (pfreq > min_freq) & (qfreq > min_freq)
     p_clean = np.where(valid_bins, phist, np.nan)
     q_clean = np.where(valid_bins, qhist, np.nan)
     p_clean = np.clip(p_clean, eps, None)
@@ -1689,15 +1904,95 @@ def _axis0_wdh_metric(
     return dist_out.reshape(out_shape)
 
 
-def _calc_axis0_pdf_metric(
+def _axis0_wd_metric(arr0: np.ndarray, arr1: np.ndarray) -> np.ndarray:
+    """
+    Compute the exact Wasserstein distance along axis 0 (no binning).
+
+    Parameters
+    ----------
+    arr0 : np.ndarray
+        Target array with sample axis at position 0.
+    arr1 : np.ndarray
+        Prediction array with matching shape.
+
+    Returns
+    -------
+    np.ndarray
+        Array of Wasserstein distances of shape ``arr0.shape[1:]``.
+    """
+    n_pts = int(np.prod(arr0.shape[1:]))
+    dist_out = np.zeros(n_pts)
+    arr0_flat_2d = arr0.reshape(arr0.shape[0], n_pts)
+    arr1_flat_2d = arr1.reshape(arr1.shape[0], n_pts)
+    for jj in range(n_pts):
+        dist_out[jj] = scipy_wasserstein_distance(
+            arr0_flat_2d[:, jj], arr1_flat_2d[:, jj]
+        )
+    return dist_out.reshape(arr0.shape[1:])
+
+
+def _axis0_metrics_from_counts(
+    pfreq: np.ndarray,
+    qfreq: np.ndarray,
+    bins_arr: np.ndarray,
+    typedistances: Sequence[str],
+    min_freq: int,
+) -> dict[str, np.ndarray]:
+    """
+    Compute histogram-based metrics from bin counts along axis 0.
+
+    Parameters
+    ----------
+    pfreq : np.ndarray
+        Target bin counts, with the bins along axis 0.
+    qfreq : np.ndarray
+        Prediction bin counts, same shape as ``pfreq``.
+    bins_arr : np.ndarray
+        Histogram bin edges.
+    typedistances : Sequence[str]
+        Metric identifiers (all but ``'wd'``).
+    min_freq : int
+        Sparse-bin frequency threshold for LHD/ALHD.
+
+    Returns
+    -------
+    dict[str, np.ndarray]
+        Array of shape ``pfreq.shape[1:]`` per entry of ``typedistances``.
+    """
+    phist = _normalize_axis0_counts(pfreq, bins_arr)
+    qhist = _normalize_axis0_counts(qfreq, bins_arr)
+
+    def _metric(name: str) -> np.ndarray:
+        if name == "pss":
+            return np.sum(np.minimum(phist, qhist), axis=0).astype(float)
+        if name == "jsd":
+            return np.asarray(jensenshannon(phist, qhist), dtype=float)
+        if name == "fcss":
+            bin_centres = (bins_arr[:-1] + bins_arr[1:]) / 2
+            shape = (bin_centres.shape[0], *([1] * (phist.ndim - 1)))
+            p_contrib = bin_centres.reshape(shape) * phist
+            q_contrib = bin_centres.reshape(shape) * qhist
+            p_fcontrib = p_contrib / np.sum(p_contrib, axis=0)
+            q_fcontrib = q_contrib / np.sum(q_contrib, axis=0)
+            return np.sum(np.abs(q_fcontrib - p_fcontrib), axis=0).astype(float)
+        if name in ("lhd", "alhd"):
+            return _axis0_lhd_metric(
+                pfreq, qfreq, phist, qhist, min_freq, absolute=(name == "alhd")
+            )
+        return _axis0_wdh_metric(phist, qhist, bins_arr, pfreq.shape[1:])
+
+    return {name: _metric(name) for name in typedistances}
+
+
+def _calc_axis0_pdf_metrics(
     arr0: np.ndarray,
     arr1: np.ndarray,
-    bins_arr: np.ndarray,
-    typedistance: str,
+    bins_arr: np.ndarray | None,
+    typedistances: Sequence[str],
     min_freq: int,
-) -> np.ndarray:
+) -> list[np.ndarray]:
     """
-    Compute a distribution metric along axis 0 for matching NumPy arrays.
+    Compute distribution metrics along axis 0, histogramming each array once.
 
     Parameters
     ----------
@@ -1705,55 +2000,33 @@ def _calc_axis0_pdf_metric(
         Target array with sample dimension at axis 0.
     arr1 : np.ndarray
         Prediction array with matching shape.
-    bins_arr : np.ndarray
-        Histogram bin edges.
-    typedistance : str
-        Metric identifier (``'pss'``, ``'jsd'``, ``'fcss'``, ``'lhd'``,
+    bins_arr : np.ndarray | None
+        Histogram bin edges (not needed if only ``'wd'`` is requested).
+    typedistances : Sequence[str]
+        Metric identifiers (``'pss'``, ``'jsd'``, ``'fcss'``, ``'lhd'``,
         ``'alhd'``, ``'wdh'``, or ``'wd'``).
     min_freq : int
         Sparse-bin frequency threshold for LHD/ALHD.
 
     Returns
     -------
-    np.ndarray
-        Metric array of shape ``arr0.shape[1:]``.
+    list[np.ndarray]
+        One array of shape ``arr0.shape[1:]`` per entry of ``typedistances``.
     """
-    if typedistance == "wd":
-        n_pts = int(np.prod(arr0.shape[1:]))
-        dist_out = np.zeros(n_pts)
-        arr0_flat_2d = arr0.reshape(arr0.shape[0], n_pts)
-        arr1_flat_2d = arr1.reshape(arr1.shape[0], n_pts)
-        for jj in range(n_pts):
-            dist_out[jj] = scipy_wasserstein_distance(
-                arr0_flat_2d[:, jj], arr1_flat_2d[:, jj]
-            )
-        return dist_out.reshape(arr0.shape[1:])
-
-    phist, qhist = _axis0_normalized_hists(arr0, arr1, bins_arr)
-    if typedistance == "pss":
-        return np.sum(np.minimum(phist, qhist), axis=0).astype(float)
-    if typedistance == "jsd":
-        return np.asarray(jensenshannon(phist, qhist), dtype=float)
-    if typedistance == "fcss":
-        bin_centres = (bins_arr[:-1] + bins_arr[1:]) / 2
-        extra_dims = phist.ndim - 1
-        shape = (bin_centres.shape[0], *([1] * extra_dims))
-        p_contrib = bin_centres.reshape(shape) * phist
-        q_contrib = bin_centres.reshape(shape) * qhist
-        p_fcontrib = p_contrib / np.sum(p_contrib, axis=0)
-        q_fcontrib = q_contrib / np.sum(q_contrib, axis=0)
-        return np.sum(np.abs(q_fcontrib - p_fcontrib), axis=0).astype(float)
-    if typedistance in ("lhd", "alhd"):
-        return _axis0_lhd_metric(
-            arr0,
-            arr1,
-            phist,
-            qhist,
+    binned = [name for name in typedistances if name != "wd"]
+    scores: dict[str, np.ndarray] = {}
+    if binned:
+        assert bins_arr is not None
+        scores = _axis0_metrics_from_counts(
+            _axis0_counts(arr0, bins_arr),
+            _axis0_counts(arr1, bins_arr),
             bins_arr,
+            binned,
             min_freq,
-            absolute=(typedistance == "alhd"),
         )
-    return _axis0_wdh_metric(phist, qhist, bins_arr, arr0.shape[1:])
+    if "wd" in typedistances:
+        scores["wd"] = _axis0_wd_metric(arr0, arr1)
+    return [scores[name] for name in typedistances]
 
 
 # SPDX-FileCopyrightText: 2026 Klima consulting
@@ -1814,9 +2087,7 @@ def calc_pdf_metric_nparray(
         print_bins = bool(kwargs.pop("printBins"))
     _raise_unexpected_kwargs(kwargs)
 
-    distance_list = ["pss", "jsd", "fcss", "lhd", "alhd", "wdh", "wd"]
-    if typedistance not in distance_list:
-        raise ValueError(f"Error: typedistance not recognised: {typedistance}")
+    _check_typedistances([typedistance])
 
     if axis not in (None, 0):
         raise ValueError(f"Error: axis not recognised as None or 0: {axis}")
@@ -1842,7 +2113,9 @@ def calc_pdf_metric_nparray(
             pfreq, qfreq, resolved_bins, typedistance, min_freq
         )
 
-    return _calc_axis0_pdf_metric(arr0, arr1, resolved_bins, typedistance, min_freq)
+    return _calc_axis0_pdf_metrics(arr0, arr1, resolved_bins, [typedistance], min_freq)[
+        0
+    ]
 
 
 def _normalize_pdf_dims(
@@ -1988,14 +2261,70 @@ def calc_pdf_metric_xr(
     xr.Dataset
         Dataset of distribution comparison metrics.
     """
+    return calc_pdf_metrics_xr(
+        x0,
+        x1,
+        var,
+        typedistances=(typedistance,),
+        dim=dim,
+        index_fn=index_fn,
+        season=season,
+        member_name=member_name,
+        emean=emean,
+        bins_arr=bins_arr,
+        nbins=nbins,
+        **kwargs,
+    )[typedistance]
+
+
+def _check_typedistances(typedistances: Sequence[str]) -> None:
+    """Raise ``ValueError`` if any metric identifier is not supported."""
+    for name in typedistances:
+        if name not in _PDF_DISTANCES:
+            raise ValueError(f"Error: typedistance not recognised: {name}")
+
+
+def calc_pdf_metrics_xr(
+    x0: xr.Dataset,
+    x1: xr.Dataset,
+    var: str,
+    typedistances: Sequence[str],
+    dim: str | tuple[str, ...] | None = None,
+    index_fn: Callable[..., xr.Dataset | xr.DataArray] | None = None,
+    season: str | None = None,
+    member_name: str | None = None,
+    emean: bool = False,
+    bins_arr: np.ndarray | None = None,
+    nbins: int = 100,
+    **kwargs: Any,
+) -> dict[str, xr.Dataset]:
+    """
+    Compute several distribution metrics, histogramming the data only once.
+
+    Same as calling :func:`calc_pdf_metric_xr` once per entry of
+    ``typedistances``, but the bin edges and histograms are shared.
+
+    Parameters
+    ----------
+    x0, x1 : xr.Dataset
+        Ground truth and predicted datasets.
+    var : str
+        Variable name to analyse.
+    typedistances : Sequence[str]
+        Metrics to compute ('pss', 'jsd', 'fcss', 'lhd', 'alhd', 'wdh', 'wd').
+    dim, index_fn, season, member_name, emean, bins_arr, nbins, **kwargs
+        As in :func:`calc_pdf_metric_xr`.
+
+    Returns
+    -------
+    dict[str, xr.Dataset]
+        Metric dataset per entry of ``typedistances``.
+    """
     call_extra = dict(kwargs)
     bin_target_only = bool(call_extra.pop("bin_target_only", True))
     print_bins = bool(call_extra.pop("print_bins", call_extra.pop("printBins", False)))
     min_freq = int(call_extra.pop("min_freq", 10))
-
-    distance_list = ["pss", "jsd", "fcss", "lhd", "alhd", "wdh", "wd"]
-    if typedistance not in distance_list:
-        raise ValueError(f"Error: typedistance not recognised: {typedistance}")
+    _check_typedistances(typedistances)
 
     target_xr = _get_pdf_input_da(x0, var, index_fn, season, call_extra)
     prediction_xr = _get_pdf_input_da(x1, var, index_fn, season, call_extra)
@@ -2005,126 +2334,28 @@ def calc_pdf_metric_xr(
         target_xr, prediction_xr, member_name, emean
     )
     output_dims = [d for d in prediction_xr.dims if d not in dim_tuple]
-
-    if target_xr.chunks is not None or prediction_xr.chunks is not None:
-        return _calc_pdf_metric_xr_dask(
-            target_xr,
-            prediction_xr,
-            var=var,
-            dim_tuple=dim_tuple,
-            output_dims=output_dims,
-            bins_arr=bins_arr,
-            nbins=nbins,
-            bin_target_only=bin_target_only,
-            print_bins=print_bins,
-            typedistance=typedistance,
-            min_freq=min_freq,
-        )
-
-    if not output_dims:
-        dist_out = calc_pdf_metric_nparray(
-            target_xr.values,
-            prediction_xr.values,
-            axis=None,
-            bins_arr=bins_arr,
-            nbins=nbins,
-            bin_target_only=bin_target_only,
-            typedistance=typedistance,
-            print_bins=print_bins,
-            min_freq=min_freq,
-        )
-        return xr.Dataset({var: dist_out})
-
-    ordered_dims = list(dim_tuple) + output_dims
-    target_xr = target_xr.transpose(*ordered_dims)
-    prediction_xr = prediction_xr.transpose(*ordered_dims)
-
-    n_total = int(np.prod(target_xr.shape[0 : len(dim_tuple)]))
-    output_shape = target_xr.shape[len(dim_tuple) :]
-    dist_out = calc_pdf_metric_nparray(
-        target_xr.values.reshape(n_total, *output_shape),
-        prediction_xr.values.reshape(n_total, *output_shape),
-        axis=0,
-        bins_arr=bins_arr,
-        nbins=nbins,
-        bin_target_only=bin_target_only,
-        typedistance=typedistance,
-        print_bins=print_bins,
-        min_freq=min_freq,
-    )
-
-    dist_out_xr = xr.Dataset({var: (output_dims, dist_out)})
-    _restore_output_coords(dist_out_xr, prediction_xr, output_dims)
-    return dist_out_xr
-
-
-def _calc_pdf_metric_xr_dask(
-    target_xr: xr.DataArray,
-    prediction_xr: xr.DataArray,
-    var: str,
-    dim_tuple: tuple[str, ...],
-    output_dims: list[Hashable],
-    bins_arr: np.ndarray | None,
-    nbins: int,
-    bin_target_only: bool,
-    print_bins: bool,
-    typedistance: str,
-    min_freq: int,
-) -> xr.Dataset:
-    """
-    Dask-aware path of calc_pdf_metric_xr: never gathers the full arrays.
-
-    - Bins (if not given) are computed once from global min/max, exactly as
-      calc_pdf_metric_nparray would, so results match the in-memory path.
-    - output_dims non-empty: metric computed block-wise over output_dims chunks
-      with the dim_tuple dims held in a single chunk (lazy result).
-    - output_dims empty: histogram counts accumulated chunk-wise with
-      dask.array.histogram. Only 'wd' (exact Wasserstein over all values)
-      needs the full data in memory and falls back to loading it.
-    """
-    import dask
-    import dask.array as dsa
-
-    t_data = dsa.asarray(target_xr.data)
-    p_data = dsa.asarray(prediction_xr.data)
+    is_dask = target_xr.chunks is not None or prediction_xr.chunks is not None
 
     if not isinstance(bins_arr, np.ndarray):
         bins_arr = None
-
-    if bins_arr is None and typedistance != "wd":
-        bins_arr = _compute_dask_bin_edges(t_data, p_data, None, nbins, bin_target_only)
-
+    if bins_arr is None and any(name != "wd" for name in typedistances):
+        bins_arr = _pdf_bin_edges(
+            target_xr, prediction_xr, None, nbins, bin_target_only
+        )
     if print_bins and bins_arr is not None:
         print(f"edges: {bins_arr[0]}, {bins_arr[1]},... {bins_arr[-1]}")
         print(f"nbins: {len(bins_arr) - 1}")
 
     if not output_dims:
-        if typedistance == "wd":
-            warnings.warn(
-                "typedistance='wd' over all dims needs all data in memory; "
-                "use 'wdh' for large dask-backed datasets.",
-                stacklevel=3,
-            )
-            dist_out = float(
-                scipy_wasserstein_distance(
-                    np.asarray(t_data.compute()).ravel(),
-                    np.asarray(p_data.compute()).ravel(),
-                )
-            )
-        else:
-            pfreq, _ = dsa.histogram(t_data, bins=bins_arr)
-            qfreq, _ = dsa.histogram(p_data, bins=bins_arr)
-            pfreq, qfreq = dask.compute(pfreq, qfreq)
-            assert bins_arr is not None
-            dist_out = _pdf_metric_from_counts(
-                pfreq, qfreq, bins_arr, typedistance, min_freq
-            )
-        return xr.Dataset({var: dist_out})
+        return _flat_pdf_metrics(
+            target_xr, prediction_xr, var, bins_arr, typedistances, min_freq
+        )
 
-    chunk_spec: dict[Hashable, Any] = {d: -1 for d in dim_tuple}
-    chunk_spec.update({d: "auto" for d in output_dims})
-    target_xr = target_xr.chunk(chunk_spec)
-    prediction_xr = prediction_xr.chunk(chunk_spec)
+    if is_dask:
+        chunk_spec: dict[Hashable, Any] = {d: -1 for d in dim_tuple}
+        chunk_spec.update({d: "auto" for d in output_dims})
+        target_xr = target_xr.chunk(chunk_spec)
+        prediction_xr = prediction_xr.chunk(chunk_spec)
 
     n_core = len(dim_tuple)
 
@@ -2135,32 +2366,130 @@ def _calc_pdf_metric_xr_dask(
         a1 = np.moveaxis(a1, src, dst)
         out_shape = a0.shape[n_core:]
         n_total = int(np.prod(a0.shape[:n_core]))
-        res = calc_pdf_metric_nparray(
+        res = _calc_axis0_pdf_metrics(
             a0.reshape(n_total, *out_shape),
             a1.reshape(n_total, *out_shape),
-            axis=0,
-            bins_arr=bins_arr,
-            nbins=nbins,
-            bin_target_only=bin_target_only,
-            typedistance=typedistance,
-            print_bins=False,
-            min_freq=min_freq,
+            bins_arr,
+            typedistances,
+            min_freq,
         )
-        return np.asarray(res, dtype=float).reshape(out_shape)
+        return np.stack(res, axis=-1).astype(float)
 
     result = xr.apply_ufunc(
         _block,
         target_xr,
         prediction_xr,
         input_core_dims=[list(dim_tuple), list(dim_tuple)],
-        output_core_dims=[[]],
+        output_core_dims=[["_metric"]],
+        join="exact" if is_dask else "override",
         dask="parallelized",
         output_dtypes=[float],
-    ).transpose(*output_dims)
+        dask_gufunc_kwargs={"output_sizes": {"_metric": len(typedistances)}},
+    ).transpose(*output_dims, "_metric")
 
-    dist_out_xr = xr.Dataset({var: (output_dims, result.data)})
-    _restore_output_coords(dist_out_xr, prediction_xr, output_dims)
-    return dist_out_xr
+    out = {}
+    for i, name in enumerate(typedistances):
+        ds = xr.Dataset({var: (output_dims, result.data[..., i])})
+        _restore_output_coords(ds, prediction_xr, output_dims)
+        out[name] = ds
+    return out
+
+
+def _pdf_bin_edges(
+    target_xr: xr.DataArray,
+    prediction_xr: xr.DataArray,
+    bins_arr: np.ndarray | None,
+    nbins: int,
+    bin_target_only: bool,
+) -> np.ndarray:
+    """Bin edges for NumPy- or Dask-backed arrays (never gathers Dask data)."""
+    if target_xr.chunks is None and prediction_xr.chunks is None:
+        return _resolve_numpy_pdf_bins(
+            target_xr.values, prediction_xr.values, bins_arr, nbins, bin_target_only
+        )
+    import dask.array as dsa
+
+    return _compute_dask_bin_edges(
+        dsa.asarray(target_xr.data),
+        dsa.asarray(prediction_xr.data),
+        bins_arr,
+        nbins,
+        bin_target_only,
+    )
+
+
+def _flat_counts(
+    target_xr: xr.DataArray,
+    prediction_xr: xr.DataArray,
+    bins_arr: np.ndarray,
+    keep: Sequence[Hashable] = (),
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Bin counts over all dims but ``keep``, accumulated chunk by chunk for Dask data.
+
+    Each result has the bins along axis 0, followed by the ``keep`` dims that
+    the array has.
+    """
+
+    def _slices(da: xr.DataArray) -> tuple[tuple[int, ...], list[Any]]:
+        dims = [d for d in keep if d in da.dims]
+        shape = tuple(da.sizes[d] for d in dims)
+        return shape, [da.isel(dict(zip(dims, i))).data for i in np.ndindex(shape)]
+
+    parts = [_slices(da) for da in (target_xr, prediction_xr)]
+    if target_xr.chunks is None and prediction_xr.chunks is None:
+        counts = [[np.histogram(a, bins=bins_arr)[0] for a in p] for _, p in parts]
+    else:
+        import dask
+        import dask.array as dsa
+
+        lazy = [
+            [dsa.histogram(dsa.asarray(a), bins=bins_arr)[0] for a in p]
+            for _, p in parts
+        ]
+        counts = list(dask.compute(*lazy))
+    pfreq, qfreq = (
+        np.stack(c, axis=-1).reshape(-1, *shape) for c, (shape, _) in zip(counts, parts)
+    )
+    return pfreq, qfreq
+
+
+def _flat_pdf_metrics(
+    target_xr: xr.DataArray,
+    prediction_xr: xr.DataArray,
+    var: str,
+    bins_arr: np.ndarray | None,
+    typedistances: Sequence[str],
+    min_freq: int,
+) -> dict[str, xr.Dataset]:
+    """
+    Scalar distribution metrics over all dims of two arrays.
+
+    Only 'wd' (exact Wasserstein over all values) needs the full data in
+    memory; the others come from one pair of histograms.
+    """
+    out: dict[str, xr.Dataset] = {}
+    counts: tuple[np.ndarray, np.ndarray] | None = None
+    for name in typedistances:
+        if name == "wd":
+            if target_xr.chunks is not None or prediction_xr.chunks is not None:
+                warnings.warn(
+                    "typedistance='wd' over all dims needs all data in memory; "
+                    "use 'wdh' for large dask-backed datasets.",
+                    stacklevel=4,
+                )
+            dist = float(
+                scipy_wasserstein_distance(
+                    target_xr.values.ravel(), prediction_xr.values.ravel()
+                )
+            )
+        else:
+            assert bins_arr is not None
+            if counts is None:
+                counts = _flat_counts(target_xr, prediction_xr, bins_arr)
+            dist = _pdf_metric_from_counts(*counts, bins_arr, name, min_freq)
+        out[name] = xr.Dataset({var: dist})
+    return out
 
 
 def calc_histdata_xr(
@@ -2210,32 +2539,150 @@ def calc_histdata_xr(
     target_xr = _get_pdf_input_da(x0, var, index_fn, season, index_kwargs)
     prediction_xr = _get_pdf_input_da(x1, var, index_fn, season, index_kwargs)
 
-    if target_xr.chunks is not None or prediction_xr.chunks is not None:
-        import dask
-        import dask.array as dsa
+    edges = _pdf_bin_edges(target_xr, prediction_xr, bins_arr, nbins, bin_target_only)
+    pfreq, qfreq = _flat_counts(target_xr, prediction_xr, edges)
+    return _histdata_from_counts(pfreq, qfreq, edges, var)
 
-        t_data = dsa.asarray(target_xr.data)
-        p_data = dsa.asarray(prediction_xr.data)
-        pedge = _compute_dask_bin_edges(
-            t_data, p_data, bins_arr, nbins, bin_target_only
-        )
-        pfreq, _ = dsa.histogram(t_data, bins=pedge)
-        qfreq, _ = dsa.histogram(p_data, bins=pedge)
-        pfreq, qfreq = dask.compute(pfreq, qfreq)
-        db = np.array(np.diff(pedge), float)
-        phist = pfreq / db / pfreq.sum()
-        qhist = qfreq / db / qfreq.sum()
-    else:
-        arr0 = target_xr.values.flatten()
-        arr1 = prediction_xr.values.flatten()
-        pedge = _resolve_numpy_pdf_bins(arr0, arr1, bins_arr, nbins, bin_target_only)
-        phist, pedge = np.histogram(arr0, bins=pedge, density=True)
-        qhist, _ = np.histogram(arr1, bins=pedge, density=True)
 
+def _histdata_from_counts(
+    pfreq: np.ndarray, qfreq: np.ndarray, edges: np.ndarray, var: str
+) -> tuple[xr.Dataset, xr.Dataset, xr.Dataset]:
+    """Density histograms and bin edges, NaN-padded to the edges' length."""
+    db = np.array(np.diff(edges), float)
+    # Same as np.histogram density=True
+    phist = pfreq / db / pfreq.sum()
+    qhist = qfreq / db / qfreq.sum()
     phist_ds = xr.Dataset({var: ("bins", np.append(phist, np.nan))})
     qhist_ds = xr.Dataset({var: ("bins", np.append(qhist, np.nan))})
-    edge_ds = xr.Dataset({var: ("bins", pedge)})
+    edge_ds = xr.Dataset({var: ("bins", edges)})
     return phist_ds, qhist_ds, edge_ds
+
+
+def calc_flat_pdf_xr(
+    x0: xr.Dataset,
+    x1: xr.Dataset,
+    var: str,
+    typedistances: Sequence[str],
+    dim: str | tuple[str, ...] | None = None,
+    season: str | None = None,
+    member_name: str | None = None,
+    nbins: int = 100,
+    bin_target_only: bool = True,
+    min_freq: int = 10,
+) -> tuple[dict[str, xr.Dataset], tuple[xr.Dataset, xr.Dataset, xr.Dataset]]:
+    """
+    Histogram two datasets once, and score them from the counts.
+
+    Same results as :func:`calc_histdata_xr` plus one
+    :func:`calc_pdf_metric_xr` call per metric, for one pass over the data.
+    Meant for ``dim`` covering time and space: each dim left out (e.g. the
+    members of ``x1``) is scored separately, while the returned histograms
+    always pool all dims.
+
+    Parameters
+    ----------
+    x0, x1 : xr.Dataset
+        Ground truth and predicted datasets.
+    var : str
+        Variable name to analyse.
+    typedistances : Sequence[str]
+        Histogram-based metrics to compute (all but 'wd').
+    dim : str or tuple of str or None, optional
+        Dimensions to score over. None: all of them.
+    season : str | None, optional
+        Optional season or month standard name filter.
+    member_name : str | None, optional
+        Name of member dimension (ensemble prediction).
+    nbins : int, default 100
+        Number of bins for histogram.
+    bin_target_only : bool, default True
+        True: base nbins range on target truth range only.
+        False: base range on truth and prediction range combined.
+    min_freq : int, default 10
+        LHD/ALHD ignore bins with counts <= min_freq.
+
+    Returns
+    -------
+    tuple
+        ``(metrics, (target_hist, prediction_hist, bin_edges))``.
+    """
+    _check_typedistances(typedistances)
+    if "wd" in typedistances:
+        raise ValueError("Error: 'wd' cannot be computed from a histogram")
+
+    target_xr = filter_by_monthseason(x0, season)[var]
+    prediction_xr = filter_by_monthseason(x1, season)[var]
+    dim_tuple = _normalize_pdf_dims(list(prediction_xr.dims), dim)
+    keep = [d for d in prediction_xr.dims if d not in dim_tuple]
+    # Checks the shapes; the target itself is counted before broadcasting
+    paired_xr, _ = _align_pdf_member_dim(target_xr, prediction_xr, member_name, False)
+
+    edges = _pdf_bin_edges(target_xr, prediction_xr, None, nbins, bin_target_only)
+    pfreq, qfreq = _flat_counts(target_xr, prediction_xr, edges, keep)
+    hist = _histdata_from_counts(
+        pfreq.reshape(len(edges) - 1, -1).sum(axis=1),
+        qfreq.reshape(len(edges) - 1, -1).sum(axis=1),
+        edges,
+        var,
+    )
+
+    # The target is paired with every member: its counts are shared by the
+    # per-member scores, or repeated if the members are pooled in one score
+    n_rep = paired_xr.size // target_xr.size
+    if pfreq.shape != qfreq.shape:
+        n_rep //= qfreq[0].size
+        pfreq = np.broadcast_to(pfreq.reshape(-1, *([1] * len(keep))), qfreq.shape)
+    pfreq = pfreq * n_rep
+
+    if not keep:
+        metrics = {
+            name: xr.Dataset(
+                {var: _pdf_metric_from_counts(pfreq, qfreq, edges, name, min_freq)}
+            )
+            for name in typedistances
+        }
+        return metrics, hist
+
+    metrics = {}
+    scores = _axis0_metrics_from_counts(pfreq, qfreq, edges, typedistances, min_freq)
+    for name, values in scores.items():
+        metrics[name] = xr.Dataset({var: (keep, values)})
+        _restore_output_coords(metrics[name], prediction_xr, keep)
+    return metrics, hist
+
+
+def _half_ensemble_spread(ens: np.ndarray, fair_est: bool) -> np.ndarray:
+    """
+    Compute 1/2 * E|X - X'| over the last (member) axis, ignoring NaN members.
+
+    Uses the order-statistics identity
+    sum_ij |x_i - x_j| = 2 * sum_i (2i - m - 1) * x_(i),
+    with x_(i) the i-th smallest of the m valid members. This needs O(M) memory,
+    against O(M^2) for the explicit pairwise differences.
+
+    Parameters
+    ----------
+    ens : np.ndarray
+        Ensemble values, with members along the last axis.
+    fair_est : bool
+        True normalises by the m * (m - 1) pairs with i != j, False by all m^2.
+
+    Returns
+    -------
+    np.ndarray
+        Half spread, with the member axis removed. Zero where only one member
+        is valid, NaN where none is.
+    """
+    m = np.count_nonzero(~np.isnan(ens), axis=-1)
+    rank = np.arange(1, ens.shape[-1] + 1)
+    # np.sort places NaN last, so the first m entries are the valid members.
+    # The integer weights promote to float64, limiting cancellation error.
+    total = np.nansum(
+        (2 * rank - m[..., np.newaxis] - 1) * np.sort(ens, axis=-1), axis=-1
+    )
+    npairs = m * (m - 1) if fair_est else m * m
+    half_spread = np.where(m > 0, total / np.maximum(npairs, 1), np.nan)
+    return half_spread.astype(np.result_type(ens.dtype, np.float32), copy=False)
 
 
 def crps_xr(
@@ -2250,6 +2697,9 @@ def crps_xr(
     Compute the crps for two xarray Datasets,
     using the form:
     CRPS(X, y) = E|X - y| - 1/2 * E|X - X'|
+
+    NaN members are ignored point by point: both terms, and the fair spread
+    adjustment, use the number of valid members at each point.
 
     Parameters
     ----------
@@ -2269,7 +2719,8 @@ def crps_xr(
         Season to filter before computing the PSD.
     fair_est : bool
         True includes option to adjust to fair spread estimate,
-        i.e. ignores pairs i=j on diagonal.
+        i.e. ignores pairs i=j on diagonal. The spread is zero where fewer
+        than two members are valid.
 
     Returns
     -------
@@ -2301,20 +2752,26 @@ def crps_xr(
     x0_da = x0_filtered[var]
     x1_da = x1_filtered[var]
 
-    nmembers = x1_da[member_dim].size
-    if nmembers < 2:
-        fair_est = False
+    if x1_da.chunks is not None:
+        # The spread needs all members in one chunk; "auto" on the other dims
+        # stops chunks growing by a factor of the ensemble size.
+        x1_da = x1_da.chunk(
+            {d: (-1 if d == member_dim else "auto") for d in x1_da.dims}
+        )
 
     # Accuracy
     accuracy = abs(x1_da - x0_da).mean(member_dim)
     # Spread
-    pred_i = x1_da
-    pred_j = x1_da.rename({member_dim: member_dim + "_2"})
-    spread = abs(pred_i - pred_j).mean([member_dim, member_dim + "_2"])
-    if fair_est:
-        spread = spread * (nmembers / (nmembers - 1))
+    half_spread = xr.apply_ufunc(
+        _half_ensemble_spread,
+        x1_da,
+        kwargs={"fair_est": fair_est},
+        input_core_dims=[[member_dim]],
+        dask="parallelized",
+        output_dtypes=[np.result_type(x1_da.dtype, np.float32)],
+    )
 
-    crps_da = accuracy - 0.5 * spread
+    crps_da = accuracy - half_spread
 
     if dim is not None:
         crps_da = crps_da.mean(dim=dim)

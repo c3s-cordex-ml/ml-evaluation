@@ -86,9 +86,10 @@ VARIABLE_METADATA: dict[str, VariableMetadata] = {
         cell_methods="time: minimum",
     ),
     "pr": VariableMetadata(
-        standard_name="precipitation_flux",
+        # Every command converts pr to mm/day (transformations.canonicalize_units)
+        standard_name="lwe_precipitation_rate",
         long_name="Precipitation",
-        units="kg m-2 s-1",
+        units="mm day-1",
         cell_methods=_CELL_TIME_MEAN,
     ),
     "sfcWind": VariableMetadata(

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal, cast
 
 import cftime
@@ -314,6 +316,290 @@ def align_calendar(
     return x0_ds, x1_ds
 
 
+# Precipitation ``units`` labels, lower case: fluxes and daily amounts
+PRECIP_FLUX_UNITS: frozenset[str] = frozenset(
+    {
+        "kg m-2 s-1",
+        "kg/m2/s",
+        "kg m^-2 s^-1",
+        "kg.m-2.s-1",
+        "kg m**-2 s**-1",
+        "mm/s",
+        "mm s-1",
+    }
+)
+PRECIP_DAILY_UNITS: frozenset[str] = frozenset(
+    {"mm/day", "mm day-1", "mm d-1", "mm.day-1", "mm/d", "mm"}
+)
+# Temperature variables, and their ``units`` labels, lower case
+TEMPERATURE_VARS: frozenset[str] = frozenset({"tas", "tasmax", "tasmin"})
+TEMP_KELVIN_UNITS: frozenset[str] = frozenset(
+    {"k", "degk", "kelvin", "degrees_k", "degree_k"}
+)
+TEMP_CELSIUS_UNITS: frozenset[str] = frozenset(
+    {"degc", "c", "celsius", "degrees_c", "degree_c", "deg_c", "°c"}
+)
+# Canonical units every command works in
+PRECIP_CANONICAL_UNITS: str = "mm/day"
+TEMP_CANONICAL_UNITS: str = "K"
+
+PrecipKind = Literal["flux", "daily"]
+TempKind = Literal["kelvin", "celsius"]
+_SECONDS_PER_DAY: float = 86400.0
+_KELVIN_AT_0C: float = 273.15
+# Maxima above this are taken as kelvin, below it as degC: near-surface air is
+# never as cold as 100 K, nor as hot as 100 degC.
+_TEMP_KELVIN_MIN_MAX: float = 100.0
+
+
+def _label(units: object) -> str:
+    """Normalise a ``units`` attribute for lookup (None -> "")."""
+    return "" if units is None else str(units).strip().lower()
+
+
+def precip_kind_from_label(units: object) -> PrecipKind | None:
+    """
+    Classify a ``pr`` ``units`` label as ``"flux"``, ``"daily"`` or None.
+
+    None means the label is missing or not one of the recognised spellings
+    (:data:`PRECIP_FLUX_UNITS`, :data:`PRECIP_DAILY_UNITS`).
+    """
+    label = _label(units)
+    if label in PRECIP_FLUX_UNITS:
+        return "flux"
+    if label in PRECIP_DAILY_UNITS:
+        return "daily"
+    return None
+
+
+def precip_kind_from_magnitude(max_value: float) -> PrecipKind | None:
+    """
+    Guess whether ``pr`` data are a flux or daily amounts from their maximum.
+
+    Daily amounts (mm/day) reach well above 1 and fluxes (kg m-2 s-1) stay far
+    below it. A maximum that is NaN, 0 (all dry) or exactly 1 says nothing,
+    so None is returned.
+    """
+    if not max_value > 0 or max_value == 1:
+        return None
+    return "daily" if max_value > 1 else "flux"
+
+
+def temp_kind_from_label(units: object) -> TempKind | None:
+    """
+    Classify a temperature ``units`` label as ``"kelvin"``, ``"celsius"`` or None.
+
+    None means the label is missing or not one of the recognised spellings
+    (:data:`TEMP_KELVIN_UNITS`, :data:`TEMP_CELSIUS_UNITS`).
+    """
+    label = _label(units)
+    if label in TEMP_KELVIN_UNITS:
+        return "kelvin"
+    if label in TEMP_CELSIUS_UNITS:
+        return "celsius"
+    return None
+
+
+def temp_kind_from_magnitude(max_value: float) -> TempKind | None:
+    """
+    Guess whether temperatures are in kelvin or degC from their maximum.
+
+    A maximum above 100 is taken as kelvin, otherwise degC. A NaN maximum
+    says nothing, so None is returned.
+    """
+    if np.isnan(max_value):
+        return None
+    return "kelvin" if max_value > _TEMP_KELVIN_MIN_MAX else "celsius"
+
+
+@dataclass(frozen=True)
+class _UnitRule:
+    """How one kind of variable is brought to its canonical units."""
+
+    canonical: str
+    canonical_kind: str
+    kind_from_label: Callable[[object], str | None]
+    kind_from_magnitude: Callable[[float], str | None]
+    # kind -> (scale, shift) to the canonical units, and how to name the kind
+    convert: dict[str, tuple[float, float]]
+    names: dict[str, str]
+
+
+_PRECIP_RULE = _UnitRule(
+    canonical=PRECIP_CANONICAL_UNITS,
+    canonical_kind="daily",
+    kind_from_label=precip_kind_from_label,
+    kind_from_magnitude=precip_kind_from_magnitude,
+    convert={"flux": (_SECONDS_PER_DAY, 0.0), "daily": (1.0, 0.0)},
+    names={"flux": "kg m-2 s-1", "daily": "mm/day"},
+)
+_TEMP_RULE = _UnitRule(
+    canonical=TEMP_CANONICAL_UNITS,
+    canonical_kind="kelvin",
+    kind_from_label=temp_kind_from_label,
+    kind_from_magnitude=temp_kind_from_magnitude,
+    convert={"kelvin": (1.0, 0.0), "celsius": (1.0, _KELVIN_AT_0C)},
+    names={"kelvin": "K", "celsius": "degC"},
+)
+
+
+def _unit_rule(var: str, units: object) -> _UnitRule | None:
+    """The rule for ``var``, or None if its units are left as they are."""
+    if var == "pr":
+        return _PRECIP_RULE
+    if var in TEMPERATURE_VARS or temp_kind_from_label(units) == "celsius":
+        return _TEMP_RULE
+    return None
+
+
+def canonical_units_read_values(var: str) -> bool:
+    """
+    Whether :func:`canonicalize_units` reads the maximum of ``var``.
+
+    Callers handling several datasets can compute those maxima together, in
+    one pass, and pass them in as ``max_value``.
+    """
+    return var == "pr" or var in TEMPERATURE_VARS
+
+
+def suspect_units_label_message(
+    name: str, var: str, units: object, max_value: float
+) -> str | None:
+    """
+    Describe a ``units`` label that disagrees with the data's magnitude.
+
+    Only precipitation and temperature labels are judged; missing or
+    unrecognised labels, and data whose magnitude says nothing, are not. The
+    label is still trusted by the caller; the message says so.
+
+    Parameters
+    ----------
+    name : str
+        How to name the data in the message (e.g. ``"x0 pr"``).
+    var : str
+        Variable name, which says which units to expect.
+    units : object
+        The ``units`` attribute, or None.
+    max_value : float
+        Maximum of the data.
+
+    Returns
+    -------
+    str or None
+        The warning to print, or None when the label looks right.
+    """
+    rule = _unit_rule(var, units)
+    if rule is None:
+        return None
+    kind = rule.kind_from_label(units)
+    looks_like = rule.kind_from_magnitude(max_value)
+    if kind is None or looks_like is None or looks_like == kind:
+        return None
+    return (
+        f"WARNING: {name} is labelled '{units}', but its maximum "
+        f"({max_value:.3g}) suggests {rule.names[looks_like]}: "
+        "the units label may be wrong. The label is used as given and the "
+        "data are not corrected."
+    )
+
+
+def canonicalize_units(
+    ds: xr.Dataset,
+    var: str,
+    *,
+    max_value: float | None = None,
+    name: str | None = None,
+    check_values: bool = True,
+) -> xr.Dataset:
+    """
+    Convert ``var`` to the canonical units every command works in.
+
+    Precipitation (``pr``) is converted to mm/day and temperature
+    (:data:`TEMPERATURE_VARS`, or any variable labelled in degC) to K. Other
+    variables are returned unchanged.
+
+    The ``units`` attribute decides the conversion:
+
+    - a recognised label is trusted. If the maximum of the data disagrees
+      with it (see :func:`suspect_units_label_message`), a warning is
+      printed, but the data are converted according to the label;
+    - a missing or unrecognised label is inferred from the maximum of the
+      data, with a warning (precipitation: above 1 is mm/day, below is a
+      flux; temperature: above 100 is K, below is degC). Data whose maximum
+      says nothing (all NaN, or all dry) are assumed to be in canonical units.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Dataset containing ``var``.
+    var : str
+        Variable name.
+    max_value : float or None, optional
+        Maximum of ``ds[var]``, if already computed; otherwise it is computed
+        here when needed.
+    name : str or None, optional
+        How to name the data in messages; defaults to ``'<var>'``.
+    check_values : bool, optional
+        If False the data are not read: a missing or unrecognised label is
+        taken to mean canonical units, and labels are not judged. For data
+        whose magnitude is no guide, such as a 10th-percentile precipitation
+        threshold that is mostly zero.
+
+    Returns
+    -------
+    xr.Dataset
+        ``ds`` itself when there is nothing to do, otherwise a copy with
+        ``var`` in canonical units and its ``units`` attribute set to them.
+    """
+    attrs = dict(ds[var].attrs)
+    raw_units = attrs.get("units")
+    rule = _unit_rule(var, raw_units)
+    if rule is None:
+        return ds
+    name = name or f"'{var}'"
+    kind = rule.kind_from_label(raw_units)
+
+    if check_values:
+        if max_value is None:
+            max_value = float(ds[var].max())
+        message = suspect_units_label_message(name, var, raw_units, max_value)
+        if message:
+            print(message)
+        if kind is None:
+            kind = rule.kind_from_magnitude(max_value)
+            if kind is None:
+                print(
+                    f"WARNING: {name} has no recognised units label "
+                    f"({raw_units!r}) and its values do not show its units; "
+                    f"assumed {rule.canonical}"
+                )
+            else:
+                print(
+                    f"WARNING: {name} has no recognised units label "
+                    f"({raw_units!r}); its maximum ({max_value:.3g}) suggests "
+                    f"{rule.names[kind]}"
+                )
+    elif kind is None:
+        print(
+            f"WARNING: {name} has no recognised units label ({raw_units!r}); "
+            f"assumed {rule.canonical}"
+        )
+    kind = kind or rule.canonical_kind
+
+    scale, shift = rule.convert[kind]
+    ds = ds.copy()
+    if (scale, shift) != (1.0, 0.0):
+        print(f"{name} converted from {rule.names[kind]} to {rule.canonical}")
+        ds[var] = ds[var] * scale + shift
+        if rule is _PRECIP_RULE and attrs.get("standard_name") == (
+            "precipitation_flux"
+        ):
+            attrs["standard_name"] = "lwe_precipitation_rate"
+    attrs["units"] = rule.canonical
+    ds[var].attrs = attrs
+    return ds
+
+
 def convert_threshold_units(x0_ds, var):
     """
     Hardcoded index functions thresholds assume units:
@@ -321,6 +607,9 @@ def convert_threshold_units(x0_ds, var):
     * Precipitation in mm/day
     Read in units of var in x0_ds and output conversions
     needed to apply to thresholds in index functions.
+
+    After :func:`canonicalize_units` precipitation is in mm/day and
+    temperature in K, so this gives ``(1, 0)`` and ``(1, 273.15)``.
 
     Parameters
     ----------
@@ -340,99 +629,16 @@ def convert_threshold_units(x0_ds, var):
 
     ds_units = x0_ds[var].attrs.get("units")
 
-    if ds_units in ["K", "k", "degk", "kelvin", "degrees_k"]:
-        shift = +273.15  # deg C threshold to K
+    if temp_kind_from_label(ds_units) == "kelvin":
+        shift = +_KELVIN_AT_0C  # deg C threshold to K
 
-    if ds_units in ["kg m-2 s-1", "kg/m2/s", "kg m^-2 s^-1"]:
-        scale = 1 / 86400.0  # mm/day threshold to kg m-2 s-1
+    if precip_kind_from_label(ds_units) == "flux":
+        scale = 1 / _SECONDS_PER_DAY  # mm/day threshold to kg m-2 s-1
 
     if isinstance(ds_units, type(None)):
         print(f"Warning: Units not detected for variable {var}")
 
     return scale, shift
-
-
-def standardize_precip_units(ds: xr.Dataset, var: str) -> xr.Dataset:
-    """
-    Convert precipitation to mm/day, whatever its original units.
-
-    Units are read from the ``units`` attribute of ``ds[var]``:
-
-    - a recognised flux (e.g. ``kg m-2 s-1``) is multiplied by 86400;
-    - a recognised daily amount (e.g. ``mm/day``) is left unchanged;
-    - missing or empty units are inferred from the data: if the maximum is
-      below ``THRESHOLD`` (0.1) the data are assumed to be a
-      flux in kg m-2 s-1 and converted, otherwise they are assumed to be in
-      mm/day. A warning reports the assumption;
-    - any other explicit units raise a ``ValueError``.
-
-    Parameters
-    ----------
-    ds : xr.Dataset
-        Dataset containing ``var``.
-    var : str
-        Name of the variable containing precipitation values.
-
-    Returns
-    -------
-    xr.Dataset
-        A copy of ``ds`` with ``var`` in mm/day and ``attrs["units"]`` set to
-        ``"mm/day"``.
-
-    Raises
-    ------
-    ValueError
-        If the units are explicit but not recognised, or if they are missing
-        and the data are all NaN (so they cannot be inferred).
-    """
-
-    SECONDS_PER_DAY = 86400.0
-    THRESHOLD = 0.1
-    PRECIP_FLUX_UNITS = {
-        "kg m-2 s-1",
-        "kg/m2/s",
-        "kg m^-2 s^-1",
-        "kg.m-2.s-1",
-        "kg m**-2 s**-1",
-        "mm/s",
-        "mm s-1",
-    }
-    PRECIP_DAILY_UNITS = {"mm/day", "mm day-1", "mm d-1", "mm.day-1", "mm/d", "mm"}
-
-    attrs = dict(ds[var].attrs)
-    raw_units = attrs.get("units")
-    units = "" if raw_units is None else str(raw_units).strip().lower()
-
-    factor: float
-    if units in PRECIP_FLUX_UNITS:
-        factor = SECONDS_PER_DAY
-    elif units in PRECIP_DAILY_UNITS:
-        factor = 1.0
-    elif units in ("", "none"):
-        max_value = float(ds[var].max())
-        if np.isnan(max_value):
-            raise ValueError(
-                f"Cannot infer units of '{var}': no 'units' attribute and all "
-                "values are NaN."
-            )
-        if max_value < THRESHOLD:
-            factor = SECONDS_PER_DAY
-            print(
-                f"Warning. '{var}' has no units; assumed kg m-2 s-1 "
-                "and converted to mm/day."
-            )
-        else:
-            factor = 1.0
-            print(f"Warning. '{var}' has no units; assumed mm/day.")
-    else:
-        raise ValueError(f"Unrecognised units for '{var}': {raw_units!r}.")
-
-    ds = ds.copy()
-    if factor != 1.0:
-        ds[var] = ds[var] * factor
-    attrs["units"] = "mm/day"
-    ds[var].attrs = attrs
-    return ds
 
 
 def _snap_single_horizontal_coord(

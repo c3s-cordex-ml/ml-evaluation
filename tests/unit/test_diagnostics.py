@@ -13,11 +13,16 @@ import pytest
 from ml_evaluation.evaluation import indices
 from ml_evaluation.evaluation.diagnostics import (
     bias_index,
+    calc_flat_pdf_xr,
+    calc_histdata_xr,
     calc_pdf_metric_nparray,
     calc_pdf_metric_xr,
+    calc_pdf_metrics_xr,
+    crps_xr,
     psd,
     ralsd,
     ratio_index,
+    rmse_index,
 )
 
 
@@ -347,6 +352,51 @@ def test_division_by_zero_reference_gives_nan(fn, kwargs, expected) -> None:
 # ---------------------------------------------------------------------------
 
 _NT, _NM, _NY, _NX = 5, 3, 12, 16
+
+
+@pytest.mark.parametrize("dim", [None, ("time", "lat", "lon")])
+@pytest.mark.parametrize("error", ["rmse", "mae", "mse"])
+def test_rmse_index_float32_all_dims_dask_matches_numpy(
+    error: str, dim: tuple[str, ...] | None
+) -> None:
+    """
+    Large float32 fields give the same score with and without Dask.
+
+    A float32 running total drifts once it is much larger than the values
+    added to it, so the array must be big (16 MiB) to expose the problem.
+    """
+    pytest.importorskip("dask")
+    rng = np.random.default_rng(0)
+    shape = (1024, 64, 64)
+    dims = ("time", "lat", "lon")
+    values0 = rng.normal(0.0, 8.0, shape).astype("float32")
+    values1 = values0 + rng.normal(20.0, 8.0, shape).astype("float32")
+    x0 = xr.Dataset({"tas": (dims, values0)})
+    x1 = xr.Dataset({"tas": (dims, values1)})
+    flags: dict[str, Any] = {} if error == "rmse" else {error: True}
+
+    diff = values1.astype("float64") - values0
+    expected = {
+        "rmse": np.sqrt(np.mean(diff**2)),
+        "mae": np.mean(np.abs(diff)),
+        "mse": np.mean(diff**2),
+    }[error]
+
+    eager = rmse_index(x0, x1, var="tas", dim=dim, **flags)["tas"]
+    lazy = rmse_index(
+        x0.chunk(time=128), x1.chunk(time=128), var="tas", dim=dim, **flags
+    )["tas"]
+    assert lazy.chunks is not None  # still lazy
+    np.testing.assert_allclose(eager, expected, rtol=1e-6)
+    np.testing.assert_allclose(lazy, expected, rtol=1e-6)
+    np.testing.assert_allclose(eager, lazy, rtol=1e-6)
+
+
+def test_rmse_index_fields_keep_float32() -> None:
+    """Averages that keep a dimension stay in the input precision."""
+    values = np.ones((4, 3, 2), dtype="float32")
+    x0 = xr.Dataset({"tas": (("time", "lat", "lon"), values)})
+    assert rmse_index(x0, x0 + 1, var="tas", dim="time")["tas"].dtype == np.float32
 
 
 def _psd_pair(seed: int = 0) -> tuple[xr.Dataset, xr.Dataset]:
@@ -722,3 +772,408 @@ def test_sal_thresholds_reject_unsupported_min_fac() -> None:
     field = np.ones((4, 4))
     with pytest.raises(TypeError, match="minFac"):
         _resolve_sal_thresholds(field, field, None, None, None, None, [0.1])  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# temporal_coherence
+# ---------------------------------------------------------------------------
+
+
+def _coherence_pair(
+    ntime: int = 200, nmem: int = 3, ny: int = 4, nx: int = 5
+) -> tuple[xr.Dataset, xr.Dataset]:
+    """x0 (time, lat, lon) and a partly coherent x1 (member, time, lat, lon)."""
+    rng = np.random.default_rng(0)
+    time = pd.date_range("2000-01-01", periods=ntime, freq="D")
+    coords = {"time": time, "lat": np.linspace(40, 50, ny), "lon": np.arange(nx)}
+    a = rng.standard_normal((ntime, ny, nx))
+    a[:, 0, 0] = np.nan  # missing point
+    a[:, 0, 1] = 3.0  # constant (zero-power) point
+    b = 0.7 * a[None] + rng.standard_normal((nmem, ntime, ny, nx))
+    x0 = xr.Dataset({"pr": (("time", "lat", "lon"), a)}, coords=coords)
+    x1 = xr.Dataset(
+        {"pr": (("member", "time", "lat", "lon"), b)},
+        coords={**coords, "member": [f"m{i}" for i in range(nmem)]},
+    )
+    return x0, x1
+
+
+@pytest.mark.parametrize("detrend", ["constant", "linear", False])
+@pytest.mark.parametrize("nperseg,noverlap", [(32, None), (50, 10), (31, 0)])
+def test_temporal_coherence_matches_scipy(
+    detrend: str | bool, nperseg: int, noverlap: int | None
+) -> None:
+    """Per-point coherence equals scipy.signal.coherence on every series."""
+    from scipy.signal import coherence
+
+    from ml_evaluation.evaluation.diagnostics import temporal_coherence
+
+    x0, x1 = _coherence_pair()
+    out = temporal_coherence(
+        x0,
+        x1,
+        var="pr",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        detrend=detrend,
+        fs=2.0,
+        aggregate=False,
+    )["pr"]
+    assert out.dims == ("member", "lat", "lon", "frequency")
+
+    a = x0["pr"].transpose("lat", "lon", "time").values[None]
+    b = x1["pr"].transpose("member", "lat", "lon", "time").values
+    a = np.broadcast_to(a, b.shape)
+    if detrend == "linear":  # scipy.signal.detrend raises on NaN
+        a, b = np.nan_to_num(a), np.nan_to_num(b)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f, ref = coherence(
+            a, b, fs=2.0, nperseg=nperseg, noverlap=noverlap, detrend=detrend
+        )
+    np.testing.assert_allclose(out["frequency"].values, f)
+    # Compare away from the missing point (scipy's linear detrend can't take
+    # NaN) and, unless mean-removed, the constant point (its spectrum is pure
+    # rounding noise there: 0/0 vs tiny/tiny depends on the FFT).
+    keep = np.ones(out.shape[1:3], dtype=bool)
+    keep[0, 0] = False
+    keep[0, 1] = detrend == "constant"
+    np.testing.assert_allclose(
+        out.values[:, keep], np.clip(ref, 0, 1)[:, keep], atol=1e-12
+    )
+    assert np.isnan(out.values[:, 0, 0]).all()  # missing point
+    if detrend == "constant":
+        assert np.isnan(out.values[:, 0, 1]).all()  # zero-power point
+
+
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_temporal_coherence_dask_matches_numpy(aggregate: bool) -> None:
+    """The lazy path (time chunked on input) matches the in-memory one."""
+    pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import temporal_coherence
+
+    x0, x1 = _coherence_pair()
+    kw: dict[str, Any] = dict(var="pr", nperseg=40, aggregate=aggregate)
+    ref = temporal_coherence(x0, x1, **kw)
+    out = temporal_coherence(
+        x0.chunk(time=30, lat=2), x1.chunk(time=50, member=1, lon=2), **kw
+    )
+    assert out["pr"].chunks is not None  # still lazy
+    xr.testing.assert_allclose(out.compute(), ref)
+
+
+def test_temporal_coherence_paired_members_dask() -> None:
+    """x0 and x1 sharing a member dim are paired, also on the lazy path."""
+    pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import temporal_coherence
+
+    x0, x1 = _coherence_pair()
+    x0 = x1.isel(member=[2, 0, 1]).assign_coords(member=x1["member"])
+    ref = temporal_coherence(x0, x1, var="pr", nperseg=40, aggregate=False)
+    out = temporal_coherence(
+        x0.chunk(time=25),
+        x1.chunk(member=1, lat=3),
+        var="pr",
+        nperseg=40,
+        aggregate=False,
+    )
+    xr.testing.assert_allclose(out.compute(), ref)
+
+
+def test_temporal_coherence_dask_2d_latlon_coords() -> None:
+    """2-D lat/lon coords chunked differently from the data are accepted."""
+    dask = pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import temporal_coherence
+
+    x0, x1 = _coherence_pair(ntime=400, nmem=1, ny=64, nx=64)
+    x1 = x1.isel(member=0, drop=True)
+    # Rotated-pole layout: 1-D rlat/rlon dims with 2-D lat/lon coordinates
+    lat2d, lon2d = np.meshgrid(x0["lat"].values, x0["lon"].values, indexing="ij")
+    x0, x1 = (
+        ds.rename(lat="rlat", lon="rlon").assign_coords(
+            lat=(("rlat", "rlon"), lat2d), lon=(("rlat", "rlon"), lon2d)
+        )
+        for ds in (x0, x1)
+    )
+    kw: dict[str, Any] = dict(var="pr", nperseg=40, aggregate=False)
+    ref = temporal_coherence(x0, x1, **kw)
+    with dask.config.set({"array.chunk-size": "1MiB"}):
+        # "auto" splits the data but leaves the small 2-D coords whole
+        x0, x1 = x0.chunk("auto"), x1.chunk("auto")
+        with pytest.raises(ValueError, match="inconsistent chunks"):
+            _ = x1["pr"].chunksizes
+        out = temporal_coherence(x0, x1, **kw)
+    xr.testing.assert_allclose(out.compute(), ref)
+
+
+def test_chunk_for_welch_layout() -> None:
+    """Time and member are single chunks; x0 reuses x1's spatial chunks."""
+    dask = pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import _chunk_for_welch
+
+    x0, x1 = _coherence_pair(ntime=400, nmem=4, ny=64, nx=64)
+    with dask.config.set({"array.chunk-size": "8MiB"}):
+        a, b = _chunk_for_welch(
+            x0["pr"].chunk(time=10), x1["pr"].chunk(time=10), "time", {"member"}
+        )
+    assert len(a.chunksizes["time"]) == 1
+    assert len(b.chunksizes["time"]) == 1
+    assert len(b.chunksizes["member"]) == 1
+    for d in ("lat", "lon"):
+        assert a.chunksizes[d] == b.chunksizes[d]
+    # Chunk budget is a fraction of array.chunk-size (8 MiB / 8 = 1 MiB)
+    assert b.data.chunksize and np.prod(b.data.chunksize) * 8 <= 1 << 20
+
+
+# ---------------------------------------------------------------------------
+# temporal_psd
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("detrend", ["constant", "linear", False])
+@pytest.mark.parametrize(
+    "nperseg,noverlap,window",
+    [(32, None, "hann"), (51, 10, "hamming"), (300, 0, "boxcar")],
+)
+def test_temporal_psd_matches_scipy(
+    detrend: str | bool, nperseg: int, noverlap: int | None, window: str
+) -> None:
+    """Per-point spectra equal scipy.signal.welch (odd/even nperseg, clipping)."""
+    from scipy.signal import welch
+
+    from ml_evaluation.evaluation.diagnostics import temporal_psd
+
+    x0, x1 = _coherence_pair()
+    kw: dict[str, Any] = dict(
+        nperseg=nperseg, noverlap=noverlap, window=window, detrend=detrend
+    )
+    ctx = (
+        pytest.warns(UserWarning, match="nperseg")
+        if nperseg > x0.sizes["time"]
+        else warnings.catch_warnings()
+    )
+    with ctx:
+        out0, out1 = temporal_psd(x0, x1, var="pr", fs=2.0, spatial_mean=False, **kw)
+    for out, ds in ((out0, x0), (out1, x1)):
+        da = out["pr"]
+        assert da.dims[-1] == "frequency"
+        arr = ds["pr"].transpose(*da.dims[:-1], "time").values
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            f, ref = welch(np.nan_to_num(arr), fs=2.0, **kw)
+        np.testing.assert_allclose(da["frequency"].values, f)
+        keep = np.ones(da.shape[:-1], dtype=bool)
+        keep[..., 0, 0] = False  # missing point (scipy linear detrend can't take NaN)
+        np.testing.assert_allclose(da.values[keep], ref[keep], rtol=1e-10, atol=1e-14)
+        assert np.isnan(da.values[..., 0, 0, :]).all()
+
+
+@pytest.mark.parametrize("spatial_mean", [False, True])
+@pytest.mark.parametrize("norm_psd", [False, True])
+def test_temporal_psd_dask_matches_numpy(spatial_mean: bool, norm_psd: bool) -> None:
+    """The lazy path (time chunked on input) matches the in-memory one."""
+    pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import temporal_psd
+
+    x0, x1 = _coherence_pair()
+    kw: dict[str, Any] = dict(
+        var="pr", nperseg=40, spatial_mean=spatial_mean, norm_psd=norm_psd
+    )
+    ref0, ref1 = temporal_psd(x0, x1, **kw)
+    out0, out1 = temporal_psd(
+        x0.chunk(time=30, lat=2), x1.chunk(time=50, member=1), **kw
+    )
+    assert out1["pr"].chunks is not None  # still lazy
+    xr.testing.assert_allclose(out0.compute(), ref0)
+    xr.testing.assert_allclose(out1.compute(), ref1)
+
+
+def test_welch_chunk_layout() -> None:
+    """Whole dims are single chunks; others fit array.chunk-size // mem_factor."""
+    dask = pytest.importorskip("dask")
+    from ml_evaluation.evaluation.diagnostics import _welch_chunk
+
+    _, x1 = _coherence_pair(ntime=400, nmem=4, ny=64, nx=64)
+    with dask.config.set({"array.chunk-size": "16MiB"}):
+        out = _welch_chunk(x1["pr"].chunk(time=10), {"time"}, mem_factor=4)
+    assert len(out.chunksizes["time"]) == 1
+    assert np.prod(out.data.chunksize) * 8 <= 4 << 20
+
+
+def _crps_pair(
+    nmem: int = 6, dtype: type[np.floating] = np.float64
+) -> tuple[xr.Dataset, xr.Dataset]:
+    """Reference and ensemble prediction of random temperature-like values."""
+    rng = np.random.default_rng(0)
+    dims = ("member", "time", "lat", "lon")
+    coords = {"time": pd.date_range("2000-01-01", periods=8, freq="D")}
+    y = rng.normal(280.0, 5.0, size=(8, 3, 4)).astype(dtype)
+    x = rng.normal(280.0, 5.0, size=(nmem, 8, 3, 4)).astype(dtype)
+    return (
+        xr.Dataset({"tas": (dims[1:], y)}, coords=coords),
+        xr.Dataset({"tas": (dims, x)}, coords=coords),
+    )
+
+
+def _crps_pairwise(y: np.ndarray, x: np.ndarray, fair: bool) -> np.ndarray:
+    """CRPS from its definition, looping over the valid members of each point."""
+    out = np.full(y.shape, np.nan)
+    for idx in np.ndindex(y.shape):
+        ens = x[(slice(None), *idx)]
+        ens = ens[~np.isnan(ens)]
+        m = ens.size
+        if m == 0:
+            continue
+        npairs = m * (m - 1) if fair and m > 1 else m * m
+        pairs = np.abs(ens[:, None] - ens[None, :]).sum() / npairs
+        out[idx] = np.abs(ens - y[idx]).mean() - 0.5 * pairs
+    return out
+
+
+@pytest.mark.parametrize("fair_est", [True, False])
+@pytest.mark.parametrize("nmem", [1, 2, 7])
+def test_crps_matches_pairwise_definition(nmem: int, fair_est: bool) -> None:
+    """The sorted form of the spread equals the explicit pairwise one."""
+    x0, x1 = _crps_pair(nmem)
+    out = crps_xr(x0, x1, "tas", fair_est=fair_est)["tas"]
+    ref = _crps_pairwise(x0["tas"].values, x1["tas"].values, fair_est)
+    assert out.dims == x0["tas"].dims
+    np.testing.assert_allclose(out.values, ref, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("fair_est", [True, False])
+def test_crps_ignores_nan_members(fair_est: bool) -> None:
+    """The member count is taken per point, down to one and zero valid members."""
+    x0, x1 = _crps_pair(6)
+    x = x1["tas"].values
+    x[4:, 0] = np.nan  # two members missing
+    x[[0, 3], 1, 0] = np.nan  # missing members need not be the last ones
+    x[1:, 2, 0, 0] = np.nan  # one valid member
+    x[:, 3, 0, 0] = np.nan  # no valid member
+
+    out = crps_xr(x0, x1, "tas", fair_est=fair_est)["tas"]
+    ref = _crps_pairwise(x0["tas"].values, x, fair_est)
+    np.testing.assert_allclose(out.values, ref, rtol=1e-10, atol=1e-12)
+    assert np.isnan(out.values[3, 0, 0])
+    assert np.isnan(out.values).sum() == 1
+
+    # Same score as dropping the missing members altogether
+    dropped = crps_xr(x0, x1.isel(member=slice(0, 4)), "tas", fair_est=fair_est)
+    np.testing.assert_allclose(out.values[0], dropped["tas"].values[0], rtol=1e-10)
+
+
+def test_crps_dask_matches_numpy() -> None:
+    """Members split over chunks give the in-memory result, lazily."""
+    pytest.importorskip("dask")
+    x0, x1 = _crps_pair(6)
+    x1["tas"][2, 0] = np.nan
+    ref = crps_xr(x0, x1, "tas", dim="time")
+    out = crps_xr(x0.chunk(time=3), x1.chunk(member=2, time=5), "tas", dim="time")
+    assert out["tas"].chunks is not None  # still lazy
+    xr.testing.assert_allclose(out.compute(), ref, rtol=1e-10)
+
+
+def test_crps_float32() -> None:
+    """Single precision input keeps its dtype and stays accurate."""
+    x0, x1 = _crps_pair(20, dtype=np.float32)
+    out = crps_xr(x0, x1, "tas")["tas"]
+    ref = _crps_pairwise(
+        x0["tas"].values.astype(float), x1["tas"].values.astype(float), True
+    )
+    assert out.dtype == np.float32
+    np.testing.assert_allclose(out.values, ref, atol=1e-4)
+
+
+def test_crps_requires_member_dim() -> None:
+    """Without an ensemble dimension the CRPS is undefined."""
+    x0, x1 = _crps_pair(2)
+    with pytest.raises(ValueError, match="member dimension"):
+        crps_xr(x0, x1.isel(member=0), "tas")
+
+
+_ALL_DISTANCES = ("wd", "wdh", "fcss", "pss", "lhd", "jsd", "alhd")
+
+
+def _pdf_pair(chunked: bool) -> tuple[xr.Dataset, xr.Dataset]:
+    """Target and 3-member prediction, with a NaN point in both."""
+    rng = np.random.default_rng(0)
+    a0 = rng.gamma(0.6, 5.0, (400, 3, 4)).astype("f4")
+    a1 = rng.gamma(0.7, 5.0, (3, 400, 3, 4)).astype("f4")
+    a0[:, 0, 0] = a1[:, :, 0, 0] = np.nan
+    time = pd.date_range("2000-01-01", periods=400)
+    dims = ("time", "lat", "lon")
+    x0 = xr.Dataset({"pr": (dims, a0)}, coords={"time": time})
+    x1 = xr.Dataset({"pr": (("member", *dims), a1)}, coords={"time": time})
+    if chunked:
+        return x0.chunk(time=90, lat=2), x1.chunk(time=150, member=1)
+    return x0, x1
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("dim", [("time",), ("time", "lat", "lon", "member")])
+@pytest.mark.filterwarnings("ignore")
+def test_calc_pdf_metrics_xr_matches_single_metrics(
+    dim: tuple[str, ...], chunked: bool
+) -> None:
+    """One shared-histogram call equals one call per metric, NumPy or Dask."""
+    x0, x1 = _pdf_pair(chunked)
+    kw: dict[str, Any] = dict(
+        var="pr", dim=dim, season="DJF", member_name="member", nbins=15, min_freq=2
+    )
+    names = _ALL_DISTANCES if len(dim) == 1 else _ALL_DISTANCES[1:]
+    result = calc_pdf_metrics_xr(x0, x1, typedistances=names, **kw)
+    x0_np, x1_np = _pdf_pair(False)
+    assert list(result) == list(names)
+    for name in names:
+        expected = calc_pdf_metric_xr(x0_np, x1_np, typedistance=name, **kw)
+        xr.testing.assert_allclose(result[name].compute(), expected)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("dim", [("time", "lat", "lon"), None])
+def test_calc_flat_pdf_xr_matches_separate_calls(
+    dim: tuple[str, ...] | None, chunked: bool
+) -> None:
+    """One-pass scores (per member, or pooled) and histograms equal separate calls."""
+    x0, x1 = _pdf_pair(chunked)
+    names = _ALL_DISTANCES[1:]
+    kw: dict[str, Any] = dict(var="pr", season="DJF", nbins=15)
+    metrics, hist = calc_flat_pdf_xr(
+        x0, x1, typedistances=names, dim=dim, member_name="member", **kw
+    )
+    for name in names:
+        expected = calc_pdf_metric_xr(
+            x0, x1, typedistance=name, dim=dim, member_name="member", **kw
+        )
+        assert expected["pr"].dims == (("member",) if dim else ())
+        xr.testing.assert_allclose(metrics[name], expected.compute())
+    for res, exp in zip(hist, calc_histdata_xr(x0, x1, **kw)):
+        xr.testing.assert_identical(res, exp)
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        calc_flat_pdf_xr(x0, x1, typedistances=names, **kw)
+
+
+@pytest.mark.parametrize("var", ["pr", "tasmax"])
+def test_monthly_cycle_is_lazy_and_matches_numpy(var: str) -> None:
+    """The monthly cycle triggers no Dask compute and equals the NumPy result."""
+    import dask
+
+    from ml_evaluation.evaluation import signal
+
+    rng = np.random.default_rng(0)
+    time = pd.date_range("2000-01-01", "2001-12-31")
+    ds = xr.Dataset(
+        {var: (("time", "lat", "lon"), rng.gamma(0.6, 5.0, (len(time), 3, 4)))},
+        coords={"time": time, "lat": np.arange(3.0), "lon": np.arange(4.0)},
+    )
+
+    def _no_compute(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("computed eagerly")
+
+    specs = signal.build_index_specs()
+    for key in signal.signal_index_keys(var):
+        with dask.config.set(scheduler=_no_compute):
+            lazy = signal._monthly_cycle(ds.chunk(time=100), var, specs[key])
+        assert lazy.chunks is not None
+        expected = signal._monthly_cycle(ds, var, specs[key])
+        assert expected.dims == ("month",) and set(expected.coords) == {"month"}
+        xr.testing.assert_allclose(lazy.compute(), expected)
