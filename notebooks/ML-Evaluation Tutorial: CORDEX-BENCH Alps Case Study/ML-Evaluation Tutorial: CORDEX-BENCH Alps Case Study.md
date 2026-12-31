@@ -157,7 +157,7 @@ ______________________________________________________________________
 | **`multivar`** | `--x0`, `--x1`<br>`--var`, `--var2` | Bias of the Pearson and Spearman correlation between two predicted variables | `metrics_mv_field` |
 | **`prob`** | `--x0` truth<br>`--x1` ensemble prediction<br>`--var` | CRPS, Brier score for the > P50 event, spread–error ratio (the last only when the prediction has ≥ 2 members) | `metrics_prob_field`<br>`metrics_prob_float` |
 
-Options shared by every track: `--output` (directory, file prefix, or an explicit `.zarr` path), `--season` (`DJF`/`MAM`/`JJA`/`SON` or a month name; omit for whole-year), `--use-dask` (parallel, out-of-core), and `--member-num` (every track except `prob`, which needs the full ensemble — it takes `--n-members` instead, see [§4.5](#45-probabilistic-skill-ml-eval-prob)).
+Options shared by every track: `--output` (directory, file prefix, or an explicit `.zarr` path), `--season` (`DJF`/`MAM`/`JJA`/`SON` or a month name; omit for whole-year), `--use-dask` (parallel, out-of-core; on by default, pass `False` to disable), and `--member-num` (every track except `prob`, which needs the full ensemble — it takes `--n-members` instead, see [§4.5](#45-probabilistic-skill-ml-eval-prob)).
 
 Inside every store the metrics are stacked as a single `value` variable indexed by a **`diagnostic`** coordinate, so a metric is selected with `ds["value"].sel(diagnostic="<name>")`. Stores are split by *shape*: `_field` are maps, `_series` are time axes, `_float` are domain scalars, `_hist` are histograms, `_psd` are spectra.
 
@@ -240,8 +240,7 @@ ml-eval slow \
     --x0 $SIM/RCM/outputs/predictions/CNRM-ALADIN63_CNRM-CM5_2041-2060.nc \
     --x1 $SIM/RESDIFF/outputs/predictions/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060.nc \
     --var pr \
-    --output $SIM/RESDIFF/outputs/evaluation/RESDIFF500/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/annual/pr \
-    --use-dask
+    --output $SIM/RESDIFF/outputs/evaluation/RESDIFF500/RESDIFF500_CNRM-ALADIN63_CNRM-CM5_UPS-CNRM-ALADIN63-CNRM-CM5_2041-2060/annual/pr
 ```
 
 Write the output to the **same leaf directory** as the `fast` call for that prediction and variable: the per-variable scorecard reads fast- and slow-track columns from one directory.
