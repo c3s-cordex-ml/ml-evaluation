@@ -12,7 +12,7 @@ This repository is structured as a standard Python package with self-contained e
   - `io.py` - Dataset loading and Zarr/NetCDF/JSON-writing utilities (with automatic `.sig` generation for Zarr/NetCDF outputs), plus default Dask cluster parameters.
   - `metadata.py` - CF-1.8 metadata catalog and attribute injection (`apply_cf_metadata`) for variables, coordinates, and derived diagnostics.
   - `signature.py` - Deterministic streaming `HMAC-SHA256` signing (`sign_artifact`) and verification (`verify_artifact_signature`) for generated Zarr stores and NetCDF files.
-  - `transformations.py` - Dimension alignment and threshold/unit conversion helpers shared across CLI workflows, including `canonicalize_units` (pr to mm/day, temperature to K).
+  - `transformations.py` - Dimension alignment and threshold/unit conversion helpers shared across CLI workflows, including `canonicalize_units` (e.g. pr to mm/day, temperature to K, psl to Pa).
   - `evaluation/` - Core and extended evaluation indices and diagnostics.
     - `indices.py` - Standard evaluation indices (e.g., mean, quantiles, extremes, spells, wet/dry day frequency).
     - `diagnostics.py` - Standard performance diagnostics comparing predictions and reference data (e.g., bias, RMSE, correlation, PSD/RALSD, temporal PSD/coherence, PDF distances, CRPS, Brier score, SAL, SFSS).
@@ -162,7 +162,7 @@ ______________________________________________________________________
 
 The repository provides a `ml-eval` CLI executable through `click`. It supports several workflows that partition the diagnostics for ease of computation as summarised below. The diagnostics are applied to input NetCDF datasets (ground truth and prediction) that are assumed to contain a number of different variables. Most workflows write consolidated Zarr stores annotated with CF-1.8 metadata (`Conventions = "CF-1.8"`), with `benchmark` writing a JSON file and `cdquantiles` writing NetCDF threshold files.
 
-Every workflow first converts the data to common units: precipitation (`pr`) to mm/day, and temperature (`tas`, `tasmax`, `tasmin`, or any variable labelled in degC) to K. All outputs, including threshold files, are in these units. The `units` attribute decides the conversion. If a recognised label does not seem to match the values (for example a precipitation flux label on values above 1), a warning is printed, but the label is still used. A missing or unrecognised label is inferred from the values, also with a warning. Threshold files are converted by their label only.
+Every workflow first converts the data to common units: precipitation (`pr`) to mm/day, temperature (`tas`, `tasmax`, `tasmin`, or any other variable labelled in degC) to K, wind (`uas`, `vas`, `sfcWind`) to m s-1, sea level pressure (`psl`) to Pa, relative humidity (`hurs`) to %, and radiation (`rsds`, `rlds`) to W m-2 (J m-2 and MJ m-2 are taken as daily totals). Other variables are left as they are. All outputs, including threshold files, are in these units. The `units` attribute decides the conversion. If a recognised label does not seem to match the values (for example a precipitation flux label on values above 1), a warning is printed, but the label is still used. A missing or unrecognised label is inferred from the values, also with a warning; wind units cannot be inferred this way, so m s-1 is assumed. Threshold files are converted by their label only.
 
 ### 1. Fast-Track Workflow (`fast`)
 

@@ -53,13 +53,16 @@ from ml_evaluation.transformations import (
     spatial_dims,
     spatial_dims_present,
     ensure_member_coords,
+    humidity_upper_bound,
 )
 
 BENCHMARK_MEMBER_SEED = 42
 
 _MSG_USING_DASK: str = "Using dask"
 _MSG_COMBINING_SAVING: str = "Combining and saving metrics..."
-_NON_NEGATIVE_VARS: frozenset[str] = frozenset({"pr", "hurs", "rlds", "rsds"})
+_NON_NEGATIVE_VARS: frozenset[str] = frozenset(
+    {"pr", "hurs", "rlds", "rsds", "sfcWind"}
+)
 
 
 def _get_output_path(base: str, default_name: str) -> str:
@@ -212,7 +215,7 @@ def _canonicalize_pair(
     var_names: tuple[str, ...],
 ) -> tuple[xr.Dataset, xr.Dataset]:
     """
-    Convert x0 and x1 alike to canonical units: pr in mm/day, temperature in K.
+    Convert x0 and x1 alike to canonical units, e.g. pr in mm/day, psl in Pa.
 
     Each variable of each dataset goes through :func:`canonicalize_units`: a
     recognised ``units`` label is trusted (with a warning if the data's
@@ -277,7 +280,10 @@ def _clip_physical_bounds(
     label: str = "pred",
 ) -> None:
     """
-    Clip physically bounded variables to valid non-negative or ``<= 100`` ranges.
+    Clip physically bounded variables to be non-negative, and humidity to saturation.
+
+    Saturation is 100, or 1 if ``hurs`` is stored as a 0-1 fraction: some
+    commands clip before the units are converted.
 
     Parameters
     ----------
@@ -296,11 +302,15 @@ def _clip_physical_bounds(
         if var_name in _NON_NEGATIVE_VARS and ds[var_name].min() < 0:
             click.echo(f"WARNING: {label} {var_name} has neg values: clip to min 0.0")
             ds[var_name] = ds[var_name].clip(min=0.0)
-        if var_name == "hurs" and ds[var_name].max() > 100:
-            click.echo(
-                f"WARNING: {label} {var_name} has values > 100: clip to max 100.0"
-            )
-            ds[var_name] = ds[var_name].clip(max=100.0)
+        if var_name == "hurs":
+            max_value = float(ds[var_name].max())
+            upper = humidity_upper_bound(ds[var_name].attrs.get("units"), max_value)
+            if max_value > upper:
+                click.echo(
+                    f"WARNING: {label} {var_name} has values > {upper:g}: "
+                    f"clip to max {upper}"
+                )
+                ds[var_name] = ds[var_name].clip(max=upper)
 
 
 def _load_and_prepare_univariate_pair(
@@ -340,6 +350,7 @@ def _load_and_prepare_univariate_pair(
     click.echo(f"Loading prediction: {x1}")
     x1_ds = load_dataset(x1, chunks=chunks)[[var]]
 
+    _clip_physical_bounds(x0_ds, (var,), label="ref")
     _clip_physical_bounds(x1_ds, (var,))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
@@ -1502,6 +1513,7 @@ def benchmark(
 
     x0_ds, x1_ds = _canonicalize_pair(x0_ds, x1_ds, (var,))
 
+    _clip_physical_bounds(x0_ds, (var,), label="ref")
     _clip_physical_bounds(x1_ds, (var,))
 
     # Ensemble mean and single member. The same in deterministic models
@@ -2512,6 +2524,7 @@ def multivar(
     x0_ds = x0_ds[[var, var2]]
     x1_ds = x1_ds[[var, var2]]
 
+    _clip_physical_bounds(x0_ds, (var, var2), label="ref")
     _clip_physical_bounds(x1_ds, (var, var2))
 
     x0_ds, x1_ds, member_dim = align_dims(x0_ds, x1_ds, member=member_num)
@@ -3026,6 +3039,8 @@ def cdquantiles(
     x0_ds = load_dataset(x0, chunks="auto" if use_dask else None)
 
     x0_ds = canonicalize_units(x0_ds[[var]], var, name=f"x0 {var}")
+    # As in the commands the thresholds are applied in
+    _clip_physical_bounds(x0_ds, (var,), label="x0")
 
     if isinstance(member_dim, str):
         # Over-ride member dimension to be called "member"
