@@ -941,6 +941,38 @@ def _resolve_event_condition(
     return _RELATION_OPS[relation](da[var], threshold_new)
 
 
+def _valid_event_days(
+    da: xr.Dataset, var: str, threshold: xr.Dataset | int | float
+) -> xr.Dataset | xr.DataArray:
+    """
+    Mask of the days on which both the data and the threshold are available.
+
+    Parameters
+    ----------
+    da : xr.Dataset
+        Filtered daily dataset containing ``var``.
+    var : str
+        Target variable name.
+    threshold : xr.Dataset | int | float
+        Scalar or spatial/day-of-year threshold.
+
+    Returns
+    -------
+    xr.Dataset | xr.DataArray
+        Boolean mask aligned with ``da[var]``.
+    """
+    valid = da[var].notnull()
+    if not isinstance(threshold, xr.Dataset):
+        return valid
+    # Reduce to booleans before expanding days of year to the time axis
+    has_threshold = threshold.notnull()
+    if set(threshold.dims) - set(spatial_dims(da, var)):
+        has_threshold = has_threshold.sel(
+            dayofyear=threshold_dayofyear(da["time"], threshold)
+        )
+    return valid & has_threshold
+
+
 def _finalize_annual_event_output(
     result: xr.Dataset | xr.DataArray,
     var: str,
@@ -967,31 +999,34 @@ def _finalize_annual_event_output(
     return result_ds.mean("time") if cmean else result_ds
 
 
-def _mask_empty_periods(result: _XarrayT, data: xr.DataArray, freq: str) -> _XarrayT:
+def _mask_empty_periods(
+    result: _XarrayT, valid: xr.Dataset | xr.DataArray, freq: str
+) -> _XarrayT:
     """
-    Set periods with no valid input data to NaN.
+    Set periods with no valid days to NaN.
 
     Comparisons such as ``NaN > threshold`` evaluate to False, so counts and
     spell lengths computed from a boolean event condition come out as 0 for
-    masked pixels (e.g. sea in a land-only field). This restores NaN where
-    every value in the period is missing, matching ``ann_sum_wrt_array``
+    masked pixels (e.g. sea in a land-only field), and likewise where the
+    threshold is missing. This restores NaN where no day in the period has
+    both a value and a threshold, matching ``ann_sum_wrt_array``
     (``sum(min_count=1)``).
 
     Parameters
     ----------
     result : xr.Dataset or xr.DataArray
         Index resampled at ``freq``.
-    data : xr.DataArray
-        Daily input variable the index was computed from.
+    valid : xr.Dataset or xr.DataArray
+        Daily boolean mask, True where the data and the threshold are available.
     freq : str
         Resampling frequency used to compute ``result``.
 
     Returns
     -------
     xr.Dataset or xr.DataArray
-        ``result`` with NaN where ``data`` has no valid value in the period.
+        ``result`` with NaN where ``valid`` is never True in the period.
     """
-    n_valid = data.resample(time=freq).count("time")
+    n_valid = valid.resample(time=freq).sum("time")
     return result.where(n_valid > 0)
 
 
@@ -1032,7 +1067,8 @@ def ann_freq_wrt_array(
     Returns
     -------
     xr.Dataset
-        Annual count of event days (or mean thereof).
+        Annual count of event days (or mean thereof). NaN where the data or
+        the threshold is entirely missing.
 
     Raises
     ------
@@ -1042,10 +1078,11 @@ def ann_freq_wrt_array(
     x_filtered = filter_by_monthseason(x, season)
     da = x_filtered[[var]]
     econdition = _resolve_event_condition(da, var, threshold, relation)
+    valid = _valid_event_days(da, var, threshold)
 
     freq = _FREQ_DJF if season == "DJF" else "1YE"
     ann_freq = _mask_empty_periods(
-        econdition.resample(time=freq).sum("time"), da[var], freq
+        econdition.resample(time=freq).sum("time"), valid, freq
     )
     if season == "DJF":
         ann_freq = _drop_nonfull_djf(ann_freq, da, drop_nonfull)
@@ -1091,7 +1128,8 @@ def ann_maxspell_wrt_array(
     Returns
     -------
     xr.Dataset
-        Annual max spell length of event days (or mean thereof).
+        Annual max spell length of event days (or mean thereof). NaN where the
+        data or the threshold is entirely missing.
 
     Raises
     ------
@@ -1101,9 +1139,10 @@ def ann_maxspell_wrt_array(
     x_filtered = filter_by_monthseason(x, season)
     da = x_filtered[[var]]
     econdition = _resolve_event_condition(da, var, threshold, relation)
+    valid = _valid_event_days(da, var, threshold)
 
     freq = _FREQ_DJF if season == "DJF" else "1YE"
-    ann_spell = _mask_empty_periods(ann_max_spell(econdition, freq=freq), da[var], freq)
+    ann_spell = _mask_empty_periods(ann_max_spell(econdition, freq=freq), valid, freq)
     if season == "DJF":
         ann_spell = _drop_nonfull_djf(ann_spell, da, drop_nonfull)
 
@@ -1151,7 +1190,8 @@ def ann_spellfreq_wrt_array(
     -------
     xr.Dataset
         Annual count of days in spells of length >= ``min_length``
-        (or mean thereof).
+        (or mean thereof). NaN where the data or the threshold is entirely
+        missing.
 
     Raises
     ------
@@ -1164,10 +1204,11 @@ def ann_spellfreq_wrt_array(
     x_filtered = filter_by_monthseason(x, season)
     da = x_filtered[[var]]
     econdition = _resolve_event_condition(da, var, threshold, relation)
+    valid = _valid_event_days(da, var, threshold)
 
     freq = _FREQ_DJF if season == "DJF" else "1YE"
     ann_sfreq = _mask_empty_periods(
-        ann_spell_days(econdition, min_length, freq=freq), da[var], freq
+        ann_spell_days(econdition, min_length, freq=freq), valid, freq
     )
     if season == "DJF":
         ann_sfreq = _drop_nonfull_djf(ann_sfreq, da, drop_nonfull)
@@ -1314,8 +1355,8 @@ def ann_sum_wrt_array(
     -------
     xr.Dataset
         Annual total of precipitation on days with values > threshold (or mean
-        thereof). Years with no exceedances give 0; points that are entirely
-        missing remain NaN.
+        thereof). Years with no exceedances give 0; points where the data or
+        the threshold is entirely missing are NaN.
 
     Raises
     ------
@@ -1327,8 +1368,12 @@ def ann_sum_wrt_array(
     da = x_filtered[var]
     threshold_new = _resolve_sum_threshold(x_filtered, da, var, threshold)
 
-    # Keep values above threshold, 0 elsewhere, NaN where input is missing
-    exceed = xr.where(da > threshold_new, da, 0.0).where(da.notnull())
+    # Keep values above threshold, 0 elsewhere, NaN where input or threshold
+    # is missing
+    valid = da.notnull()
+    if isinstance(threshold_new, xr.DataArray):
+        valid = valid & threshold_new.notnull()
+    exceed = xr.where(da > threshold_new, da, 0.0).where(valid)
     # Drop dayofyear coord picked up from a day-of-year threshold
     exceed = exceed.drop_vars("dayofyear", errors="ignore")
 

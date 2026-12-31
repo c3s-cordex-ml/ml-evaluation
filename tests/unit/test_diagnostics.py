@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 import pytest
+from scipy.stats import wasserstein_distance
 from ml_evaluation.evaluation import indices
 from ml_evaluation.evaluation.diagnostics import (
     bias_index,
@@ -313,6 +314,139 @@ def test_calc_pdf_metric_nparray_wdh_all_nan_pixel() -> None:
     valid = np.ones((3, 4), dtype=bool)
     valid[0, 0] = valid[1, 1] = False
     assert np.all(np.isfinite(res[valid]))
+
+
+@pytest.mark.parametrize("prediction_fill", [np.nan, 1e6])
+def test_pdf_wdh_no_counts_gives_nan(prediction_fill: float) -> None:
+    """
+    'wdh' over all axes used to crash if an array had no values inside the bins,
+    i.e. is fully missing or lies outside the target's range.
+    """
+    arr0 = np.random.default_rng(0).normal(size=(50, 3, 4))
+    arr1 = np.full_like(arr0, prediction_fill)
+
+    res = calc_pdf_metric_nparray(arr0, arr1, typedistance="wdh", axis=None, nbins=20)
+    assert np.isnan(res)
+
+    dims = ("time", "lat", "lon")
+    x0, x1 = (xr.Dataset({"tas": (dims, a)}) for a in (arr0, arr1))
+    assert np.isnan(calc_pdf_metric_xr(x0, x1, "tas", typedistance="wdh")["tas"])
+
+
+@pytest.mark.parametrize("bin_target_only", [True, False])
+def test_calc_pdf_metric_nparray_single_nan(bin_target_only: bool) -> None:
+    """A single NaN is ignored, instead of making all bin edges NaN."""
+    rng = np.random.default_rng(0)
+    arr0 = rng.normal(size=200)
+    arr1 = rng.normal(0.5, size=200)
+    kwargs: dict[str, Any] = dict(
+        axis=None, nbins=20, bin_target_only=bin_target_only, typedistance="pss"
+    )
+    expected = calc_pdf_metric_nparray(arr0, arr1, **kwargs)
+
+    res = calc_pdf_metric_nparray(
+        np.append(arr0, np.nan), np.append(arr1, np.nan), **kwargs
+    )
+
+    assert np.isfinite(res)
+    np.testing.assert_allclose(res, expected)
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+@pytest.mark.parametrize("bin_target_only", [True, False])
+def test_calc_histdata_xr_single_nan(bin_target_only: bool, use_dask: bool) -> None:
+    """Histograms and bin edges are those of the valid values only."""
+    rng = np.random.default_rng(0)
+    arr0 = rng.normal(size=200)
+    arr1 = rng.normal(0.5, size=200)
+
+    def ds(a: np.ndarray) -> xr.Dataset:
+        out = xr.Dataset({"tas": ("time", a)})
+        return out.chunk(time=50) if use_dask else out
+
+    kwargs: dict[str, Any] = dict(nbins=20, bin_target_only=bin_target_only)
+    expected = calc_histdata_xr(ds(arr0), ds(arr1), "tas", **kwargs)
+    result = calc_histdata_xr(
+        ds(np.append(arr0, np.nan)), ds(np.append(arr1, np.nan)), "tas", **kwargs
+    )
+
+    assert np.isfinite(result[2]["tas"]).all()
+    for res, exp in zip(result, expected):
+        xr.testing.assert_allclose(res, exp)
+
+
+@pytest.mark.parametrize("min_fac", [None, 0.1, "min"])
+def test_compute_sal_partly_masked_field(min_fac: Any) -> None:
+    """Masked rows are ignored: same scores as for the field without them."""
+    from ml_evaluation.evaluation.diagnostics import compute_sal
+
+    rng = np.random.default_rng(0)
+    target = rng.gamma(0.5, 4.0, (20, 25))
+    prediction = rng.gamma(0.5, 4.0, (20, 25))
+    expected, _, _ = compute_sal(prediction[4:], target[4:], minFac=min_fac)
+
+    target[:4] = np.nan
+    prediction[:4] = np.nan
+    result, _, _ = compute_sal(prediction, target, minFac=min_fac)
+
+    for name in ("sal_s", "sal_a", "sal_targ_num", "sal_pred_num"):
+        assert np.isfinite(result[name])
+        np.testing.assert_allclose(result[name], expected[name])
+    # Distances are the same, but scaled by the diagonal of the whole field
+    scale = np.hypot(16, 25) / np.hypot(20, 25)
+    for name in ("sal_l", "sal_l1", "sal_l2"):
+        assert np.isfinite(result[name])
+        np.testing.assert_allclose(result[name], expected[name] * scale)
+
+
+def test_wd_ignores_missing_values() -> None:
+    """'wd' drops the NaNs of each array, on every code path, like 'wdh'."""
+    rng = np.random.default_rng(0)
+    arr0 = rng.normal(size=(50, 1, 3))
+    arr1 = rng.normal(0.5, size=(50, 1, 3))
+    arr0[:5, 0, 0] = np.nan  # gaps at different times in the two arrays
+    arr1[10:12, 0, 0] = np.nan
+    arr1[:, 0, 1] = np.nan  # fully masked in prediction only
+
+    def valid(a: np.ndarray) -> np.ndarray:
+        return a[~np.isnan(a)]
+
+    expected = np.array(
+        [
+            [
+                wasserstein_distance(arr0[5:, 0, 0], valid(arr1[:, 0, 0])),
+                np.nan,
+                wasserstein_distance(arr0[:, 0, 2], arr1[:, 0, 2]),
+            ]
+        ]
+    )
+    expected_flat = wasserstein_distance(valid(arr0), valid(arr1))
+
+    res = calc_pdf_metric_nparray(arr0, arr1, typedistance="wd", axis=0)
+    np.testing.assert_allclose(res, expected)
+    res = calc_pdf_metric_nparray(arr0, arr1, typedistance="wd", axis=None)
+    np.testing.assert_allclose(res, expected_flat)
+
+    dims = ("time", "lat", "lon")
+    x0, x1 = (xr.Dataset({"tas": (dims, a)}) for a in (arr0, arr1))
+    field = calc_pdf_metric_xr(x0, x1, "tas", dim="time", typedistance="wd")
+    np.testing.assert_allclose(field["tas"], expected)
+    flat = calc_pdf_metric_xr(x0, x1, "tas", typedistance="wd")
+    np.testing.assert_allclose(flat["tas"], expected_flat)
+
+
+@pytest.mark.parametrize("masked", ["target", "prediction"])
+def test_wd_all_missing_gives_nan(masked: str) -> None:
+    """'wd' over all axes is NaN, without crashing, if an array is all NaN."""
+    arr0 = np.random.default_rng(0).normal(size=(20, 2, 2))
+    arr1 = arr0 + 1.0
+    {"target": arr0, "prediction": arr1}[masked][:] = np.nan
+    bins = np.linspace(-3, 3, 11)
+
+    res = calc_pdf_metric_nparray(
+        arr0, arr1, typedistance="wd", axis=None, bins_arr=bins
+    )
+    assert np.isnan(res)
 
 
 def _dry_pixel_pair() -> tuple[xr.Dataset, xr.Dataset]:
