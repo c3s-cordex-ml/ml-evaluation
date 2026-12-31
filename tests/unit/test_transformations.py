@@ -6,6 +6,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import xarray as xr
+from ml_evaluation.metadata import VARIABLE_METADATA
 from ml_evaluation.transformations import (
     CALENDAR_DAYS_PER_YEAR,
     align_calendar,
@@ -323,8 +324,120 @@ def test_canonicalize_units_celsius_label_on_any_variable() -> None:
 
 
 def test_canonicalize_units_other_variables_untouched() -> None:
-    ds = xr.Dataset({"uas": (["time"], np.array([1.0, 2.0]), {"units": "m s-1"})})
-    assert canonicalize_units(ds, "uas") is ds
+    ds = xr.Dataset({"zg500": (["time"], np.array([1.0, 2.0]), {"units": "m"})})
+    assert canonicalize_units(ds, "zg500") is ds
+
+
+def _var_ds(var: str, values: list[float], units: str | None) -> xr.Dataset:
+    attrs = {} if units is None else {"units": units}
+    return xr.Dataset({var: (["time"], np.array(values), attrs)})
+
+
+@pytest.mark.parametrize(
+    ("var", "units", "stored", "expected", "canonical"),
+    [
+        ("uas", "m s-1", [-10.0, 5.0], [-10.0, 5.0], "m s-1"),
+        ("vas", "km h-1", [-36.0, 18.0], [-10.0, 5.0], "m s-1"),
+        ("sfcWind", "knots", [0.0, 3600 / 1852], [0.0, 1.0], "m s-1"),
+        ("psl", "Pa", [99000.0, 101000.0], [99000.0, 101000.0], "Pa"),
+        ("psl", "hPa", [990.0, 1010.0], [99000.0, 101000.0], "Pa"),
+        ("psl", "mbar", [990.0, 1010.0], [99000.0, 101000.0], "Pa"),
+        ("psl", "kPa", [99.0, 101.0], [99000.0, 101000.0], "Pa"),
+        ("hurs", "%", [5.0, 80.0], [5.0, 80.0], "%"),
+        ("hurs", "1", [0.05, 0.8], [5.0, 80.0], "%"),
+        ("rsds", "W m-2", [0.0, 300.0], [0.0, 300.0], "W m-2"),
+        ("rsds", "J m-2", [0.0, 300.0 * 86400], [0.0, 300.0], "W m-2"),
+        ("rlds", "MJ m-2 day-1", [17.28, 25.92], [200.0, 300.0], "W m-2"),
+    ],
+)
+def test_canonicalize_units_labelled_other_variables(
+    var: str,
+    units: str,
+    stored: list[float],
+    expected: list[float],
+    canonical: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = canonicalize_units(_var_ds(var, stored, units), var)
+    np.testing.assert_allclose(out[var].values, expected)
+    assert out[var].attrs["units"] == canonical
+    assert "WARNING" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("var", "stored", "expected", "message"),
+    [
+        ("psl", [990.0, 1010.0], [99000.0, 101000.0], "suggests hPa"),
+        ("psl", [99.0, 101.0], [99000.0, 101000.0], "suggests kPa"),
+        ("hurs", [0.05, 1.02], [5.0, 102.0], "suggests a 0-1 fraction"),
+        ("hurs", [2.0, 15.0], [2.0, 15.0], "suggests %"),
+        ("rsds", [0.0, 300.0 * 86400], [0.0, 300.0], "suggests J m-2"),
+        # says nothing: polar winter in W m-2, or a daily MJ m-2 total
+        ("rsds", [0.0, 20.0], [0.0, 20.0], "assumed W m-2"),
+        # wind is never inferred, however large
+        ("uas", [-90.0, 70.0], [-90.0, 70.0], "assumed m s-1"),
+    ],
+)
+def test_canonicalize_units_unlabelled_other_variables(
+    var: str,
+    stored: list[float],
+    expected: list[float],
+    message: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = canonicalize_units(_var_ds(var, stored, None), var)
+    np.testing.assert_allclose(out[var].values, expected)
+    assert message in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("var", "units", "stored"),
+    [
+        ("psl", "Pa", [990.0, 1010.0]),
+        ("hurs", "%", [0.05, 0.8]),
+        ("rlds", "W m-2", [1.7e7, 2.6e7]),
+    ],
+)
+def test_canonicalize_units_suspect_label_other_variables(
+    var: str, units: str, stored: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A canonical label that does not fit the values is reported, not corrected."""
+    out = canonicalize_units(_var_ds(var, stored, units), var)
+    np.testing.assert_allclose(out[var].values, stored)
+    assert "the units label may be wrong" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("var", list(VARIABLE_METADATA))
+def test_canonical_units_match_metadata(var: str) -> None:
+    """Data are converted to the units the outputs are labelled with."""
+    if var in ("dtr", "tasmax_tasmin"):
+        pytest.skip("derived variable")
+    units = VARIABLE_METADATA[var].units
+    out = canonicalize_units(_var_ds(var, [1.0], units), var, check_values=False)
+    canonical = "mm/day" if var == "pr" else units
+    assert out[var].attrs["units"] == canonical
+    np.testing.assert_allclose(out[var].values, [1.0])
+
+
+@pytest.mark.parametrize(
+    ("units", "stored", "expected"),
+    [
+        ("%", [50.0, 104.0], [50.0, 100.0]),
+        ("1", [0.5, 1.04], [0.5, 1.0]),
+        (None, [0.5, 1.04], [0.5, 1.0]),
+        # wrong labels: % data are not flattened to 1, nor "%" overruled
+        ("1", [50.0, 90.0], [50.0, 90.0]),
+        ("%", [0.5, 1.04], [0.5, 1.04]),
+    ],
+)
+def test_clip_humidity_in_stored_units(
+    units: str | None, stored: list[float], expected: list[float]
+) -> None:
+    from ml_evaluation.cli import _clip_physical_bounds
+
+    ds = _var_ds("hurs", stored, units)
+    _clip_physical_bounds(ds, ("hurs",))
+    np.testing.assert_allclose(ds["hurs"].values, expected)
 
 
 @pytest.mark.parametrize(
@@ -724,3 +837,90 @@ def test_snap_grid_leaves_mismatched_coords() -> None:
     snapped = snap_grid(ref, other)
 
     xr.testing.assert_equal(snapped.lon, other.lon)
+
+
+@pytest.mark.parametrize(
+    ("var", "expected"),
+    [("sfcWind", [0.0, 3.0]), ("uas", [-0.5, 3.0]), ("vas", [-0.5, 3.0])],
+)
+def test_clip_negative_wind_speed_only(var: str, expected: list[float]) -> None:
+    """Wind speed cannot be negative, but the wind components can."""
+    from ml_evaluation.cli import _clip_physical_bounds
+
+    ds = _var_ds(var, [-0.5, 3.0], "m s-1")
+    _clip_physical_bounds(ds, (var,))
+    np.testing.assert_allclose(ds[var].values, expected)
+
+
+def test_reference_and_prediction_clipped_alike(
+    tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unphysical values are clipped in x0 as in x1."""
+    from ml_evaluation.cli import _load_and_prepare_univariate_pair
+
+    values = np.full((3, 2, 2), 50.0)
+    values[0], values[1] = -2.0, 104.0
+    ds = xr.Dataset(
+        {"hurs": (["time", "lat", "lon"], values, {"units": "%"})},
+        coords={
+            "time": xr.date_range("2001-01-01", periods=3),
+            "lat": [0.0, 1.0],
+            "lon": [0.0, 1.0],
+        },
+    )
+    paths = [str(tmp_path / name) for name in ("x0.nc", "x1.nc")]
+    for path in paths:
+        ds.to_netcdf(path)
+    x0, x1, *_ = _load_and_prepare_univariate_pair(
+        paths[0], paths[1], "hurs", None, False
+    )
+    for out in (x0, x1):
+        np.testing.assert_allclose(out["hurs"].values[:, 0, 0], [0.0, 100.0, 50.0])
+    printed = capsys.readouterr().out
+    assert "ref hurs has neg values" in printed
+    assert "pred hurs has neg values" in printed
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+@pytest.mark.parametrize(
+    ("var", "units", "stored", "expected"),
+    [
+        # missing values are left out of the percentage
+        (
+            "sfcWind",
+            "m s-1",
+            [-0.5, 1.0, 2.0, 3.0, np.nan],
+            ["clip to min 0.0 (25.00% of values, minimum -0.5 m s-1)"],
+        ),
+        (
+            "hurs",
+            "%",
+            [-2.0, 104.0, 102.0, 50.0],
+            [
+                "clip to min 0.0 (25.00% of values, minimum -2 %)",
+                "clip to max 100.0 (50.00% of values, maximum 104 %)",
+            ],
+        ),
+        ("pr", None, [-1e-7] + [1.0] * 19999, ["(<0.01% of values, minimum -1e-07)"]),
+        ("pr", "mm/day", [0.0, 5.0], []),
+        ("pr", "mm/day", [np.nan, np.nan], []),
+    ],
+)
+def test_clip_warning_reports_amount_and_extreme(
+    var: str,
+    units: str | None,
+    stored: list[float],
+    expected: list[str],
+    use_dask: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ml_evaluation.cli import _clip_physical_bounds
+
+    ds = _var_ds(var, stored, units)
+    if use_dask:
+        ds = ds.chunk({"time": max(2, len(stored) // 4)})
+    _clip_physical_bounds(ds, (var,))
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == len(expected)
+    for line, text in zip(lines, expected):
+        assert text in line

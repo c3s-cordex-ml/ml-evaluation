@@ -339,9 +339,40 @@ TEMP_KELVIN_UNITS: frozenset[str] = frozenset(
 TEMP_CELSIUS_UNITS: frozenset[str] = frozenset(
     {"degc", "c", "celsius", "degrees_c", "degree_c", "deg_c", "°c"}
 )
+# Labels of the other variables, lower case, by the kind of units they mean
+WIND_VARS: frozenset[str] = frozenset({"uas", "vas", "sfcWind"})
+RADIATION_VARS: frozenset[str] = frozenset({"rsds", "rlds"})
+WIND_UNIT_LABELS: dict[str, frozenset[str]] = {
+    "m/s": frozenset({"m s-1", "m/s", "m s^-1", "m.s-1", "m s**-1"}),
+    "km/h": frozenset({"km h-1", "km/h", "km h^-1", "km.h-1", "km h**-1", "km/hr"}),
+    "knots": frozenset({"kt", "kts", "knot", "knots"}),
+}
+PRESSURE_UNIT_LABELS: dict[str, frozenset[str]] = {
+    "pa": frozenset({"pa", "pascal", "pascals"}),
+    "hpa": frozenset({"hpa", "mbar", "mb", "millibar", "millibars"}),
+    "kpa": frozenset({"kpa"}),
+}
+HUMIDITY_UNIT_LABELS: dict[str, frozenset[str]] = {
+    "percent": frozenset({"%", "percent", "pct"}),
+    "fraction": frozenset({"1", "fraction", "0-1", "dimensionless"}),
+}
+# J m-2 and MJ m-2 are taken as daily totals, as "mm" is for precipitation
+RADIATION_UNIT_LABELS: dict[str, frozenset[str]] = {
+    "flux": frozenset({"w m-2", "w/m2", "w/m^2", "w m^-2", "w.m-2", "w m**-2"}),
+    "joules": frozenset(
+        {"j m-2", "j/m2", "j/m^2", "j m^-2", "j m**-2", "j m-2 day-1", "j m-2 d-1"}
+    ),
+    "megajoules": frozenset(
+        {"mj m-2", "mj/m2", "mj m**-2", "mj m-2 day-1", "mj m-2 d-1", "mj/m2/day"}
+    ),
+}
 # Canonical units every command works in
 PRECIP_CANONICAL_UNITS: str = "mm/day"
 TEMP_CANONICAL_UNITS: str = "K"
+WIND_CANONICAL_UNITS: str = "m s-1"
+PRESSURE_CANONICAL_UNITS: str = "Pa"
+HUMIDITY_CANONICAL_UNITS: str = "%"
+RADIATION_CANONICAL_UNITS: str = "W m-2"
 
 PrecipKind = Literal["flux", "daily"]
 TempKind = Literal["kelvin", "celsius"]
@@ -350,6 +381,8 @@ _KELVIN_AT_0C: float = 273.15
 # Maxima above this are taken as kelvin, below it as degC: near-surface air is
 # never as cold as 100 K, nor as hot as 100 degC.
 _TEMP_KELVIN_MIN_MAX: float = 100.0
+# Maxima of relative humidity up to this are taken as a 0-1 fraction
+_HUMIDITY_FRACTION_MAX: float = 1.5
 
 
 def _label(units: object) -> str:
@@ -412,6 +445,71 @@ def temp_kind_from_magnitude(max_value: float) -> TempKind | None:
     return "kelvin" if max_value > _TEMP_KELVIN_MIN_MAX else "celsius"
 
 
+def _kind_from_labels(
+    labels: dict[str, frozenset[str]],
+) -> Callable[[object], str | None]:
+    """Build a function returning the kind whose labels include ``units``."""
+
+    def kind_from_label(units: object) -> str | None:
+        label = _label(units)
+        return next((kind for kind, known in labels.items() if label in known), None)
+
+    return kind_from_label
+
+
+def pressure_kind_from_magnitude(max_value: float) -> str | None:
+    """
+    Guess whether sea level pressure is in Pa, hPa or kPa from its maximum.
+
+    Sea level pressure is always close to 1000 hPa, so the three are far
+    apart. A maximum near none of them says nothing, so None is returned.
+    """
+    for kind, pascals in (("pa", 1.0), ("hpa", 100.0), ("kpa", 1000.0)):
+        if 80_000.0 <= max_value * pascals <= 120_000.0:
+            return kind
+    return None
+
+
+def humidity_kind_from_magnitude(max_value: float) -> str | None:
+    """
+    Guess whether relative humidity is in % or a 0-1 fraction from its maximum.
+
+    Fractions may slightly exceed 1 (supersaturation), while even desert air
+    exceeds 1.5 % at some time. A maximum that is NaN or not above 0 says
+    nothing, so None is returned.
+    """
+    if not max_value > 0:
+        return None
+    return "percent" if max_value > _HUMIDITY_FRACTION_MAX else "fraction"
+
+
+def radiation_kind_from_magnitude(max_value: float) -> str | None:
+    """
+    Guess whether radiation is a W m-2 flux or a daily J m-2 total.
+
+    Fluxes stay below about 1500 W m-2 and daily totals reach millions of
+    J m-2. Low maxima (up to 60) may be a flux, e.g. in polar winter, or a
+    daily MJ m-2 total, so None is returned for them, as for values in between.
+    """
+    if 60.0 < max_value <= 2000.0:
+        return "flux"
+    return "joules" if max_value > 1e5 else None
+
+
+def humidity_upper_bound(units: object, max_value: float) -> float:
+    """
+    Saturation in the units relative humidity is stored in: 1 or 100.
+
+    It is 1 only if the values look like a fraction and the label does not say
+    otherwise, so data in % with a wrong label are not flattened to 1.
+    """
+    is_fraction = (
+        humidity_kind_from_magnitude(max_value) == "fraction"
+        and _HUMIDITY_RULE.kind_from_label(units) != "percent"
+    )
+    return 1.0 if is_fraction else 100.0
+
+
 @dataclass(frozen=True)
 class _UnitRule:
     """How one kind of variable is brought to its canonical units."""
@@ -419,7 +517,8 @@ class _UnitRule:
     canonical: str
     canonical_kind: str
     kind_from_label: Callable[[object], str | None]
-    kind_from_magnitude: Callable[[float], str | None]
+    # None if the magnitude cannot tell the units apart: values are then not read
+    kind_from_magnitude: Callable[[float], str | None] | None
     # kind -> (scale, shift) to the canonical units, and how to name the kind
     convert: dict[str, tuple[float, float]]
     names: dict[str, str]
@@ -441,15 +540,62 @@ _TEMP_RULE = _UnitRule(
     convert={"kelvin": (1.0, 0.0), "celsius": (1.0, _KELVIN_AT_0C)},
     names={"kelvin": "K", "celsius": "degC"},
 )
+# m/s, km/h and knots overlap too much to be told apart by magnitude
+_WIND_RULE = _UnitRule(
+    canonical=WIND_CANONICAL_UNITS,
+    canonical_kind="m/s",
+    kind_from_label=_kind_from_labels(WIND_UNIT_LABELS),
+    kind_from_magnitude=None,
+    convert={"m/s": (1.0, 0.0), "km/h": (1 / 3.6, 0.0), "knots": (1852 / 3600, 0.0)},
+    names={"m/s": "m s-1", "km/h": "km h-1", "knots": "knots"},
+)
+_PRESSURE_RULE = _UnitRule(
+    canonical=PRESSURE_CANONICAL_UNITS,
+    canonical_kind="pa",
+    kind_from_label=_kind_from_labels(PRESSURE_UNIT_LABELS),
+    kind_from_magnitude=pressure_kind_from_magnitude,
+    convert={"pa": (1.0, 0.0), "hpa": (100.0, 0.0), "kpa": (1000.0, 0.0)},
+    names={"pa": "Pa", "hpa": "hPa", "kpa": "kPa"},
+)
+_HUMIDITY_RULE = _UnitRule(
+    canonical=HUMIDITY_CANONICAL_UNITS,
+    canonical_kind="percent",
+    kind_from_label=_kind_from_labels(HUMIDITY_UNIT_LABELS),
+    kind_from_magnitude=humidity_kind_from_magnitude,
+    convert={"percent": (1.0, 0.0), "fraction": (100.0, 0.0)},
+    names={"percent": "%", "fraction": "a 0-1 fraction"},
+)
+_RADIATION_RULE = _UnitRule(
+    canonical=RADIATION_CANONICAL_UNITS,
+    canonical_kind="flux",
+    kind_from_label=_kind_from_labels(RADIATION_UNIT_LABELS),
+    kind_from_magnitude=radiation_kind_from_magnitude,
+    convert={
+        "flux": (1.0, 0.0),
+        "joules": (1 / _SECONDS_PER_DAY, 0.0),
+        "megajoules": (1e6 / _SECONDS_PER_DAY, 0.0),
+    },
+    names={
+        "flux": "W m-2",
+        "joules": "J m-2 (daily total)",
+        "megajoules": "MJ m-2 (daily total)",
+    },
+)
+_VARIABLE_RULES: dict[str, _UnitRule] = {
+    "pr": _PRECIP_RULE,
+    "psl": _PRESSURE_RULE,
+    "hurs": _HUMIDITY_RULE,
+    **dict.fromkeys(TEMPERATURE_VARS, _TEMP_RULE),
+    **dict.fromkeys(WIND_VARS, _WIND_RULE),
+    **dict.fromkeys(RADIATION_VARS, _RADIATION_RULE),
+}
 
 
 def _unit_rule(var: str, units: object) -> _UnitRule | None:
     """The rule for ``var``, or None if its units are left as they are."""
-    if var == "pr":
-        return _PRECIP_RULE
-    if var in TEMPERATURE_VARS or temp_kind_from_label(units) == "celsius":
-        return _TEMP_RULE
-    return None
+    if var in _VARIABLE_RULES:
+        return _VARIABLE_RULES[var]
+    return _TEMP_RULE if temp_kind_from_label(units) == "celsius" else None
 
 
 def canonical_units_read_values(var: str) -> bool:
@@ -459,7 +605,8 @@ def canonical_units_read_values(var: str) -> bool:
     Callers handling several datasets can compute those maxima together, in
     one pass, and pass them in as ``max_value``.
     """
-    return var == "pr" or var in TEMPERATURE_VARS
+    rule = _VARIABLE_RULES.get(var)
+    return rule is not None and rule.kind_from_magnitude is not None
 
 
 def suspect_units_label_message(
@@ -468,9 +615,9 @@ def suspect_units_label_message(
     """
     Describe a ``units`` label that disagrees with the data's magnitude.
 
-    Only precipitation and temperature labels are judged; missing or
-    unrecognised labels, and data whose magnitude says nothing, are not. The
-    label is still trusted by the caller; the message says so.
+    Only variables whose units show in their magnitude are judged (not wind);
+    missing or unrecognised labels, and data whose magnitude says nothing, are
+    not. The label is still trusted by the caller; the message says so.
 
     Parameters
     ----------
@@ -489,7 +636,7 @@ def suspect_units_label_message(
         The warning to print, or None when the label looks right.
     """
     rule = _unit_rule(var, units)
-    if rule is None:
+    if rule is None or rule.kind_from_magnitude is None:
         return None
     kind = rule.kind_from_label(units)
     looks_like = rule.kind_from_magnitude(max_value)
@@ -514,9 +661,11 @@ def canonicalize_units(
     """
     Convert ``var`` to the canonical units every command works in.
 
-    Precipitation (``pr``) is converted to mm/day and temperature
-    (:data:`TEMPERATURE_VARS`, or any variable labelled in degC) to K. Other
-    variables are returned unchanged.
+    Precipitation (``pr``) is converted to mm/day, temperature
+    (:data:`TEMPERATURE_VARS`, or any other variable labelled in degC) to K,
+    wind (:data:`WIND_VARS`) to m s-1, sea level pressure (``psl``) to Pa,
+    relative humidity (``hurs``) to % and radiation (:data:`RADIATION_VARS`)
+    to W m-2. Other variables are returned unchanged.
 
     The ``units`` attribute decides the conversion:
 
@@ -525,8 +674,10 @@ def canonicalize_units(
       printed, but the data are converted according to the label;
     - a missing or unrecognised label is inferred from the maximum of the
       data, with a warning (precipitation: above 1 is mm/day, below is a
-      flux; temperature: above 100 is K, below is degC). Data whose maximum
-      says nothing (all NaN, or all dry) are assumed to be in canonical units.
+      flux; temperature: above 100 is K, below is degC; for the others see
+      the ``*_kind_from_magnitude`` functions). Data whose maximum says
+      nothing (all NaN, or all dry), and wind, whose magnitude never does,
+      are assumed to be in canonical units.
 
     Parameters
     ----------
@@ -559,7 +710,7 @@ def canonicalize_units(
     name = name or f"'{var}'"
     kind = rule.kind_from_label(raw_units)
 
-    if check_values:
+    if check_values and rule.kind_from_magnitude is not None:
         if max_value is None:
             max_value = float(ds[var].max())
         message = suspect_units_label_message(name, var, raw_units, max_value)
@@ -609,7 +760,8 @@ def convert_threshold_units(x0_ds, var):
     needed to apply to thresholds in index functions.
 
     After :func:`canonicalize_units` precipitation is in mm/day and
-    temperature in K, so this gives ``(1, 0)`` and ``(1, 273.15)``.
+    temperature in K, so this gives ``(1, 0)`` and ``(1, 273.15)``. Other
+    variables have no hardcoded thresholds and give ``(1, 0)``.
 
     Parameters
     ----------
