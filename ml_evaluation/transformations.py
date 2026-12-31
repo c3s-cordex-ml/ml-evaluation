@@ -609,6 +609,12 @@ def canonical_units_read_values(var: str) -> bool:
     return rule is not None and rule.kind_from_magnitude is not None
 
 
+def units_label_recognised(var: str, units: object) -> bool:
+    """Whether :func:`canonicalize_units` can convert ``var`` by its label alone."""
+    rule = _unit_rule(var, units)
+    return rule is not None and rule.kind_from_label(units) is not None
+
+
 def suspect_units_label_message(
     name: str, var: str, units: object, max_value: float
 ) -> str | None:

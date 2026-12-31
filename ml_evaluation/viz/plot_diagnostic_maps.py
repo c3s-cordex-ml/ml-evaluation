@@ -183,7 +183,12 @@ import matplotlib.pyplot as plt
 import cartopy.crs as ccrs
 import cartopy.feature
 
-from ml_evaluation.transformations import precip_kind_from_label
+from ml_evaluation.transformations import (
+    canonical_units_read_values,
+    canonicalize_units,
+    precip_kind_from_label,
+    units_label_recognised,
+)
 from ml_evaluation.viz.plot_hexagon import (
     metrics_dir,
     normalize_paths,
@@ -633,7 +638,8 @@ def get_units_scale(
     ds : xr.Dataset
         Dataset containing the field under ``var`` (NetCDF) or ``"value"`` (Zarr).
     var : str
-        Variable name (``"pr"``, ``"uas"``, ``"vas"``, ``"psl"``, or others).
+        Variable name (``"pr"``, ``"uas"``, ``"vas"``, ``"sfcWind"``, ``"psl"``,
+        or others).
     is_zarr : bool, default False
         Set True when reading a Zarr diagnostics store whose array is ``ds["value"]``.
 
@@ -646,7 +652,7 @@ def get_units_scale(
     units: str | None = data.attrs.get("units")
     if var == "pr":
         return _resolve_pr_scale(data, units), "mm/day"
-    if var in {"uas", "vas"}:
+    if var in {"uas", "vas", "sfcWind"}:
         if units not in {"m/s", "m s-1", "m.s-1"}:
             print(
                 f"WARNING: {var} has units = {units}, i.e. unknown or missing: assume m/s"
@@ -2055,6 +2061,42 @@ EVENT_CMAP = "hot_r"
 EVENT_CMAP_BIAS = "RdBu_r"
 
 
+def _event_in_canonical_units(
+    da: xr.DataArray, full: xr.DataArray, var: str, path: str
+) -> xr.Dataset:
+    """
+    Convert one day's field to the units ``ml-eval`` works in.
+
+    Parameters
+    ----------
+    da : xr.DataArray
+        Field of the selected day.
+    full : xr.DataArray
+        The whole variable in the file. Its maximum is read only if the units
+        label is missing or unrecognised: a single day, e.g. a dry one, may say
+        nothing about the units.
+    var : str
+        Variable name.
+    path : str
+        File the field was read from, for the messages.
+
+    Returns
+    -------
+    xr.Dataset
+        Dataset holding the converted field under ``var``.
+    """
+    infer = canonical_units_read_values(var) and not units_label_recognised(
+        var, da.attrs.get("units")
+    )
+    return canonicalize_units(
+        da.to_dataset(name=var),
+        var,
+        max_value=float(full.max()) if infer else None,
+        name=f"{path} {var}",
+        check_values=infer,
+    )
+
+
 def read_event_fields(
     path,
     var,
@@ -2066,6 +2108,9 @@ def read_event_fields(
     latlon_dims=None,
 ):
     """One source's field for one variable on one date, read from NetCDF.
+
+    The field is converted to the units ``ml-eval`` works in, then to display
+    units, so sources stored in different units are drawn alike.
 
     The event counterpart of :func:`read_skill_map_metrics`: same returned bundle, so
     the same renderers draw it. Depends only on the file's own layout -- no
@@ -2118,7 +2163,8 @@ def read_event_fields(
     dims = horizontal_dims(da, latlon_dims)
     check_latlon_field(da, list(dims))
 
-    scale, units = get_units_scale(ds, var)
+    converted = _event_in_canonical_units(da, ds[var], var, str(path))
+    scale, units = get_units_scale(converted, var)
     vminmax = EVENT_VMINMAX.get(var)
     if vminmax is None:
         print(f"WARNING: no display range for {var}; colour scales may not match.")
@@ -2127,7 +2173,7 @@ def read_event_fields(
     lat, lon = plot_coords(ds, da, dims)
 
     return {
-        "fields": {key: da.values * scale},
+        "fields": {key: converted[var].values * scale},
         "lat": lat,
         "lon": lon,
         "units": units,

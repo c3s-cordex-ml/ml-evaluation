@@ -171,7 +171,9 @@ plot_multivar_skill_maps(kind="raw")        plot_var_skill_maps(kind="bias")
 time-reduced diagnostics, so a single day is nowhere in a `metrics_*.zarr`.
 `plot_multivar_event_maps` / `plot_var_event_maps` therefore take `paths` pointing at the
 prediction and target **files** — the pre-evaluation eyeball check for wrong
-units, spatial artefacts or over-smoothing, before any metric is trusted.
+units, spatial artefacts or over-smoothing, before any metric is trusted. Each field
+is first converted to the units `ml-eval` works in, following the file's `units`
+attribute, so files in different units are drawn alike.
 
 ______________________________________________________________________
 
